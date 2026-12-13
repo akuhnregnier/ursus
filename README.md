@@ -18,3 +18,14 @@ Subcommands: `check show search context new link unlink fmt pin stats lint`. `-g
 
 Crates: `ursus-core` (library, no I/O beyond reading/writing a graph dir), `ursus-cli` (binary `ursus`).
 Develop with `just test`, `just lint`. Docs live in `docs/` (MkDocs).
+
+## Claude skills
+
+`skills/` holds four skills (`ursus-author`, `ursus-implement`, `ursus-audit`, `ursus-review`) that drive the `ursus` CLI; see `docs/skills.md`. Install `ursus` first, then symlink (updates follow the repo) or copy them into your skills dir:
+
+```sh
+mkdir -p ~/.claude/skills
+for s in skills/*/; do ln -sfn "$PWD/$s" ~/.claude/skills/$(basename "$s"); done   # or: cp -r skills/* ~/.claude/skills/
+```
+
+For a project, use `<project>/.claude/skills/` instead; for a plugin, place the folders under the plugin's `skills/`.

@@ -1,0 +1,12 @@
+# Claude skills
+
+The `skills/` directory holds four [Claude skills](https://docs.claude.com/en/docs/claude-code/skills). Each drives the `ursus` CLI only (no MCP) and points to these docs instead of repeating them. Install `ursus` first (`cargo install --path crates/ursus-cli`).
+
+| Skill | Use it to |
+|---|---|
+| `ursus-author` | Add or edit nodes and edges (`new`, `link`, `unlink`, `fmt`, `pin`), ending in `check --strict`. |
+| `ursus-implement` | Implement a node: `context`, code, run verifications, keep the graph in sync. See [workflow](workflow.md#implement-a-behavior). |
+| `ursus-audit` | Compare spec and code, report drift per node. See [audit](workflow.md#audit-code-against-the-graph). |
+| `ursus-review` | Vet a graph with `lint`, `stats` and the [minimalism checklist](minimalism.md#checklist-for-a-reviewer). |
+
+Installation is described in the repository README. Commands used are in the [CLI reference](cli.md).
