@@ -105,6 +105,32 @@ impl Graph {
         Self::from_bundle(&crate::specdir::bundle_from_dir(dir)?)
     }
 
+    /// Build from explicit nodes and edges (generic loaders); no dangling links, default rules.
+    pub fn new(nodes: Vec<Node>, edges: Vec<Edge>) -> Self {
+        let index = nodes
+            .iter()
+            .enumerate()
+            .map(|(i, n)| (n.id.clone(), i))
+            .collect();
+        Graph {
+            nodes,
+            edges,
+            dangling: Vec::new(),
+            index,
+            rules: Default::default(),
+        }
+    }
+
+    /// Undirected adjacency lists (deduplicated, self-loops dropped).
+    pub fn adjacency(&self) -> Vec<Vec<usize>> {
+        let mut adj = vec![BTreeSet::new(); self.nodes.len()];
+        for e in self.edges.iter().filter(|e| e.from != e.to) {
+            adj[e.from].insert(e.to);
+            adj[e.to].insert(e.from);
+        }
+        adj.into_iter().map(|s| s.into_iter().collect()).collect()
+    }
+
     pub fn index_of(&self, id: &str) -> Option<usize> {
         self.index.get(id).copied()
     }

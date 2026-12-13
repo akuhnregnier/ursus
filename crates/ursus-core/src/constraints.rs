@@ -461,3 +461,60 @@ pub fn effective_constraints(g: &Graph, node: usize) -> Vec<EffectiveConstraint>
 pub fn propagated_decisions(g: &Graph, node: usize) -> Vec<PropagatedDecision> {
     Index::new(g).resolve(node).decisions
 }
+
+/// Edge indices (into `g.edges`) forming the propagation paths of all node-constraints on
+/// `node` (the `constrains` edge, the `contains` edges, and for layer constraints the
+/// `depends_on` / grouping `contains` edges back to `node`), for highlighting.
+pub fn constraint_edges(g: &Graph, node: usize) -> Vec<usize> {
+    let r = &g.rules;
+    let mut out = Vec::new();
+    let find = |a: usize, b: usize, tys: &[&String]| {
+        g.edges
+            .iter()
+            .position(|e| e.from == a && e.to == b && tys.contains(&&e.ty))
+    };
+    for c in effective_constraints(g, node)
+        .iter()
+        .filter(|c| c.text.is_none())
+    {
+        for (k, w) in c.path.windows(2).enumerate() {
+            let hit = if k == 0 {
+                find(w[0], w[1], &[&r.constrains])
+            } else {
+                let tys = [&r.contains, &r.depends];
+                find(w[0], w[1], &tys).or_else(|| find(w[1], w[0], &tys))
+            };
+            if let Some(i) = hit {
+                if !out.contains(&i) {
+                    out.push(i);
+                }
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// Mask of nodes with at least one effective constraint (own text or constraining node).
+pub fn has_constraints_mask(g: &Graph) -> Vec<bool> {
+    let ix = Index::new(g);
+    (0..g.nodes.len())
+        .map(|i| !ix.resolve(i).constraints.is_empty())
+        .collect()
+}
+
+/// Mask of nodes on which node `id` is an effective constraint (itself excluded).
+pub fn constrained_by_mask(g: &Graph, id: &str) -> Vec<bool> {
+    let Some(x) = g.index_of(id) else {
+        return vec![false; g.nodes.len()];
+    };
+    let ix = Index::new(g);
+    (0..g.nodes.len())
+        .map(|i| {
+            ix.resolve(i)
+                .constraints
+                .iter()
+                .any(|c| c.text.is_none() && c.source == x)
+        })
+        .collect()
+}

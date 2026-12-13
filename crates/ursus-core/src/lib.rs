@@ -11,7 +11,8 @@ pub mod specdir;
 pub mod validate;
 
 pub use constraints::{
-    effective_constraints, propagated_decisions, EffectiveConstraint, Origin, PropagatedDecision,
+    constrained_by_mask, constraint_edges, effective_constraints, has_constraints_mask,
+    propagated_decisions, EffectiveConstraint, Origin, PropagatedDecision,
 };
 pub use model::{Edge, Graph, Node};
 pub use query::{reachable, search_text, Direction};
