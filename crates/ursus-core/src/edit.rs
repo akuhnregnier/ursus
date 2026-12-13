@@ -1,0 +1,458 @@
+//! Consistent writes to a specgraph directory: node file and `graph.json` entry (`expectedType`, and `sha256`
+//! when the index uses it) always change together. Files are written as 2-space JSON with a trailing newline.
+use crate::check::{sha256_hex, EDGE_TYPES};
+use crate::schema::{self, Kind};
+use serde_json::{json, Map, Value};
+use std::path::{Path, PathBuf};
+
+/// One pin that [`Dir::pin`] added (`old` None) or changed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PinChange {
+    pub node: String,
+    pub source: String,
+    pub old: Option<String>,
+    pub new: String,
+}
+
+/// An opened specgraph directory (index in memory, node files read on demand).
+pub struct Dir {
+    root: PathBuf,
+    index: Value,
+}
+
+/// Canonical file text.
+pub fn pretty(v: &Value) -> String {
+    let mut s = serde_json::to_string_pretty(v).expect("JSON value serialises");
+    s.push('\n');
+    s
+}
+
+fn plural(ty: &str) -> String {
+    match ty.strip_suffix('y') {
+        Some(stem) => format!("{stem}ies"),
+        None => format!("{ty}s"),
+    }
+}
+
+impl Dir {
+    pub fn open(dir: &Path) -> Result<Dir, String> {
+        let root = crate::specdir::find_graph_dir(dir)?;
+        let p = root.join("graph.json");
+        let text = std::fs::read_to_string(&p).map_err(|e| format!("{}: {e}", p.display()))?;
+        let index: Value =
+            serde_json::from_str(&text).map_err(|e| format!("{}: {e}", p.display()))?;
+        if !index.get("nodes").is_some_and(Value::is_array) {
+            return Err("graph.json: nodes must be an array".into());
+        }
+        Ok(Dir { root, index })
+    }
+
+    fn entries(&self) -> &Vec<Value> {
+        self.index["nodes"].as_array().expect("checked in open")
+    }
+    fn entry_mut(&mut self, id: &str) -> Option<&mut Value> {
+        self.index["nodes"]
+            .as_array_mut()?
+            .iter_mut()
+            .find(|e| e.get("id").and_then(Value::as_str) == Some(id))
+    }
+    /// Ids in index order.
+    pub fn ids(&self) -> Vec<String> {
+        self.entries()
+            .iter()
+            .filter_map(|e| e.get("id")?.as_str().map(str::to_owned))
+            .collect()
+    }
+    pub fn contains(&self, id: &str) -> bool {
+        self.entries()
+            .iter()
+            .any(|e| e.get("id").and_then(Value::as_str) == Some(id))
+    }
+    fn rel_path(&self, id: &str) -> Result<String, String> {
+        self.entries()
+            .iter()
+            .find(|e| e.get("id").and_then(Value::as_str) == Some(id))
+            .ok_or_else(|| format!("no node {id}"))?
+            .get("path")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .ok_or_else(|| format!("index entry {id} has no path"))
+    }
+    pub fn read_node(&self, id: &str) -> Result<Value, String> {
+        let p = self.root.join(self.rel_path(id)?);
+        let text = std::fs::read_to_string(&p).map_err(|e| format!("{}: {e}", p.display()))?;
+        serde_json::from_str(&text).map_err(|e| format!("{}: {e}", p.display()))
+    }
+    /// Hash that pins on `id` refer to: `artifact.sha256` for artifact nodes, else the node file hash.
+    pub fn pin_hash(&self, id: &str) -> Result<String, String> {
+        let node = self.read_node(id)?;
+        if node.get("type").and_then(Value::as_str) == Some("artifact") {
+            if let Some(h) = node.pointer("/artifact/sha256").and_then(Value::as_str) {
+                return Ok(h.to_owned());
+            }
+        }
+        Ok(sha256_hex(
+            &std::fs::read(self.root.join(self.rel_path(id)?)).map_err(|e| e.to_string())?,
+        ))
+    }
+    /// Write the node file; refresh the index `sha256` if the entry carries one. Returns whether the bytes changed.
+    fn write_node(&mut self, id: &str, node: &Value) -> Result<bool, String> {
+        let p = self.root.join(self.rel_path(id)?);
+        let text = pretty(node);
+        let changed = std::fs::read_to_string(&p).map_or(true, |old| old != text);
+        if changed {
+            std::fs::create_dir_all(p.parent().unwrap_or(&self.root)).map_err(|e| e.to_string())?;
+            std::fs::write(&p, &text).map_err(|e| format!("{}: {e}", p.display()))?;
+        }
+        if let Some(e) = self.entry_mut(id).filter(|e| e.get("sha256").is_some()) {
+            e["sha256"] = json!(sha256_hex(text.as_bytes()));
+        }
+        Ok(changed)
+    }
+    pub fn save_index(&self) -> Result<(), String> {
+        let p = self.root.join("graph.json");
+        std::fs::write(&p, pretty(&self.index)).map_err(|e| format!("{}: {e}", p.display()))
+    }
+
+    /// Create a node (validated against the node schema before anything is written) and index it; with
+    /// `parent`, also add `parent contains id`. Returns the new file's path relative to `graph.json`.
+    pub fn new_node(
+        &mut self,
+        mut node: Map<String, Value>,
+        parent: Option<&str>,
+    ) -> Result<String, String> {
+        let id = node
+            .get("id")
+            .and_then(Value::as_str)
+            .ok_or("missing id")?
+            .to_owned();
+        let ty = node
+            .get("type")
+            .and_then(Value::as_str)
+            .ok_or("missing type")?
+            .to_owned();
+        if self.contains(&id) {
+            return Err(format!("node {id} already exists"));
+        }
+        if let Some(p) = parent {
+            if !self.contains(p) {
+                return Err(format!("no parent node {p}"));
+            }
+        }
+        node.shift_insert(0, "$schema".into(), json!(Kind::Node.id()));
+        let node = Value::Object(node);
+        schema::validate(Kind::Node, &node)
+            .map_err(|e| format!("not a valid {ty} node:\n  {}", e.join("\n  ")))?;
+        let rel = format!("nodes/{}/{id}.json", plural(&ty));
+        let mut entry = json!({"id": id, "path": rel, "expectedType": ty});
+        if self.entries().iter().any(|e| e.get("sha256").is_some()) {
+            entry["sha256"] = json!("");
+        }
+        self.index["nodes"]
+            .as_array_mut()
+            .expect("array")
+            .push(entry);
+        self.write_node(&id, &node)?;
+        if let Some(p) = parent {
+            self.link(p, "contains", &id)?;
+        }
+        self.save_index()?;
+        Ok(rel)
+    }
+
+    fn check_edge(&self, from: &str, edge: &str, to: &str) -> Result<(), String> {
+        if !EDGE_TYPES.contains(&edge) {
+            return Err(format!(
+                "unknown edge type {edge} (one of {})",
+                EDGE_TYPES.join(", ")
+            ));
+        }
+        for id in [from, to] {
+            if !self.contains(id) {
+                return Err(format!("no node {id}"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Add `from -edge-> to`. Returns false when the link already existed.
+    pub fn link(&mut self, from: &str, edge: &str, to: &str) -> Result<bool, String> {
+        self.check_edge(from, edge, to)?;
+        if from == to {
+            return Err("self links are not allowed".into());
+        }
+        let mut node = self.read_node(from)?;
+        let obj = node.as_object_mut().ok_or("node file is not an object")?;
+        let links = obj.entry("links").or_insert_with(|| json!({}));
+        let list = links
+            .as_object_mut()
+            .ok_or("links is not an object")?
+            .entry(edge)
+            .or_insert_with(|| json!([]))
+            .as_array_mut()
+            .ok_or("link list is not an array")?;
+        if list.iter().any(|v| v.as_str() == Some(to)) {
+            return Ok(false);
+        }
+        list.push(json!(to));
+        self.write_node(from, &node)?;
+        self.save_index()?;
+        Ok(true)
+    }
+
+    /// Remove `from -edge-> to`. Returns false when there was no such link.
+    pub fn unlink(&mut self, from: &str, edge: &str, to: &str) -> Result<bool, String> {
+        self.check_edge(from, edge, to)?;
+        let mut node = self.read_node(from)?;
+        let Some(links) = node.get_mut("links").and_then(Value::as_object_mut) else {
+            return Ok(false);
+        };
+        let Some(list) = links.get_mut(edge).and_then(Value::as_array_mut) else {
+            return Ok(false);
+        };
+        let before = list.len();
+        list.retain(|v| v.as_str() != Some(to));
+        if list.len() == before {
+            return Ok(false);
+        }
+        if list.is_empty() {
+            links.shift_remove(edge);
+        }
+        if links.is_empty() {
+            node.as_object_mut().expect("object").shift_remove("links");
+        }
+        self.write_node(from, &node)?;
+        self.save_index()?;
+        Ok(true)
+    }
+
+    /// Rewrite every node file and `graph.json` canonically and refresh the index hashes. Returns the changed
+    /// paths (relative to `graph.json`). Pins are not touched: run [`Dir::pin`] afterwards.
+    pub fn fmt(&mut self) -> Result<Vec<String>, String> {
+        let mut changed = Vec::new();
+        for id in self.ids() {
+            let node = self.read_node(&id)?;
+            if self.write_node(&id, &node)? {
+                changed.push(self.rel_path(&id)?);
+            }
+        }
+        let before = std::fs::read_to_string(self.root.join("graph.json")).unwrap_or_default();
+        if before != pretty(&self.index) {
+            changed.push("graph.json".into());
+        }
+        self.save_index()?;
+        Ok(changed)
+    }
+
+    /// Set the `pins` of `only` (default: every node with `derived_from` links) to the current source hashes.
+    /// Repeats until stable, since a re-pinned node changes its own hash. Returns a [`PinChange`]
+    /// per pin that was added or changed.
+    pub fn pin(&mut self, only: Option<&str>) -> Result<Vec<PinChange>, String> {
+        let ids = match only {
+            Some(id) if !self.contains(id) => return Err(format!("no node {id}")),
+            Some(id) => vec![id.to_owned()],
+            None => self.ids(),
+        };
+        let mut log: Vec<PinChange> = Vec::new();
+        for _ in 0..=ids.len() {
+            let mut moved = false;
+            for id in &ids {
+                let mut node = self.read_node(id)?;
+                let sources: Vec<String> = node
+                    .pointer("/links/derived_from")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .collect();
+                if sources.is_empty() {
+                    continue;
+                }
+                let mut touched = false;
+                for src in sources.iter().filter(|s| self.contains(s)) {
+                    let new = self.pin_hash(src)?;
+                    let pins = node
+                        .as_object_mut()
+                        .ok_or("node file is not an object")?
+                        .entry("pins")
+                        .or_insert_with(|| json!([]))
+                        .as_array_mut()
+                        .ok_or("pins is not an array")?;
+                    let old = match pins.iter_mut().find(|p| p["id"] == json!(src)) {
+                        Some(p) => {
+                            let old = p["sha256"].as_str().map(str::to_owned);
+                            if old.as_deref().is_some_and(|o| o.eq_ignore_ascii_case(&new)) {
+                                continue;
+                            }
+                            p["sha256"] = json!(new);
+                            old
+                        }
+                        None => {
+                            pins.push(json!({"id": src, "sha256": new}));
+                            None
+                        }
+                    };
+                    log.push(PinChange {
+                        node: id.clone(),
+                        source: src.clone(),
+                        old,
+                        new,
+                    });
+                    touched = true;
+                }
+                if touched {
+                    moved |= self.write_node(id, &node)?;
+                }
+            }
+            if !moved {
+                break;
+            }
+        }
+        self.save_index()?;
+        Ok(log)
+    }
+}
+
+/// Build a node object in the conventional key order. Callers fill in the optional fields they have.
+#[derive(Default)]
+pub struct NodeSpec {
+    pub id: String,
+    pub ty: String,
+    pub title: String,
+    pub description: Option<String>,
+    pub expectation: Option<String>,
+    pub statement: Option<String>,
+    pub category: Option<String>,
+    pub severity: Option<String>,
+    pub verification: Vec<String>,
+    pub rationale: Option<String>,
+}
+
+impl NodeSpec {
+    /// Behaviors take one verification string; contract-shaped types a list of them.
+    pub fn into_map(self) -> Map<String, Value> {
+        let mut m = Map::new();
+        m.insert("id".into(), json!(self.id));
+        m.insert("type".into(), json!(self.ty));
+        m.insert("title".into(), json!(self.title));
+        for (k, v) in [
+            ("description", self.description),
+            ("expectation", self.expectation),
+            ("statement", self.statement),
+            ("category", self.category),
+            ("severity", self.severity),
+        ] {
+            if let Some(v) = v {
+                m.insert(k.into(), json!(v));
+            }
+        }
+        if !self.verification.is_empty() {
+            let v = if self.ty == "behavior" {
+                json!(self.verification.join("; "))
+            } else {
+                json!(self.verification)
+            };
+            m.insert("verification".into(), v);
+        }
+        if let Some(r) = self.rationale {
+            m.insert("metadata".into(), json!({"rationale": r}));
+        }
+        m
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmp(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("ursus-edit-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(
+            d.join("graph.json"),
+            pretty(&json!({"specgraphVersion": "1.0.0", "nodes": []})),
+        )
+        .unwrap();
+        d
+    }
+
+    fn feature(id: &str) -> Map<String, Value> {
+        NodeSpec {
+            id: id.into(),
+            ty: "feature".into(),
+            title: format!("Feature {id}"),
+            description: Some("A feature".into()),
+            ..Default::default()
+        }
+        .into_map()
+    }
+
+    #[test]
+    fn new_link_unlink_keep_the_graph_valid() {
+        let d = tmp("flow");
+        // an empty node list is schema-invalid (minItems 1), so seed the first node by hand
+        let mut dir = Dir::open(&d).unwrap();
+        dir.new_node(feature("A"), None).unwrap();
+        dir.new_node(feature("B"), Some("A")).unwrap();
+        assert!(dir.link("B", "depends_on", "A").unwrap());
+        assert!(!dir.link("B", "depends_on", "A").unwrap());
+        assert!(dir.link("A", "depends_on", "A").is_err());
+        let r = crate::validate::validate_dir(&d, true).unwrap();
+        assert!(r.errors.is_empty(), "{:?}", r.errors);
+        assert!(dir.unlink("B", "depends_on", "A").unwrap());
+        assert!(!dir.unlink("B", "depends_on", "A").unwrap());
+        assert!(dir.read_node("B").unwrap().get("links").is_none());
+        assert!(dir.new_node(feature("A"), None).is_err());
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn invalid_node_is_not_written() {
+        let d = tmp("invalid");
+        let mut dir = Dir::open(&d).unwrap();
+        let mut bad = feature("X");
+        bad.shift_remove("description");
+        assert!(dir.new_node(bad, None).is_err());
+        assert!(dir.ids().is_empty());
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    fn decision(id: &str) -> Map<String, Value> {
+        NodeSpec {
+            id: id.into(),
+            ty: "decision".into(),
+            title: format!("Decision {id}"),
+            statement: Some("We use X.".into()),
+            category: Some("stack".into()),
+            verification: vec!["grep -q X Cargo.toml".into()],
+            rationale: Some("Because it is the simplest choice.".into()),
+            ..Default::default()
+        }
+        .into_map()
+    }
+
+    #[test]
+    fn index_hashes_follow_edits_and_pins_repair_staleness() {
+        let d = tmp("hash");
+        let mut dir = Dir::open(&d).unwrap();
+        dir.new_node(decision("D1"), None).unwrap();
+        dir.entry_mut("D1").unwrap()["sha256"] = json!(""); // the index now carries hashes
+        assert_eq!(dir.fmt().unwrap(), ["graph.json"]);
+        dir.new_node(decision("D2"), None).unwrap();
+        dir.link("D2", "derived_from", "D1").unwrap();
+        let strict = || crate::validate::validate_dir(&d, true).unwrap();
+        assert_eq!(strict().errors[0].code, "pin_missing");
+        assert_eq!(dir.pin(None).unwrap().len(), 1);
+        assert!(strict().is_ok(), "{:?}", strict().errors);
+        assert!(dir.pin(None).unwrap().is_empty());
+        // editing D1 changes its hash: D2's pin is stale until re-pinned; the index hash followed the edit
+        dir.new_node(decision("D3"), None).unwrap();
+        dir.link("D1", "depends_on", "D3").unwrap();
+        assert_eq!(strict().errors[0].code, "pin_mismatch");
+        assert_eq!(dir.pin(Some("D2")).unwrap().len(), 1);
+        assert!(strict().is_ok(), "{:?}", strict().errors);
+        assert!(dir.fmt().unwrap().is_empty());
+        std::fs::remove_dir_all(d).unwrap();
+    }
+}
