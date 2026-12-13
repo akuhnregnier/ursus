@@ -9,6 +9,7 @@ pub mod query;
 pub mod schema;
 pub mod specdir;
 pub mod validate;
+pub mod vocab;
 
 pub use constraints::{
     constrained_by_mask, constraint_edges, effective_constraints, has_constraints_mask,
@@ -16,3 +17,4 @@ pub use constraints::{
 };
 pub use model::{Edge, Graph, Node};
 pub use query::{reachable, search_text, Direction};
+pub use specdir::SpecDir;

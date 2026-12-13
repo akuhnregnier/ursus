@@ -1,7 +1,9 @@
 //! Consistent writes to a specgraph directory: node file and `graph.json` entry (`expectedType`, and `sha256`
 //! when the index uses it) always change together. Files are written as 2-space JSON with a trailing newline.
-use crate::check::{sha256_hex, EDGE_TYPES};
+use crate::check::sha256_hex;
 use crate::schema::{self, Kind};
+use crate::specdir::{safe_rel, SpecDir};
+use crate::vocab;
 use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
 
@@ -15,6 +17,7 @@ pub struct PinChange {
 }
 
 /// An opened specgraph directory (index in memory, node files read on demand).
+#[derive(Clone)]
 pub struct Dir {
     root: PathBuf,
     index: Value,
@@ -27,20 +30,9 @@ pub fn pretty(v: &Value) -> String {
     s
 }
 
-fn plural(ty: &str) -> String {
-    match ty.strip_suffix('y') {
-        Some(stem) => format!("{stem}ies"),
-        None => format!("{ty}s"),
-    }
-}
-
 impl Dir {
     pub fn open(dir: &Path) -> Result<Dir, String> {
-        let root = crate::specdir::find_graph_dir(dir)?;
-        let p = root.join("graph.json");
-        let text = std::fs::read_to_string(&p).map_err(|e| format!("{}: {e}", p.display()))?;
-        let index: Value =
-            serde_json::from_str(&text).map_err(|e| format!("{}: {e}", p.display()))?;
+        let SpecDir { root, index } = SpecDir::open(dir)?;
         if !index.get("nodes").is_some_and(Value::is_array) {
             return Err("graph.json: nodes must be an array".into());
         }
@@ -69,14 +61,17 @@ impl Dir {
             .any(|e| e.get("id").and_then(Value::as_str) == Some(id))
     }
     fn rel_path(&self, id: &str) -> Result<String, String> {
-        self.entries()
+        let rel = self
+            .entries()
             .iter()
             .find(|e| e.get("id").and_then(Value::as_str) == Some(id))
             .ok_or_else(|| format!("no node {id}"))?
             .get("path")
             .and_then(Value::as_str)
             .map(str::to_owned)
-            .ok_or_else(|| format!("index entry {id} has no path"))
+            .ok_or_else(|| format!("index entry {id} has no path"))?;
+        safe_rel(&rel).ok_or_else(|| format!("Path escapes graph directory: {rel}"))?;
+        Ok(rel)
     }
     pub fn read_node(&self, id: &str) -> Result<Value, String> {
         let p = self.root.join(self.rel_path(id)?);
@@ -97,10 +92,13 @@ impl Dir {
     }
     /// Write the node file; refresh the index `sha256` if the entry carries one. Returns whether the bytes changed.
     fn write_node(&mut self, id: &str, node: &Value) -> Result<bool, String> {
+        self.write_node_at(id, node, true)
+    }
+    fn write_node_at(&mut self, id: &str, node: &Value, write: bool) -> Result<bool, String> {
         let p = self.root.join(self.rel_path(id)?);
         let text = pretty(node);
         let changed = std::fs::read_to_string(&p).map_or(true, |old| old != text);
-        if changed {
+        if changed && write {
             std::fs::create_dir_all(p.parent().unwrap_or(&self.root)).map_err(|e| e.to_string())?;
             std::fs::write(&p, &text).map_err(|e| format!("{}: {e}", p.display()))?;
         }
@@ -143,7 +141,7 @@ impl Dir {
         let node = Value::Object(node);
         schema::validate(Kind::Node, &node)
             .map_err(|e| format!("not a valid {ty} node:\n  {}", e.join("\n  ")))?;
-        let rel = format!("nodes/{}/{id}.json", plural(&ty));
+        let rel = format!("nodes/{}/{id}.json", vocab::dir_of(&ty));
         let mut entry = json!({"id": id, "path": rel, "expectedType": ty});
         if self.entries().iter().any(|e| e.get("sha256").is_some()) {
             entry["sha256"] = json!("");
@@ -161,10 +159,11 @@ impl Dir {
     }
 
     fn check_edge(&self, from: &str, edge: &str, to: &str) -> Result<(), String> {
-        if !EDGE_TYPES.contains(&edge) {
+        let names = vocab::edge_names();
+        if !names.contains(&edge) {
             return Err(format!(
                 "unknown edge type {edge} (one of {})",
-                EDGE_TYPES.join(", ")
+                names.join(", ")
             ));
         }
         for id in [from, to] {
@@ -229,10 +228,19 @@ impl Dir {
     /// Rewrite every node file and `graph.json` canonically and refresh the index hashes. Returns the changed
     /// paths (relative to `graph.json`). Pins are not touched: run [`Dir::pin`] afterwards.
     pub fn fmt(&mut self) -> Result<Vec<String>, String> {
+        self.fmt_run(true)
+    }
+
+    /// Dry run of [`Dir::fmt`]: the paths it would change; nothing is written.
+    pub fn fmt_plan(&self) -> Result<Vec<String>, String> {
+        self.clone().fmt_run(false)
+    }
+
+    fn fmt_run(&mut self, write: bool) -> Result<Vec<String>, String> {
         let mut changed = Vec::new();
         for id in self.ids() {
             let node = self.read_node(&id)?;
-            if self.write_node(&id, &node)? {
+            if self.write_node_at(&id, &node, write)? {
                 changed.push(self.rel_path(&id)?);
             }
         }
@@ -240,7 +248,9 @@ impl Dir {
         if before != pretty(&self.index) {
             changed.push("graph.json".into());
         }
-        self.save_index()?;
+        if write {
+            self.save_index()?;
+        }
         Ok(changed)
     }
 
@@ -454,5 +464,32 @@ mod tests {
         assert!(strict().is_ok(), "{:?}", strict().errors);
         assert!(dir.fmt().unwrap().is_empty());
         std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn fmt_plan_reports_without_writing_and_escaping_paths_are_refused() {
+        let d = tmp("plan");
+        let mut dir = Dir::open(&d).unwrap();
+        dir.new_node(feature("F1"), None).unwrap();
+        let f = d.join("nodes/features/F1.json");
+        let ugly = std::fs::read_to_string(&f).unwrap().replace("  ", "      ");
+        std::fs::write(&f, &ugly).unwrap();
+        let dir = Dir::open(&d).unwrap();
+        let plan = dir.fmt_plan().unwrap();
+        assert_eq!(plan, ["nodes/features/F1.json"]);
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), ugly);
+        assert_eq!(Dir::open(&d).unwrap().fmt().unwrap(), plan);
+        assert!(Dir::open(&d).unwrap().fmt_plan().unwrap().is_empty());
+
+        let outside = d.join("../ursus-outside.json");
+        std::fs::write(&outside, "{\"id\":\"X\"}").unwrap();
+        let idx = std::fs::read_to_string(d.join("graph.json"))
+            .unwrap()
+            .replace("nodes/features/F1.json", "../ursus-outside.json");
+        std::fs::write(d.join("graph.json"), idx).unwrap();
+        let err = Dir::open(&d).unwrap().fmt().unwrap_err();
+        assert!(err.contains("escapes"), "{err}");
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "{\"id\":\"X\"}");
+        std::fs::remove_file(outside).ok();
     }
 }

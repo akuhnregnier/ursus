@@ -4,7 +4,7 @@
 
 A `layer` is a horizontal grouping shared by many features: a platform, a data layer, a UI kit. It differs from a feature in how [propagation](constraints.md#layer-rule-through-dependencies-on-layers) treats it: a node that (transitively) depends on a layer inherits the constraints and decisions that apply inside that layer.
 
-Typical shape (from the layered example graph shipped with sgui):
+Typical shape (from the layered example graph from the golden data):
 
 ```json
 {

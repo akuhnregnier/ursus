@@ -1,8 +1,10 @@
 //! Graph queries, kept edge-name agnostic: transitive dependency closure (`depends_on` BFS keeping the minimal
 //! depth), group subgraph (transitive `contains` closure) and text search. Pinned by `tests/golden/query`.
+use crate::constraints::{effective_constraints, propagated_decisions, Origin};
 use crate::model::Graph;
 use serde::{Deserialize, Serialize};
-use std::collections::VecDeque;
+use serde_json::Value;
+use std::collections::{BTreeMap, VecDeque};
 
 /// Which way to follow edges.
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -144,4 +146,248 @@ pub fn search_text(node: &crate::model::Node, query: &str) -> bool {
         }
     }
     parts.join(" ").to_lowercase().contains(&q)
+}
+
+/// A linked node as listed by [`show`] and [`context`].
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct Link {
+    pub edge: String,
+    pub id: String,
+    pub title: String,
+}
+
+/// A node with the links out of and into it (each sorted by edge type, then id).
+#[derive(Clone, Debug, Serialize)]
+pub struct NodeView {
+    pub node: Value,
+    pub links_out: Vec<Link>,
+    pub links_in: Vec<Link>,
+}
+
+/// `ursus show`: the node and its neighbours. Panics if `i` is out of range.
+pub fn show(g: &Graph, i: usize) -> NodeView {
+    let side = |out: bool| {
+        let mut v: Vec<Link> = g
+            .edges
+            .iter()
+            .filter(|e| if out { e.from == i } else { e.to == i })
+            .map(|e| {
+                let n = &g.nodes[if out { e.to } else { e.from }];
+                Link {
+                    edge: e.ty.clone(),
+                    id: n.id.clone(),
+                    title: n.label.clone(),
+                }
+            })
+            .collect();
+        v.sort_by(|a, b| (&a.edge, &a.id).cmp(&(&b.edge, &b.id)));
+        v
+    };
+    NodeView {
+        node: g.nodes[i].data.clone(),
+        links_out: side(true),
+        links_in: side(false),
+    }
+}
+
+/// First of `statement`, `expectation`, `description` that is a string, else empty.
+pub fn body(n: &crate::model::Node) -> String {
+    ["statement", "expectation", "description"]
+        .iter()
+        .find_map(|k| n.data.get(k).and_then(Value::as_str))
+        .unwrap_or("")
+        .to_owned()
+}
+
+/// One effective constraint of a node. `text` is set for the node's own `constraints[]` strings; otherwise
+/// `body` is the constraining node's normative text. `title` is for display only (not serialised).
+#[derive(Clone, Debug, Serialize)]
+pub struct ConstraintView {
+    pub source: String,
+    pub text: Option<String>,
+    /// `direct`, `layer` or `direct+layer` (own `constraints[]` strings come with `text` set).
+    pub origin: &'static str,
+    pub inherited: bool,
+    pub distance: usize,
+    pub via_layers: Vec<String>,
+    pub body: Option<String>,
+    #[serde(skip)]
+    pub title: String,
+}
+
+/// A node reached from the subject, `hops` away.
+#[derive(Clone, Debug, Serialize)]
+pub struct Reached {
+    pub id: String,
+    pub hops: usize,
+    #[serde(skip)]
+    pub title: String,
+}
+
+/// Dependency entry serialised with its body.
+#[derive(Clone, Debug, Serialize)]
+pub struct Dependency {
+    pub id: String,
+    pub hops: usize,
+    pub body: String,
+    #[serde(skip)]
+    pub title: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct LayerDecision {
+    pub id: String,
+    pub distance: usize,
+    pub via_layers: Vec<String>,
+    #[serde(skip)]
+    pub title: String,
+    #[serde(skip)]
+    pub body: String,
+}
+
+/// Everything an agent needs to implement a node (`ursus context`).
+#[derive(Clone, Debug, Serialize)]
+pub struct Context {
+    pub node: Value,
+    pub constraints: Vec<ConstraintView>,
+    /// Transitive `contains` ancestors, nearest first.
+    pub ancestors: Vec<Reached>,
+    /// Transitive `depends_on` targets, nearest first.
+    pub dependencies: Vec<Dependency>,
+    pub layer_decisions: Vec<LayerDecision>,
+}
+
+/// `ursus context`: effective constraints, `contains` ancestors, transitive dependencies and
+/// layer-propagated decisions of node `i`. Panics if `i` is out of range.
+pub fn context(g: &Graph, i: usize) -> Context {
+    let ids = |v: &[usize]| -> Vec<String> { v.iter().map(|&l| g.nodes[l].id.clone()).collect() };
+    let constraints = effective_constraints(g, i)
+        .into_iter()
+        .map(|c| ConstraintView {
+            source: g.nodes[c.source].id.clone(),
+            origin: match c.origin {
+                Origin::Direct => "direct",
+                Origin::Layer => "layer",
+                Origin::DirectAndLayer => "direct+layer",
+            },
+            inherited: c.inherited,
+            distance: c.distance,
+            via_layers: ids(&c.via_layers),
+            body: c.text.is_none().then(|| body(&g.nodes[c.source])),
+            text: c.text,
+            title: g.nodes[c.source].label.clone(),
+        })
+        .collect();
+    let ancestors = reachable(g, i, &["contains".into()], Direction::In, None)
+        .into_iter()
+        .map(|(j, hops)| Reached {
+            id: g.nodes[j].id.clone(),
+            hops,
+            title: g.nodes[j].label.clone(),
+        })
+        .collect();
+    let dependencies = reachable(g, i, &["depends_on".into()], Direction::Out, None)
+        .into_iter()
+        .map(|(j, hops)| Dependency {
+            id: g.nodes[j].id.clone(),
+            hops,
+            body: body(&g.nodes[j]),
+            title: g.nodes[j].label.clone(),
+        })
+        .collect();
+    let layer_decisions = propagated_decisions(g, i)
+        .into_iter()
+        .map(|d| LayerDecision {
+            id: g.nodes[d.decision].id.clone(),
+            distance: d.distance,
+            via_layers: ids(&d.via_layers),
+            title: g.nodes[d.decision].label.clone(),
+            body: body(&g.nodes[d.decision]),
+        })
+        .collect();
+    Context {
+        node: g.nodes[i].data.clone(),
+        constraints,
+        ancestors,
+        dependencies,
+        layer_decisions,
+    }
+}
+
+/// Counts for `ursus stats`.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct Stats {
+    pub nodes: usize,
+    pub edges: usize,
+    pub dangling: usize,
+    pub node_types: BTreeMap<String, usize>,
+    pub edge_types: BTreeMap<String, usize>,
+}
+
+pub fn stats(g: &Graph) -> Stats {
+    let count = |keys: Vec<&String>| {
+        let mut m = BTreeMap::new();
+        for k in keys {
+            *m.entry(k.clone()).or_insert(0usize) += 1;
+        }
+        m
+    };
+    Stats {
+        nodes: g.nodes.len(),
+        edges: g.edges.len(),
+        dangling: g.dangling.len(),
+        node_types: count(g.nodes.iter().map(|n| &n.ty).collect()),
+        edge_types: count(g.edges.iter().map(|e| &e.ty).collect()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn graph() -> Graph {
+        let nodes = [
+            json!({"id": "F", "type": "feature", "title": "Feat", "links": {"contains": ["B"]}}),
+            json!({"id": "B", "type": "behavior", "title": "Beh", "expectation": "does the thing", "links": {"depends_on": ["D"], "constrains": ["Z"]}}),
+            json!({"id": "D", "type": "domain", "title": "Dom", "statement": "a domain"}),
+        ];
+        let refs: Vec<Value> = nodes.iter().map(|n| json!({"id": n["id"]})).collect();
+        let map: serde_json::Map<String, Value> = nodes
+            .into_iter()
+            .map(|n| (n["id"].as_str().unwrap().to_owned(), n))
+            .collect();
+        Graph::from_bundle(&json!({"graph": {"nodes": refs}, "nodes": map})).unwrap()
+    }
+
+    #[test]
+    fn show_lists_sorted_links_both_ways() {
+        let g = graph();
+        let v = show(&g, g.index_of("B").unwrap());
+        assert_eq!(v.links_out.len(), 1);
+        assert_eq!(v.links_out[0].id, "D");
+        assert_eq!(v.links_in[0].edge, "contains");
+        assert_eq!(v.links_in[0].title, "Feat");
+    }
+
+    #[test]
+    fn context_gathers_ancestors_and_dependencies() {
+        let g = graph();
+        let c = context(&g, g.index_of("B").unwrap());
+        assert_eq!(c.ancestors.len(), 1);
+        assert_eq!(c.ancestors[0].id, "F");
+        assert_eq!(c.dependencies[0].id, "D");
+        assert_eq!(c.dependencies[0].body, "a domain");
+        let j = serde_json::to_value(&c).unwrap();
+        assert!(j["ancestors"][0].get("title").is_none());
+        assert_eq!(j["dependencies"][0]["hops"], 1);
+    }
+
+    #[test]
+    fn stats_counts_by_type() {
+        let s = stats(&graph());
+        assert_eq!((s.nodes, s.edges, s.dangling), (3, 2, 1));
+        assert_eq!(s.node_types["behavior"], 1);
+        assert_eq!(s.edge_types["contains"], 1);
+    }
 }

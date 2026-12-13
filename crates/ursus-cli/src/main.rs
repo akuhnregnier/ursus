@@ -1,12 +1,11 @@
 //! `ursus`: validate, inspect and edit a specgraph directory. Logic lives in `ursus-core`; this is argument
 //! parsing and printing. Exit codes: 0 ok, 1 findings, 2 unreadable / bad usage.
 use clap::{Parser, Subcommand};
-use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use ursus_core::edit::{Dir, NodeSpec};
-use ursus_core::query::{reachable, search_text, Direction};
-use ursus_core::{effective_constraints, lint, propagated_decisions, validate, Graph, Origin};
+use ursus_core::query::{self, search_text};
+use ursus_core::{lint, validate, Graph, SpecDir};
 
 #[derive(Parser)]
 #[command(
@@ -101,58 +100,26 @@ enum Cmd {
     },
 }
 
-fn body(n: &ursus_core::Node) -> String {
-    ["statement", "expectation", "description"]
-        .iter()
-        .find_map(|k| n.data.get(k).and_then(Value::as_str))
-        .unwrap_or("")
-        .to_owned()
-}
-
 fn node_idx(g: &Graph, id: &str) -> Result<usize, String> {
     g.index_of(id).ok_or_else(|| format!("no node {id}"))
 }
 
-type Links = Vec<(String, String)>;
-
-fn neighbours(g: &Graph, i: usize) -> (Links, Links) {
-    let side = |out: bool| {
-        let mut v: Vec<(String, String)> = g
-            .edges
-            .iter()
-            .filter(|e| if out { e.from == i } else { e.to == i })
-            .map(|e| {
-                (
-                    e.ty.clone(),
-                    g.nodes[if out { e.to } else { e.from }].id.clone(),
-                )
-            })
-            .collect();
-        v.sort();
-        v
-    };
-    (side(true), side(false))
+fn print_json(v: &impl serde::Serialize) {
+    println!("{}", serde_json::to_string_pretty(v).unwrap());
 }
 
 fn show(g: &Graph, id: &str, as_json: bool) -> Result<(), String> {
-    let i = node_idx(g, id)?;
-    let (out, inc) = neighbours(g, i);
-    let pair = |v: &[(String, String)]| -> Vec<Value> {
-        v.iter()
-            .map(|(t, n)| json!({"edge": t, "id": n, "title": g.nodes[g.index_of(n).unwrap()].label}))
-            .collect()
-    };
+    let v = query::show(g, node_idx(g, id)?);
     if as_json {
-        let v = json!({"node": g.nodes[i].data, "links_out": pair(&out), "links_in": pair(&inc)});
-        println!("{}", serde_json::to_string_pretty(&v).unwrap());
+        print_json(&v);
     } else {
-        let mut d = g.nodes[i].data.clone();
+        let mut d = v.node.clone();
         d.as_object_mut().map(|o| o.shift_remove("$schema"));
-        println!("{}", serde_json::to_string_pretty(&d).unwrap());
-        for (title, list) in [("links out", &out), ("linked from", &inc)] {
+        print_json(&d);
+        for (title, list) in [("links out", &v.links_out), ("linked from", &v.links_in)] {
             println!("--- {title}:");
-            for (t, n) in list {
-                println!("{t}\t{n}\t{}", g.nodes[g.index_of(n).unwrap()].label);
+            for l in list {
+                println!("{}\t{}\t{}", l.edge, l.id, l.title);
             }
         }
         for (src, ty, tgt) in g.dangling.iter().filter(|d| d.0 == id) {
@@ -164,31 +131,9 @@ fn show(g: &Graph, id: &str, as_json: bool) -> Result<(), String> {
 
 fn context(g: &Graph, id: &str, as_json: bool) -> Result<(), String> {
     let i = node_idx(g, id)?;
-    let name = |j: usize| format!("{} ({})", g.nodes[j].id, g.nodes[j].label);
-    let origin = |o: Origin| match o {
-        Origin::Direct => "direct",
-        Origin::Layer => "layer",
-        Origin::DirectAndLayer => "direct+layer",
-    };
-    let cons = effective_constraints(g, i);
-    let anc = reachable(g, i, &["contains".into()], Direction::In, None);
-    let deps = reachable(g, i, &["depends_on".into()], Direction::Out, None);
-    let decs = propagated_decisions(g, i);
+    let c = query::context(g, i);
     if as_json {
-        let ids =
-            |v: &[usize]| -> Vec<&str> { v.iter().map(|&l| g.nodes[l].id.as_str()).collect() };
-        let v = json!({
-            "node": g.nodes[i].data,
-            "constraints": cons.iter().map(|c| json!({
-                "source": g.nodes[c.source].id, "text": c.text, "origin": origin(c.origin),
-                "inherited": c.inherited, "distance": c.distance, "via_layers": ids(&c.via_layers),
-                "body": if c.text.is_some() { Value::Null } else { json!(body(&g.nodes[c.source])) },
-            })).collect::<Vec<_>>(),
-            "ancestors": anc.iter().map(|&(j, d)| json!({"id": g.nodes[j].id, "hops": d})).collect::<Vec<_>>(),
-            "dependencies": deps.iter().map(|&(j, d)| json!({"id": g.nodes[j].id, "hops": d, "body": body(&g.nodes[j])})).collect::<Vec<_>>(),
-            "layer_decisions": decs.iter().map(|d| json!({"id": g.nodes[d.decision].id, "distance": d.distance, "via_layers": ids(&d.via_layers)})).collect::<Vec<_>>(),
-        });
-        println!("{}", serde_json::to_string_pretty(&v).unwrap());
+        print_json(&c);
         return Ok(());
     }
     let n = &g.nodes[i];
@@ -200,46 +145,50 @@ fn context(g: &Graph, id: &str, as_json: bool) -> Result<(), String> {
         }
     }
     println!("{}\n", serde_json::to_string_pretty(&d).unwrap());
-    println!("## Effective constraints ({})", cons.len());
-    for c in &cons {
-        let via = if c.via_layers.is_empty() {
-            String::new()
-        } else {
-            format!(
-                ", via {}",
-                c.via_layers
-                    .iter()
-                    .map(|&l| g.nodes[l].id.clone())
-                    .collect::<Vec<_>>()
-                    .join(" > ")
-            )
-        };
-        match &c.text {
-            Some(t) => println!("- own: {t}"),
-            None => println!(
-                "- {} [{}{via}]: {}",
-                name(c.source),
-                origin(c.origin),
-                body(&g.nodes[c.source])
-            ),
+    let name = |id: &str, title: &str| format!("{id} ({title})");
+    println!("## Effective constraints ({})", c.constraints.len());
+    for k in &c.constraints {
+        match (&k.text, &k.body) {
+            (Some(t), _) => println!("- own: {t}"),
+            (None, body) => {
+                let via = if k.via_layers.is_empty() {
+                    String::new()
+                } else {
+                    format!(", via {}", k.via_layers.join(" > "))
+                };
+                println!(
+                    "- {} [{}{via}]: {}",
+                    name(&k.source, &k.title),
+                    k.origin,
+                    body.as_deref().unwrap_or("")
+                );
+            }
         }
     }
-    println!("\n## Contained in ({})", anc.len());
-    for &(j, h) in &anc {
-        println!("- {} [{h} hop(s)]", name(j));
+    println!("\n## Contained in ({})", c.ancestors.len());
+    for a in &c.ancestors {
+        println!("- {} [{} hop(s)]", name(&a.id, &a.title), a.hops);
     }
-    println!("\n## Depends on, transitive ({})", deps.len());
-    for &(j, h) in &deps {
-        println!("- {} [{h} hop(s)]: {}", name(j), body(&g.nodes[j]));
+    println!("\n## Depends on, transitive ({})", c.dependencies.len());
+    for d in &c.dependencies {
+        println!(
+            "- {} [{} hop(s)]: {}",
+            name(&d.id, &d.title),
+            d.hops,
+            d.body
+        );
     }
-    if !decs.is_empty() {
-        println!("\n## Decisions propagated through layers ({})", decs.len());
-        for p in &decs {
+    if !c.layer_decisions.is_empty() {
+        println!(
+            "\n## Decisions propagated through layers ({})",
+            c.layer_decisions.len()
+        );
+        for p in &c.layer_decisions {
             println!(
                 "- {} [distance {}]: {}",
-                name(p.decision),
+                name(&p.id, &p.title),
                 p.distance,
-                body(&g.nodes[p.decision])
+                p.body
             );
         }
     }
@@ -247,31 +196,23 @@ fn context(g: &Graph, id: &str, as_json: bool) -> Result<(), String> {
 }
 
 fn stats(g: &Graph, as_json: bool) {
-    let count = |keys: Vec<&String>| {
-        let mut m = std::collections::BTreeMap::new();
-        for k in keys {
-            *m.entry(k.clone()).or_insert(0usize) += 1;
-        }
-        m
-    };
-    let types = count(g.nodes.iter().map(|n| &n.ty).collect());
-    let edges = count(g.edges.iter().map(|e| &e.ty).collect());
+    let s = query::stats(g);
     if as_json {
-        let v = json!({"nodes": g.nodes.len(), "edges": g.edges.len(), "dangling": g.dangling.len(),
-                       "node_types": types, "edge_types": edges});
-        println!("{}", serde_json::to_string_pretty(&v).unwrap());
+        print_json(&s);
         return;
     }
     println!(
         "nodes {}  edges {}  dangling {}",
-        g.nodes.len(),
-        g.edges.len(),
-        g.dangling.len()
+        s.nodes, s.edges, s.dangling
     );
     println!("node types:");
-    types.iter().for_each(|(k, v)| println!("  {k}\t{v}"));
+    s.node_types
+        .iter()
+        .for_each(|(k, v)| println!("  {k}\t{v}"));
     println!("edge types:");
-    edges.iter().for_each(|(k, v)| println!("  {k}\t{v}"));
+    s.edge_types
+        .iter()
+        .for_each(|(k, v)| println!("  {k}\t{v}"));
 }
 
 fn run(cli: Cli) -> Result<u8, String> {
@@ -340,10 +281,7 @@ fn run(cli: Cli) -> Result<u8, String> {
         }
         Cmd::Fmt { check } => {
             if check {
-                // Work on a copy so `--check` never touches the graph.
-                let tmp = copy_to_temp(dir)?;
-                let changed = Dir::open(&tmp)?.fmt()?;
-                std::fs::remove_dir_all(&tmp).ok();
+                let changed = Dir::open(dir)?.fmt_plan()?;
                 changed.iter().for_each(|p| println!("would change {p}"));
                 return Ok(u8::from(!changed.is_empty()));
             }
@@ -361,12 +299,11 @@ fn run(cli: Cli) -> Result<u8, String> {
         }
         Cmd::Stats { json } => stats(&Graph::from_dir(dir)?, json),
         Cmd::Lint { strict } => {
-            let found = lint::lint_dir(dir)?;
+            let (found, c) = lint::lint_spec(&SpecDir::open(dir)?)?;
             for f in &found {
                 println!("[{}] {}: {}", f.code, f.node, f.message);
             }
             println!("{} finding(s)", found.len());
-            let c = lint::components(&Graph::from_dir(dir)?);
             println!("components: {} (largest {} node(s))", c.count, c.largest);
             for island in &c.islands {
                 println!("island ({} node(s)): {}", island.len(), island.join(" "));
@@ -375,28 +312,6 @@ fn run(cli: Cli) -> Result<u8, String> {
         }
     }
     Ok(0)
-}
-
-/// Copy graph.json and nodes/ (what `fmt` can touch) to a fresh temp dir.
-fn copy_to_temp(dir: &std::path::Path) -> Result<PathBuf, String> {
-    fn copy(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
-        std::fs::create_dir_all(to)?;
-        for e in std::fs::read_dir(from)? {
-            let e = e?;
-            let t = to.join(e.file_name());
-            if e.file_type()?.is_dir() {
-                copy(&e.path(), &t)?;
-            } else {
-                std::fs::copy(e.path(), t)?;
-            }
-        }
-        Ok(())
-    }
-    let src = ursus_core::specdir::find_graph_dir(dir)?;
-    let tmp = std::env::temp_dir().join(format!("ursus-fmt-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp);
-    copy(&src, &tmp).map_err(|e| e.to_string())?;
-    Ok(tmp)
 }
 
 fn main() -> ExitCode {

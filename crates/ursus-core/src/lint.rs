@@ -6,6 +6,7 @@
 //! (`pin_missing` / `pin_mismatch` from [`crate::check`]).
 use crate::model::Graph;
 use crate::query::{reachable, Direction};
+use crate::specdir::SpecDir;
 use serde_json::Value;
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -136,9 +137,14 @@ pub fn lint_graph(g: &Graph) -> Vec<Finding> {
 
 /// Heuristics plus stale/missing pins, for the graph in `dir`.
 pub fn lint_dir(dir: &Path) -> Result<Vec<Finding>, String> {
-    let mut out = lint_graph(&Graph::from_dir(dir)?);
-    let graph_json = crate::specdir::find_graph_dir(dir)?.join("graph.json");
-    let r = crate::check::check_dir(&graph_json, false)?;
+    lint_spec(&SpecDir::open(dir)?).map(|(f, _)| f)
+}
+
+/// Findings and components of an opened graph, loading it once.
+pub fn lint_spec(spec: &SpecDir) -> Result<(Vec<Finding>, Components), String> {
+    let g = Graph::from_spec(spec)?;
+    let mut out = lint_graph(&g);
+    let r = crate::check::check_spec(spec, false);
     out.extend(
         r.errors
             .into_iter()
@@ -150,7 +156,8 @@ pub fn lint_dir(dir: &Path) -> Result<Vec<Finding>, String> {
                 message: i.message,
             }),
     );
-    Ok(out)
+    let c = components(&g);
+    Ok((out, c))
 }
 
 #[cfg(test)]

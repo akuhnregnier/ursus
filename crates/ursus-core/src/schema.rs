@@ -54,9 +54,6 @@ impl Kind {
 /// Common prefix of the schema `$id`s.
 pub const BASE: &str = "https://ursus.invalid/schemas/";
 
-/// Id namespace of the schemas this format came from; graphs naming it in `$schema` are still accepted.
-pub const LEGACY_BASE: &str = "https://sgui.invalid/schemas/";
-
 fn validator(kind: Kind) -> &'static Validator {
     static CELLS: [OnceLock<Validator>; 4] = [
         OnceLock::new(),
@@ -89,14 +86,19 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    /// `$schema` is any string: graphs written against the legacy sgui ids validate like ursus ones.
+    /// `$schema`, when present, must be exactly the ursus id of the document kind; any other id (including
+    /// the former `sgui` ones) is rejected.
     #[test]
-    fn ursus_and_legacy_sgui_schema_ids_are_both_accepted() {
-        for base in [BASE, LEGACY_BASE] {
-            let node = json!({"$schema": format!("{base}node.schema.json"), "id": "F", "type": "feature",
-                              "title": "A feature", "description": "d"});
-            assert!(validate(Kind::Node, &node).is_ok(), "{base}");
-        }
+    fn only_the_ursus_schema_id_is_accepted() {
+        let doc = |id: &str| json!({"$schema": id, "id": "F", "type": "feature", "title": "A feature", "description": "d"});
+        assert!(validate(Kind::Node, &doc(&Kind::Node.id())).is_ok());
         assert!(Kind::Node.id().starts_with(BASE));
+        for bad in [
+            "https://sgui.invalid/schemas/node.schema.json",
+            "https://ursus.invalid/schemas/graph.schema.json",
+        ] {
+            let errs = validate(Kind::Node, &doc(bad)).unwrap_err();
+            assert!(errs[0].starts_with("/$schema"), "{errs:?}");
+        }
     }
 }

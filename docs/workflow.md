@@ -3,7 +3,7 @@
 The graph is the contract between a person and an agent: people decide what the system must do and why; agents implement and verify against nodes. Everything an agent needs for a task is reachable from one node.
 
 !!! note
-    ursus has no MCP server. Agents read and write the JSON files and run the CLI. Command names below are those of the [CLI reference](cli.md); sgui's `just spec ID` (print a node and what links to it) is the closest existing equivalent of a lookup.
+    ursus has no MCP server. Agents read and write the JSON files and run the CLI: `ursus show ID` prints a node and its links, `ursus context ID` gathers everything below in one call (see the [CLI reference](cli.md)).
 
 ## Implement a behavior
 

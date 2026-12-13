@@ -12,8 +12,8 @@ ursus [-g PATH] <command> [args]
 
 ```bash
 cargo install --path crates/ursus-cli     # installs the `ursus` binary
-cargo run -q -p ursus-cli -- check --strict -g ../sgui
-just ursus show NAV-03 -g ../sgui         # the same, through the justfile
+cargo run -q -p ursus-cli -- check --strict -g specgraph
+just ursus show NAV-03 -g specgraph         # the same, through the justfile
 ```
 
 ## Exit codes
@@ -45,7 +45,7 @@ Error codes: `duplicate_id`, `invalid_ref`, `missing_path`, `root_missing`, `mis
 
 !!! example
     ```text
-    $ ursus check --strict -g ../sgui
+    $ ursus check --strict -g specgraph
     ok: 0 error(s), 0 warning(s)
     ```
 
@@ -130,7 +130,7 @@ ursus fmt [--check] [-g PATH]
 
 Rewrites every node file and `graph.json` as 2-space JSON with a trailing newline, keeping key order, and refreshes the index `sha256` values.
 
-- `--check`: Works on a temporary copy and lists `would change PATH` for each file that differs. Exits `1` if any file would change.
+- `--check`: Dry run (writes nothing) that lists `would change PATH` for each file that differs. Exits `1` if any file would change.
 
 !!! warning
     `fmt` does not refresh pins. Run [`pin`](#pin) after formatting when derived sources changed.
@@ -152,7 +152,7 @@ ursus stats [--json] [-g PATH]
 Prints node, edge and dangling-link counts, then counts per node type and per edge type.
 
 ```text
-$ ursus stats -g ../sgui
+$ ursus stats -g specgraph
 nodes 184  edges 402  dangling 0
 node types:
   behavior	106
@@ -192,10 +192,10 @@ island (1 node(s)): LONE
 ## Decisions
 
 !!! info "Schema ids"
-    ursus uses its own ids, `https://ursus.invalid/schemas/{graph,node,graph-index,manifest-lock}.schema.json`, which are never fetched. `$schema` is any string, so the legacy `https://sgui.invalid/schemas/...` ids still validate. sgui's `specgraph/` passes `check --strict` unchanged, with the same verdict as sgui.
+    ursus uses its own ids, `https://ursus.invalid/schemas/{graph,node,graph-index,manifest-lock}.schema.json`, which are never fetched. `$schema` is optional; when present it must be exactly the id of the document's kind, any other value is a schema error.
 
 !!! info "Golden data"
-    The golden data was copied from sgui with paths made relative. Examples 08 to 10 were dropped because of their size (14 MB). The suite covers check cases (70 after the U5 rules),  in both modes, 20 query graphs, and 409 schema verdicts.
+    The golden data was recorded against upstream specgraph, with paths made relative. The suite covers check cases (70 after the U5 rules),  in both modes, 20 query graphs, and 410 schema verdicts.
 
 !!! info "Constraint semantics"
     Constraint and propagation rules use the fixed specgraph defaults: `contains`, `constrains`, `depends_on`, `supersedes`, layer type `layer`, grouping types `feature` and `layer`, and decision type `decision`. There is no mapping layer.

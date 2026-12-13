@@ -14,7 +14,7 @@ Findings are errors, except missing pins (see below). The golden test data pins 
 | `pin_missing` | warning | error |
 | all other findings | error | error |
 
-The sgui implementation exits `0` when there are no errors, `1` when there are findings, `2` when the input cannot be read. The ursus CLI follows this; see the [CLI reference](cli.md).
+`ursus check` exits `0` when there are no errors, `1` when there are findings, `2` when the input cannot be read. The ursus CLI follows this; see the [CLI reference](cli.md).
 
 ## Integrity codes
 
@@ -24,7 +24,7 @@ The sgui implementation exits `0` when there are no errors, `1` when there are f
 | `duplicate_id` | an id appears twice in `graph.json` | the id | |
 | `missing_path` | an entry has no valid `path` | the id | |
 | `root_missing` | `root` names a node that is not listed | the root id | |
-| `missing_file` | the node file does not exist | the id | |
+| `missing_file` | the node file does not exist, or its index `path` is absolute or contains `..` (never read) | the id | |
 | `parse_error` | the file is not valid JSON | the id | |
 | `not_object` | the file holds JSON that is not an object (a JSON array counts as `not_object` here) | the id | |
 | `id_mismatch` | the id in `graph.json` differs from the `id` inside the file | the index id | the file's id |
@@ -84,7 +84,7 @@ ERROR [schema] nodes/behaviors/TODO-01.json: /severity: False schema does not al
 FAIL: ...
 ```
 
-The output format above is that of the sgui `check` command the checker comes from; one fix can clear several findings (a self link is also a cycle).
+The output format above is that of `ursus check`; one fix can clear several findings (a self link is also a cycle).
 
 ## The other documents
 

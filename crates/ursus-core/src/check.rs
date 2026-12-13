@@ -10,42 +10,13 @@
 //! The checker works on in-memory data through [`Files`], so it is not tied to the file system;
 //! [`check_dir`] is the native convenience wrapper.
 use crate::model::Graph;
+use crate::specdir::SpecDir;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
-/// The seven specgraph edge types checked here.
-pub const EDGE_TYPES: [&str; 7] = [
-    "contains",
-    "depends_on",
-    "constrains",
-    "implements",
-    "derived_from",
-    "verified_by",
-    "supersedes",
-];
-
-/// Node types a foundation may `depends_on` (docs: "decision/policy/foundation only").
-pub const FOUNDATION_DEPENDS_ALLOWED: [&str; 3] = ["decision", "policy", "foundation"];
-
-/// Allowed `(source type, target type)` pairs of `implements` edges. See `docs/edge-types.md` for the
-/// passage behind each pair.
-pub const IMPLEMENTS_ALLOWED: [(&str, &str); 4] = [
-    ("behavior", "domain"),
-    ("api_contract", "domain"),
-    ("behavior", "api_contract"),
-    ("behavior", "ui_contract"),
-];
-
-/// Allowed `(source type, target type)` pairs of `verified_by` edges. See `docs/edge-types.md`.
-pub const VERIFIED_BY_ALLOWED: [(&str, &str); 5] = [
-    ("behavior", "pipeline"),
-    ("behavior", "equivalence_contract"),
-    ("equivalence_contract", "pipeline"),
-    ("behavior", "policy"),
-    ("policy", "decision"),
-];
+pub use crate::vocab::{FOUNDATION_DEPENDS_ALLOWED, IMPLEMENTS_ALLOWED, VERIFIED_BY_ALLOWED};
 
 /// One finding. `code` is stable (see `tests/golden/README.md`); `node` is the node the finding is about
 /// (empty when it concerns the index as a whole) and `target` the other node, where there is one.
@@ -82,22 +53,20 @@ impl Files for HashMap<String, Vec<u8>> {
     }
 }
 
-struct DirFiles<'a>(&'a Path);
-
-impl Files for DirFiles<'_> {
+impl Files for SpecDir {
     fn read(&self, rel: &str) -> Option<Vec<u8>> {
-        std::fs::read(self.0.join(rel)).ok()
+        SpecDir::read(self, rel)
     }
+}
+
+/// Check an opened specgraph.
+pub fn check_spec(spec: &SpecDir, strict: bool) -> Report {
+    check(spec.index(), spec, strict)
 }
 
 /// Check the specgraph whose index is `graph_json` (node paths resolve against its directory).
 pub fn check_dir(graph_json: &Path, strict: bool) -> Result<Report, String> {
-    let text = std::fs::read_to_string(graph_json)
-        .map_err(|e| format!("{}: {e}", graph_json.display()))?;
-    let graph: Value =
-        serde_json::from_str(&text).map_err(|e| format!("{}: {e}", graph_json.display()))?;
-    let dir = graph_json.parent().unwrap_or(Path::new("."));
-    Ok(check(&graph, &DirFiles(dir), strict))
+    Ok(check_spec(&SpecDir::open(graph_json)?, strict))
 }
 
 pub fn sha256_hex(bytes: &[u8]) -> String {
@@ -318,7 +287,7 @@ pub fn check(graph: &Value, files: &dyn Files, strict: bool) -> Report {
             );
             continue;
         };
-        for et in EDGE_TYPES {
+        for et in crate::vocab::EDGE_TYPES.map(|e| e.name) {
             let Some(list) = links.get(et) else { continue };
             let Some(list) = list.as_array() else {
                 touched.insert(from);
