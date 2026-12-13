@@ -1,19 +1,192 @@
 # CLI reference
 
-!!! warning "TODO: not yet written"
-    This page is a stub. The CLI reference (`~/wiki/ursus-cli-reference.md`) did not exist when these docs were written. It is filled in once the `ursus` CLI (slice U1) lands. Nothing below is verified against the implementation.
-
-## What is known now
-
-The schema and integrity checks that `ursus check` runs come from sgui's `sgui check`, which has this verified interface:
+`ursus` validates, inspects and edits a spec graph (`graph.json` plus `nodes/`). Every command takes the graph location the same way.
 
 ```text
-sgui check [--graph <GRAPH>] [--strict]
-  --graph   graph.json, its directory, or a repo root holding specgraph/   [default: .]
-  --strict  missing derived_from pins are errors, not warnings
-exit 0 = ok, 1 = findings, 2 = input unreadable
+ursus [-g PATH] <command> [args]
 ```
 
-## Planned commands (from the project plan, names may change)
+- `-g`, `--graph PATH` (global, default `.`): A directory holding `graph.json`, or a repo root holding `specgraph/`.
 
-`check [--strict]`, `show ID`, `search`, `context ID`, `new node`, `link`, `unlink`, `fmt`/`pin`, `stats`, `lint`.
+## Install and run
+
+```bash
+cargo install --path crates/ursus-cli     # installs the `ursus` binary
+cargo run -q -p ursus-cli -- check --strict -g ../sgui
+just ursus show NAV-03 -g ../sgui         # the same, through the justfile
+```
+
+## Exit codes
+
+| code | meaning |
+|---|---|
+| `0` | ok |
+| `1` | findings (`check`, `lint --strict`, `fmt --check`) |
+| `2` | unreadable graph, bad usage, unknown id, or a refused write |
+
+Errors are printed on stderr as `error: ...`.
+
+!!! tip "Use `check` in scripts"
+    `ursus check --strict` is the gate: it exits `1` on any error and `2` when the graph cannot be read at all, so `&&` chains and CI steps can branch on the code.
+
+## Commands
+
+### `check`
+
+```text
+ursus check [--strict] [-g PATH]
+```
+
+Runs the JSON Schemas (`graph.json`, every node, and `graph.index.json` or `manifest.lock.json` when present) and the integrity checks. Findings go to stderr as `ERROR [code] message` or `WARN  [code] message`. The summary goes to stdout as `ok: N error(s), M warning(s)`.
+
+- `--strict`: Turns `pin_missing` (a `derived_from` link without a pin) from a warning into an error.
+
+Error codes: `duplicate_id`, `invalid_ref`, `missing_path`, `root_missing`, `missing_file`, `parse_error`, `not_object`, `id_mismatch`, `expected_type_mismatch`, `sha256_mismatch`, `links_not_object`, `links_not_array`, `invalid_target`, `self_link`, `missing_target`, `layer_depends_feature`, `foundation_depends_invalid`, `depends_on_cycle`, `ambiguous_propagation`, `pin_missing`, `pin_mismatch`, `schema`. See [Validation and error codes](validation.md) for what each one means.
+
+!!! example
+    ```text
+    $ ursus check --strict -g ../sgui
+    ok: 0 error(s), 0 warning(s)
+    ```
+
+### `show`
+
+```text
+ursus show ID [--json] [-g PATH]
+```
+
+Prints the node as JSON (with `$schema` stripped), then `links out` and `linked from`, each as an edge, id and title. Dangling targets are listed. Unknown ids exit `2`.
+
+- `--json`: Prints `{node, links_out, links_in}` instead.
+
+### `search`
+
+```text
+ursus search TERM... [-g PATH]
+```
+
+Case-insensitive substring search over id, title, description, expectation, statement, verification and metadata (rationale, notes, owner, tags, rejected alternatives). Prints one `ID<TAB>title` line per match.
+
+### `context`
+
+```text
+ursus context ID [--json] [-g PATH]
+```
+
+Everything an agent needs to implement a node:
+
+- the node body;
+- the effective constraints, from its own `constraints[]` strings and from constraining nodes, each with its origin (`direct`, `layer`, or `direct+layer`), its `via` layers, and its constraint text;
+- the contains-ancestors;
+- the transitive `depends_on` dependencies, with hop count and text;
+- decisions propagated through layers.
+
+With `--json` it returns `constraints`, `ancestors`, `dependencies` and `layer_decisions`.
+
+### `new`
+
+```text
+ursus new TYPE ID --title T [--description D] [--expectation E] [--statement S]
+          [--category C] [--severity hard|soft] [--verification V]...
+          [--rationale R] [--parent P] [-g PATH]
+```
+
+Creates `nodes/<plural of TYPE>/ID.json` and adds its index entry. With `--parent P` it also adds `P contains ID`.
+
+The node is validated against the node schema before anything is written. An invalid node writes nothing, exits `2`, and lists the violations.
+
+| type | required fields |
+|---|---|
+| `feature`, `layer` | `description` |
+| `behavior` | `expectation` and `verification` |
+| `decision` | `statement`, `category`, `verification`, `rationale` |
+| `policy` | `statement`, `severity`, `verification` |
+| other contract types | `statement` and `verification` |
+
+Several `--verification` values are joined with `; ` for a behavior. The id matches `^[A-Z][A-Z0-9-]*`. Features and layers are limited to 20 characters.
+
+!!! note
+    The index entry gets a `sha256` only when the index already uses one.
+
+### `link` and `unlink`
+
+```text
+ursus link FROM EDGE TO [-g PATH]
+ursus unlink FROM EDGE TO [-g PATH]
+```
+
+Edits `FROM`'s `links.EDGE`. `EDGE` is one of `contains`, `depends_on`, `constrains`, `implements`, `derived_from`, `verified_by`, `supersedes`.
+
+- Both nodes must exist, and self links are refused.
+- Both commands are idempotent. Linking twice prints `already linked`; unlinking a missing link prints `no such link`.
+- `unlink` removes empty link lists and an empty `links` object.
+- The index `sha256` follows the change.
+
+### `fmt`
+
+```text
+ursus fmt [--check] [-g PATH]
+```
+
+Rewrites every node file and `graph.json` as 2-space JSON with a trailing newline, keeping key order, and refreshes the index `sha256` values.
+
+- `--check`: Works on a temporary copy and lists `would change PATH` for each file that differs. Exits `1` if any file would change.
+
+!!! warning
+    `fmt` does not refresh pins. Run [`pin`](#pin) after formatting when derived sources changed.
+
+### `pin`
+
+```text
+ursus pin [ID] [-g PATH]
+```
+
+For nodes with `derived_from` links (all of them, or just `ID`), sets `pins[]` to the current source hash. The source hash is the file's sha256, or for `artifact` nodes the `artifact.sha256`. It repeats until stable and prints `NODE: pin SRC old -> new` for each change.
+
+### `stats`
+
+```text
+ursus stats [--json] [-g PATH]
+```
+
+Prints node, edge and dangling-link counts, then counts per node type and per edge type.
+
+```text
+$ ursus stats -g ../sgui
+nodes 184  edges 402  dangling 0
+node types:
+  behavior	106
+  ...
+```
+
+- `--json`: Prints the same counts as one JSON object.
+
+### `lint`
+
+```text
+ursus lint [--strict] [-g PATH]
+```
+
+Advisory minimalism and vetting heuristics. Each finding is printed as `[code] node: message`.
+
+| code | meaning |
+|---|---|
+| `orphan` | the node has no links in or out |
+| `redundant_edge` | a `depends_on` is implied by a longer `depends_on` path |
+| `near_duplicate` | two nodes of the same type have a Jaccard similarity of at least 0.8 on title and text tokens |
+| `stale_pin` | a pin is missing or differs from its source (`pin_missing` or `pin_mismatch`) |
+
+- `--strict`: Exits `1` when there are findings. Without it, `lint` always exits `0`.
+
+## Decisions
+
+!!! info "Schema ids"
+    ursus uses its own ids, `https://ursus.invalid/schemas/{graph,node,graph-index,manifest-lock}.schema.json`, which are never fetched. `$schema` is any string, so the legacy `https://sgui.invalid/schemas/...` ids still validate. sgui's `specgraph/` passes `check --strict` unchanged, with the same verdict as sgui.
+
+!!! info "Golden data"
+    The golden data was copied from sgui with paths made relative. Examples 08 to 10 were dropped because of their size (14 MB). The suite covers 58 check cases in both modes, 20 query graphs, and 409 schema verdicts.
+
+!!! info "Constraint semantics"
+    Constraint and propagation rules use the fixed specgraph defaults: `contains`, `constrains`, `depends_on`, `supersedes`, layer type `layer`, grouping types `feature` and `layer`, and decision type `decision`. There is no mapping layer.
+
+Not in this release: `--json` for `check` and `lint`, a configurable mapping, and MCP support.
