@@ -3,7 +3,7 @@
 A spec graph is read by agents with a limited context and maintained by people with limited patience. Every node must earn its place. These are the properties ursus aims for. Each is marked with how far tools can see it today.
 
 !!! warning "Status of this page"
-    The format itself defines structural limits (listed per property). The "heuristic" parts are guidance from the upstream documentation, and the vet heuristics planned for ursus (orphans, near-duplicates, stale pins) are not yet specified here; see the [CLI reference](cli.md) for what exists.
+    The format itself defines structural limits (listed per property). The "heuristic" parts are guidance from the upstream documentation, and the vet heuristics planned for ursus (redundant edges, near-duplicates, stale pins, components) are not yet specified here; see the [CLI reference](cli.md) for what exists.
 
 ## 1. Atomic
 
@@ -31,7 +31,7 @@ Draft and approved come from version control. No status, date or progress fields
 
 ## 7. Everything reachable and attached
 
-Each behavior should sit in a feature (`contains`); each rule should constrain something. A node with no links is allowed by the checker, but it is invisible to propagation, so it is usually a mistake. *Heuristic:* orphans.
+Each behavior should sit in a feature (`contains`); each rule should constrain something. A node with no edges at all is an `orphan` error in `check` (except in a one-node graph). Separate small islands are reported by `ursus lint` (components).
 
 ## 8. Dependencies are real
 

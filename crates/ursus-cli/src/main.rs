@@ -366,6 +366,11 @@ fn run(cli: Cli) -> Result<u8, String> {
                 println!("[{}] {}: {}", f.code, f.node, f.message);
             }
             println!("{} finding(s)", found.len());
+            let c = lint::components(&Graph::from_dir(dir)?);
+            println!("components: {} (largest {} node(s))", c.count, c.largest);
+            for island in &c.islands {
+                println!("island ({} node(s)): {}", island.len(), island.join(" "));
+            }
             return Ok(u8::from(strict && !found.is_empty()));
         }
     }

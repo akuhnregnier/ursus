@@ -10,7 +10,7 @@ ursus check --strict -g path/to/graph      # schemas + integrity; exit 0 ok, 1 f
 ursus context NAV-03 -g path/to/graph      # effective constraints, ancestors, transitive dependencies
 ursus new behavior B-01 --title "..." --expectation "..." --verification "just test" --parent F-01
 ursus link B-01 depends_on DEC-01
-ursus lint                                 # orphans, redundant depends_on, near-duplicates, stale pins
+ursus lint                                 # redundant depends_on, near-duplicates, stale pins, components
 ```
 
 Subcommands: `check show search context new link unlink fmt pin stats lint`. `-g/--graph` defaults to `.`

@@ -42,7 +42,6 @@ Each `decision` has a `category` (`architecture`, `stack`, `pattern`, `interface
 
 A `foundation` is repository scaffolding that must exist before features can be built: directory layout, toolchain, migration tooling, test project. It is contract-shaped (`statement`, `verification[]`).
 
-- A foundation must not `depends_on` a `layer`, `feature` or `behavior` (`foundation_depends_invalid`).
-- By the format documentation a foundation should depend only on decisions, policies and other foundations; the checker enforces just the three forbidden target types, so for instance depending on a `domain` is accepted.
+- A foundation may `depends_on` only a `decision`, `policy` or `foundation`; any other target type is `foundation_depends_invalid`. Upstream (`node-types/foundation.md`): "`depends_on` targets must be `decision`, `policy`, or `foundation` only." The upstream checker only rejects `layer`, `feature` and `behavior`; ursus enforces the documented allowlist, so a foundation depending on a `domain` or an extension type is an error here.
 - Foundations typically carry shell-command verifications (`test -d src`, `npm run migrate -- --dry-run`). The documentation asks that they be self-contained; this is a convention, not a check.
 - A layer or feature may depend on a foundation to say "needs this scaffolding first" (`DATA` depends on `FND-REPO-01` in the example above).

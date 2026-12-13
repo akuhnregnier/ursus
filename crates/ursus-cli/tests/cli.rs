@@ -119,5 +119,9 @@ fn write_commands_keep_the_graph_strictly_valid() {
         .code(0);
     run(&["fmt", "--check"]).assert().code(0);
     run(&["check", "--strict"]).assert().code(0);
-    assert!(out(&mut run(&["lint"])).contains("finding(s)"));
+    let lint = out(&mut run(&["lint"]));
+    assert!(lint.contains("finding(s)"), "{lint}");
+    // ZED and ZED-01 are linked to each other only: a second component.
+    assert!(lint.contains("components: 2 (largest "), "{lint}");
+    assert!(lint.contains("island (2 node(s)): ZED ZED-01"), "{lint}");
 }

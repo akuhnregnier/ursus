@@ -5,7 +5,7 @@ Validation has two levels, both run by a full check:
 1. **Schema validation** of `graph.json`, every node file, and (if present) `graph.index.json` and `manifest.lock.json`, against ursus' own JSON Schemas (JSON Schema 2020-12; `$id` URLs are identifiers and are never fetched). A violation is reported with code `schema`, the file and the JSON pointer.
 2. **Integrity checks** on the graph as a whole. Each finding has a stable `code`, the `node` it is about (empty for the index as a whole) and sometimes a `target`.
 
-Findings are errors, except missing pins (see below). The golden test data pins both levels: 47 integrity cases in both modes and 409 schema verdicts.
+Findings are errors, except missing pins (see below). The golden test data pins both levels: integrity cases (including the orphan, `contains` cycle, `implements` and `verified_by` rules) in both modes and 409 schema verdicts.
 
 ## Modes and exit status
 
@@ -36,8 +36,12 @@ The sgui implementation exits `0` when there are no errors, `1` when there are f
 | `self_link` | a node links to itself | the node | itself |
 | `missing_target` | a link points at an id that is not in the graph | the node | the missing id |
 | `layer_depends_feature` | a `layer` `depends_on` a `feature` | the layer | the feature |
-| `foundation_depends_invalid` | a `foundation` `depends_on` a `layer`, `feature` or `behavior` | the foundation | the target |
+| `foundation_depends_invalid` | a `foundation` `depends_on` anything but a `decision`, `policy` or `foundation` | the foundation | the target |
 | `depends_on_cycle` | the `depends_on` graph has a cycle (first one found, `A -> B -> A`) | first id in the cycle | |
+| `contains_cycle` | `contains` graph has a cycle (first one found, `A -> B -> A`) | first id in cycle | |
+| `implements_invalid` | `implements` link whose source/target type pair is not allowed, see [edge types](edge-types.md#checks-on-implements-and-verified_by) | source | target |
+| `verified_by_invalid` | `verified_by` link whose source/target type pair is not allowed | source | target |
+| `orphan` | node has no edges in or out (see [Orphans](#orphans)) | node | |
 | `ambiguous_propagation` | a node inherits several active decisions of one category through layers | the node | the category |
 | `pin_missing` | a node has `derived_from` X but no pin for X (warning, error with `--strict`) | the node | X |
 | `pin_mismatch` | the pinned sha256 differs from the current hash of X | the node | X |
@@ -45,6 +49,10 @@ The sgui implementation exits `0` when there are no errors, `1` when there are f
 
 !!! info "Message texts"
     The code is the stable part. Message wording is the implementation's; the golden data records the upstream wording alongside the code.
+
+### Orphans
+
+An `orphan` is a node with no edge in either direction. Only links to an existing node other than the node itself count; a node whose only links are dangling or malformed gets that finding instead, not an orphan on top. It is an error in default and `--strict` mode alike. The one exception is a graph with exactly one node.
 
 ### How hashes are computed
 

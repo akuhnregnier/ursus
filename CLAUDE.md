@@ -7,7 +7,7 @@ Validate, inspect and edit spec graphs (`graph.json` + `nodes/`); extracted from
 - Core stays pure and lean: reuse crates (`serde_json` with `preserve_order`, `jsonschema`, `sha2`); add dependencies only when needed.
 - Co-located unit tests are fine; integration tests and golden DATA live under `crates/*/tests/`.
 - Golden data (`crates/ursus-core/tests/golden/`, README there) is never regenerated: to change behaviour edit the data deliberately and say why in that README. Golden tests run in plain `cargo test` (no node, no network).
-- Schema ids: ours are `https://ursus.invalid/schemas/*.schema.json` (never fetched); the legacy `https://sgui.invalid/...` in `$schema` is accepted (`$schema` is any string), so sgui's `specgraph/` passes unchanged. Golden changes vs sgui: 58 check cases, 20 query graphs (examples 08-10 dropped for size), all 409 schema verdicts.
+- Schema ids: ours are `https://ursus.invalid/schemas/*.schema.json` (never fetched); the legacy `https://sgui.invalid/...` in `$schema` is accepted (`$schema` is any string), so legacy sgui graphs load. Golden changes vs sgui: 70 check cases (U5 added 12, see the golden README), 20 query graphs (examples 08-10 dropped for size), all 409 schema verdicts.
 - Writes go through `ursus_core::edit::Dir` only: node file + index entry (`expectedType`, `sha256` if the index uses it) change together; files are 2-space JSON + trailing newline (`ursus fmt --check` is clean on sgui's graph).
 
 ## Map

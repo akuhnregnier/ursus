@@ -35,6 +35,8 @@ fn finding(code: &str, node: &str, target: &str) -> Finding {
         | "missing_target"
         | "layer_depends_feature"
         | "foundation_depends_invalid"
+        | "implements_invalid"
+        | "verified_by_invalid"
         | "pin_missing"
         | "pin_mismatch"
         | "ambiguous_propagation" => target,
@@ -107,8 +109,8 @@ fn integrity_checks_match_golden() {
         }
         cases += 1;
     }
-    assert!(cases >= 58, "{cases} cases");
-    assert!(classes.len() >= 18, "error classes covered: {classes:?}");
+    assert!(cases >= 70, "{cases} cases");
+    assert!(classes.len() >= 24, "error classes covered: {classes:?}");
 }
 
 #[test]
@@ -167,22 +169,38 @@ fn schema_verdicts_match_golden() {
     );
 }
 
+/// Example graphs and the specgraph snapshot are schema-valid and pass `check --strict`, except for the
+/// violations of the newer rules (orphans, `implements` types) that `check.json` records for the
+/// sgui-generated copies; the sgui side fixes those at the source.
 #[test]
 fn example_graphs_and_own_specgraph_pass_schemas_and_checks_strictly() {
+    let all = read(&golden().join("check.json"));
     let mut dirs: Vec<PathBuf> = std::fs::read_dir(golden().join("examples"))
         .unwrap()
         .map(|e| e.unwrap().path())
         .collect();
     dirs.push(golden().join("graphs/spec-snapshot"));
     for d in &dirs {
+        let name = d.file_name().unwrap().to_str().unwrap();
+        let key = if name == "spec-snapshot" {
+            name.to_owned()
+        } else {
+            format!("example:{name}")
+        };
         let r = validate::validate_dir(d, true).unwrap();
-        let msgs: Vec<_> = r
+        let mut got: Vec<Finding> = r
             .errors
             .iter()
             .chain(&r.warnings)
-            .map(|i| i.message.clone())
+            .map(|i| finding(i.code, &i.node, i.target.as_deref().unwrap_or("")))
             .collect();
-        assert!(msgs.is_empty(), "{}: {msgs:?}", d.display());
+        got.sort();
+        assert_eq!(
+            got,
+            golden_findings(&all[&key]["strict"]["errors"]),
+            "{}",
+            d.display()
+        );
     }
     assert!(dirs.len() >= 8);
 }

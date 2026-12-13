@@ -1,6 +1,7 @@
 //! Minimalism / vetting heuristics on top of the integrity check. Advisory: nothing here makes a graph invalid.
 //!
-//! Codes: `orphan` (no links in or out), `redundant_edge` (a `depends_on` already implied by a longer
+//! Orphans are an error in [`crate::check`], not a lint finding. [`components`] adds an informational report
+//! of the weakly connected components. Codes: `redundant_edge` (a `depends_on` already implied by a longer
 //! `depends_on` path), `near_duplicate` (same type, near-identical title or normative text), `stale_pin`
 //! (`pin_missing` / `pin_mismatch` from [`crate::check`]).
 use crate::model::Graph;
@@ -46,25 +47,51 @@ fn text_of(data: &Value) -> String {
         .join(" ")
 }
 
+/// Weakly connected components (edge direction ignored; dangling links do not connect anything).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Components {
+    pub count: usize,
+    /// Node count of the largest component.
+    pub largest: usize,
+    /// Every component but the largest (first in node order on ties), as node ids in node order,
+    /// biggest first.
+    pub islands: Vec<Vec<String>>,
+}
+
+pub fn components(g: &Graph) -> Components {
+    let mut parent: Vec<usize> = (0..g.nodes.len()).collect();
+    fn find(p: &mut [usize], mut x: usize) -> usize {
+        while p[x] != x {
+            p[x] = p[p[x]];
+            x = p[x];
+        }
+        x
+    }
+    for e in &g.edges {
+        let (a, b) = (find(&mut parent, e.from), find(&mut parent, e.to));
+        parent[a] = b;
+    }
+    let mut groups: Vec<Vec<String>> = Vec::new();
+    let mut slot = std::collections::HashMap::new();
+    for i in 0..g.nodes.len() {
+        let root = find(&mut parent, i);
+        let k = *slot.entry(root).or_insert_with(|| {
+            groups.push(Vec::new());
+            groups.len() - 1
+        });
+        groups[k].push(g.nodes[i].id.clone());
+    }
+    // Stable sort: equal sizes keep the order of their first node.
+    groups.sort_by_key(|c| std::cmp::Reverse(c.len()));
+    Components {
+        count: groups.len(),
+        largest: groups.first().map_or(0, Vec::len),
+        islands: groups.into_iter().skip(1).collect(),
+    }
+}
+
 pub fn lint_graph(g: &Graph) -> Vec<Finding> {
     let mut out = Vec::new();
-    if g.nodes.len() > 1 {
-        let mut linked = vec![false; g.nodes.len()];
-        for e in &g.edges {
-            linked[e.from] = true;
-            linked[e.to] = true;
-        }
-        for (i, n) in g.nodes.iter().enumerate().filter(|(i, _)| !linked[*i]) {
-            let dangling = g.dangling.iter().any(|d| d.0 == n.id);
-            if !dangling {
-                out.push(Finding {
-                    code: "orphan",
-                    node: g.nodes[i].id.clone(),
-                    message: format!("{} has no links in or out", n.id),
-                });
-            }
-        }
-    }
     let dep = vec!["depends_on".to_string()];
     for e in g.edges.iter().filter(|e| e.ty == "depends_on") {
         // A longer route from -> .. -> to exists if some other direct dependency of `from` reaches `to`.
@@ -150,7 +177,7 @@ mod tests {
     }
 
     #[test]
-    fn finds_orphans_redundant_edges_and_duplicates() {
+    fn finds_redundant_edges_and_duplicates() {
         let g = graph(vec![
             node("A", "Alpha thing", &["B", "C"]),
             node("B", "Bravo item", &["C"]),
@@ -160,13 +187,8 @@ mod tests {
         ]);
         let c = codes(&g);
         assert!(c.contains(&("redundant_edge", "A".into())), "{c:?}");
-        assert!(c.contains(&("orphan", "D".into())), "{c:?}");
         assert!(c.contains(&("near_duplicate", "C".into())), "{c:?}");
-        assert_eq!(
-            c.iter().filter(|x| x.0 == "orphan").count(),
-            2,
-            "D and E: {c:?}"
-        );
+        assert!(c.iter().all(|x| x.0 != "orphan"), "{c:?}");
     }
 
     #[test]
@@ -176,5 +198,24 @@ mod tests {
             node("B", "Bravo item", &[]),
         ]);
         assert!(lint_graph(&g).is_empty());
+    }
+
+    #[test]
+    fn components_report_largest_and_islands() {
+        let g = graph(vec![
+            node("A", "Alpha thing", &["B"]),
+            node("B", "Bravo item", &[]),
+            node("C", "Charlie unit", &["D"]),
+            node("D", "Delta lone", &["E"]),
+            node("E", "Echo end", &[]),
+            node("F", "Foxtrot far", &[]),
+        ]);
+        let c = components(&g);
+        assert_eq!(c.count, 3);
+        assert_eq!(c.largest, 3);
+        assert_eq!(c.islands, vec![vec!["A", "B"], vec!["F"]]);
+        let one = components(&graph(vec![node("A", "Alpha thing", &[])]));
+        assert_eq!((one.count, one.largest, one.islands.len()), (1, 1, 0));
+        assert_eq!(components(&graph(vec![])).count, 0);
     }
 }

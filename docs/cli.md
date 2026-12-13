@@ -41,7 +41,7 @@ Runs the JSON Schemas (`graph.json`, every node, and `graph.index.json` or `mani
 
 - `--strict`: Turns `pin_missing` (a `derived_from` link without a pin) from a warning into an error.
 
-Error codes: `duplicate_id`, `invalid_ref`, `missing_path`, `root_missing`, `missing_file`, `parse_error`, `not_object`, `id_mismatch`, `expected_type_mismatch`, `sha256_mismatch`, `links_not_object`, `links_not_array`, `invalid_target`, `self_link`, `missing_target`, `layer_depends_feature`, `foundation_depends_invalid`, `depends_on_cycle`, `ambiguous_propagation`, `pin_missing`, `pin_mismatch`, `schema`. See [Validation and error codes](validation.md) for what each one means.
+Error codes: `duplicate_id`, `invalid_ref`, `missing_path`, `root_missing`, `missing_file`, `parse_error`, `not_object`, `id_mismatch`, `expected_type_mismatch`, `sha256_mismatch`, `links_not_object`, `links_not_array`, `invalid_target`, `self_link`, `missing_target`, `layer_depends_feature`, `foundation_depends_invalid`, `depends_on_cycle`, `contains_cycle`, `implements_invalid`, `verified_by_invalid`, `orphan`, `ambiguous_propagation`, `pin_missing`, `pin_mismatch`, `schema`. See [Validation and error codes](validation.md) for what each one means.
 
 !!! example
     ```text
@@ -171,12 +171,23 @@ Advisory minimalism and vetting heuristics. Each finding is printed as `[code] n
 
 | code | meaning |
 |---|---|
-| `orphan` | the node has no links in or out |
 | `redundant_edge` | a `depends_on` is implied by a longer `depends_on` path |
 | `near_duplicate` | two nodes of the same type have a Jaccard similarity of at least 0.8 on title and text tokens |
 | `stale_pin` | a pin is missing or differs from its source (`pin_missing` or `pin_mismatch`) |
 
-- `--strict`: Exits `1` when there are findings. Without it, `lint` always exits `0`.
+- `--strict`: Exits `1` when there are findings. Without it, `lint` always exits `0`. The components report below never affects the exit status.
+
+Orphans are not a lint finding: [`check`](#check) reports them as errors.
+
+After the findings, `lint` prints the weakly connected components (edge direction ignored; dangling links connect nothing):
+
+```text
+components: 3 (largest 180 node(s))
+island (2 node(s)): ZED ZED-01
+island (1 node(s)): LONE
+```
+
+`components: N (largest M node(s))` gives the count and the size of the largest component. Every other component is listed as an `island`, biggest first, with its node ids in graph order. Informational only: a graph with several components is not an error, but islands are worth a look.
 
 ## Decisions
 
@@ -184,7 +195,7 @@ Advisory minimalism and vetting heuristics. Each finding is printed as `[code] n
     ursus uses its own ids, `https://ursus.invalid/schemas/{graph,node,graph-index,manifest-lock}.schema.json`, which are never fetched. `$schema` is any string, so the legacy `https://sgui.invalid/schemas/...` ids still validate. sgui's `specgraph/` passes `check --strict` unchanged, with the same verdict as sgui.
 
 !!! info "Golden data"
-    The golden data was copied from sgui with paths made relative. Examples 08 to 10 were dropped because of their size (14 MB). The suite covers 58 check cases in both modes, 20 query graphs, and 409 schema verdicts.
+    The golden data was copied from sgui with paths made relative. Examples 08 to 10 were dropped because of their size (14 MB). The suite covers check cases (70 after the U5 rules),  in both modes, 20 query graphs, and 409 schema verdicts.
 
 !!! info "Constraint semantics"
     Constraint and propagation rules use the fixed specgraph defaults: `contains`, `constrains`, `depends_on`, `supersedes`, layer type `layer`, grouping types `feature` and `layer`, and decision type `decision`. There is no mapping layer.

@@ -2,8 +2,9 @@
 //!
 //! Complements the JSON Schemas (shape of single documents) with graph-level rules: unique ids, node files
 //! present and consistent with their index entry, link targets that exist, no self links, acyclic
-//! `depends_on`, the layer/foundation dependency rules, unambiguous layer-propagated decisions, hash
-//! (tamper) checks and `derived_from` pins. Behaviour is pinned by the golden fixtures in
+//! `depends_on`, acyclic `contains`, the layer/foundation dependency rules, the `implements` /
+//! `verified_by` node-type rules, no orphans, unambiguous layer-propagated decisions, hash (tamper)
+//! checks and `derived_from` pins. Behaviour is pinned by the golden fixtures in
 //! `tests/golden/` (see the README there).
 //!
 //! The checker works on in-memory data through [`Files`], so it is not tied to the file system;
@@ -23,6 +24,27 @@ pub const EDGE_TYPES: [&str; 7] = [
     "derived_from",
     "verified_by",
     "supersedes",
+];
+
+/// Node types a foundation may `depends_on` (docs: "decision/policy/foundation only").
+pub const FOUNDATION_DEPENDS_ALLOWED: [&str; 3] = ["decision", "policy", "foundation"];
+
+/// Allowed `(source type, target type)` pairs of `implements` edges. See `docs/edge-types.md` for the
+/// passage behind each pair.
+pub const IMPLEMENTS_ALLOWED: [(&str, &str); 4] = [
+    ("behavior", "domain"),
+    ("api_contract", "domain"),
+    ("behavior", "api_contract"),
+    ("behavior", "ui_contract"),
+];
+
+/// Allowed `(source type, target type)` pairs of `verified_by` edges. See `docs/edge-types.md`.
+pub const VERIFIED_BY_ALLOWED: [(&str, &str); 5] = [
+    ("behavior", "pipeline"),
+    ("behavior", "equivalence_contract"),
+    ("equivalence_contract", "pipeline"),
+    ("behavior", "policy"),
+    ("policy", "decision"),
 ];
 
 /// One finding. `code` is stable (see `tests/golden/README.md`); `node` is the node the finding is about
@@ -280,11 +302,14 @@ pub fn check(graph: &Value, files: &dyn Files, strict: bool) -> Report {
 
     // Links: shape, targets, self references, layer/foundation rules.
     let mut depends: Vec<(&str, Vec<&str>)> = Vec::new();
+    let mut contains: Vec<(&str, Vec<&str>)> = Vec::new();
+    let mut touched: HashSet<&str> = HashSet::new();
     for (from, node) in &nodes {
         let Some(links) = node.get("links") else {
             continue;
         };
         let Some(links) = links.as_object() else {
+            touched.insert(from); // malformed links are reported once, not again as an orphan
             out.err(
                 "links_not_object",
                 from,
@@ -296,6 +321,7 @@ pub fn check(graph: &Value, files: &dyn Files, strict: bool) -> Report {
         for et in EDGE_TYPES {
             let Some(list) = links.get(et) else { continue };
             let Some(list) = list.as_array() else {
+                touched.insert(from);
                 out.err(
                     "links_not_array",
                     from,
@@ -305,6 +331,13 @@ pub fn check(graph: &Value, files: &dyn Files, strict: bool) -> Report {
                 continue;
             };
             for t in list {
+                if let Some(t) = t.as_str().filter(|t| !t.is_empty() && *t != *from) {
+                    // A dangling link is reported as such, not as an orphan on top.
+                    touched.insert(from);
+                    if by_id.contains_key(t) {
+                        touched.insert(t);
+                    }
+                }
                 match t.as_str().filter(|s| !s.is_empty()) {
                     None => out.err(
                         "invalid_target",
@@ -327,6 +360,33 @@ pub fn check(graph: &Value, files: &dyn Files, strict: bool) -> Report {
                     Some(_) => {}
                 }
             }
+            if matches!(et, "implements" | "verified_by") {
+                let (allowed, code) = if et == "implements" {
+                    (&IMPLEMENTS_ALLOWED[..], "implements_invalid")
+                } else {
+                    (&VERIFIED_BY_ALLOWED[..], "verified_by_invalid")
+                };
+                if let Some(ft) = node.get("type").and_then(Value::as_str) {
+                    for t in list.iter().filter_map(Value::as_str) {
+                        if let Some(tt) = ty_of(t).filter(|tt| !allowed.contains(&(ft, *tt))) {
+                            out.err(
+                                code,
+                                from,
+                                Some(t),
+                                format!("{ft} {from} must not {et} {tt} {t}"),
+                            );
+                        }
+                    }
+                }
+            }
+            if et == "contains" {
+                let targets: Vec<&str> = list
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .filter(|t| t != from)
+                    .collect();
+                contains.push((from, targets));
+            }
             if et == "depends_on" {
                 let targets: Vec<&str> = list.iter().filter_map(Value::as_str).collect();
                 let from_ty = node.get("type").and_then(Value::as_str);
@@ -338,13 +398,16 @@ pub fn check(graph: &Value, files: &dyn Files, strict: bool) -> Report {
                             Some(t),
                             format!("layer {from} must not depend on feature {t}"),
                         ),
-                        (Some("foundation"), Some(tt @ ("layer" | "feature" | "behavior"))) => out
-                            .err(
+                        (Some("foundation"), Some(tt))
+                            if !FOUNDATION_DEPENDS_ALLOWED.contains(&tt) =>
+                        {
+                            out.err(
                                 "foundation_depends_invalid",
                                 from,
                                 Some(t),
                                 format!("foundation {from} must not depend on {tt} {t}"),
-                            ),
+                            )
+                        }
                         _ => {}
                     }
                 }
@@ -360,6 +423,23 @@ pub fn check(graph: &Value, files: &dyn Files, strict: bool) -> Report {
             None,
             format!("depends_on cycle: {}", cycle.join(" -> ")),
         );
+    }
+
+    if let Some(cycle) = find_cycle(&contains) {
+        out.err(
+            "contains_cycle",
+            cycle[0],
+            None,
+            format!("contains cycle: {}", cycle.join(" -> ")),
+        );
+    }
+
+    if entries.len() > 1 {
+        for (id, _) in &nodes {
+            if !touched.contains(id) {
+                out.err("orphan", id, None, format!("{id} has no edges in or out"));
+            }
+        }
     }
 
     for (node, category) in ambiguous_propagation(&nodes) {
