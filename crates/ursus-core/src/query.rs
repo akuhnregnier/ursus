@@ -205,14 +205,46 @@ pub fn body(n: &crate::model::Node) -> String {
 pub struct ConstraintView {
     pub source: String,
     pub text: Option<String>,
-    /// `direct`, `layer` or `direct+layer` (own `constraints[]` strings come with `text` set).
+    /// `own` (a `constraints[]` string), `direct` (constrainer on the node), `inherited` (via `contains`),
+    /// `layer` or `direct+layer`.
     pub origin: &'static str,
     pub inherited: bool,
     pub distance: usize,
     pub via_layers: Vec<String>,
+    /// Nearest of `via_layers`.
+    pub layer: Option<String>,
+    /// Node ids from the source to the node (`[node]` for own text), see `EffectiveConstraint::path`.
+    pub path: Vec<String>,
     pub body: Option<String>,
     #[serde(skip)]
     pub title: String,
+}
+
+/// The single derivation of a node's effective constraints with origin, layer and source path, as ids and
+/// text ready to render (`ursus context`, sgui). Panics if `i` is out of range.
+pub fn constraints_of(g: &Graph, i: usize) -> Vec<ConstraintView> {
+    let ids = |v: &[usize]| -> Vec<String> { v.iter().map(|&l| g.nodes[l].id.clone()).collect() };
+    effective_constraints(g, i)
+        .into_iter()
+        .map(|c| ConstraintView {
+            source: g.nodes[c.source].id.clone(),
+            origin: match (c.text.is_some(), c.origin, c.inherited) {
+                (true, _, _) => "own",
+                (_, Origin::Layer, _) => "layer",
+                (_, Origin::DirectAndLayer, _) => "direct+layer",
+                (_, _, true) => "inherited",
+                _ => "direct",
+            },
+            inherited: c.inherited,
+            distance: c.distance,
+            via_layers: ids(&c.via_layers),
+            layer: c.via_layer.map(|l| g.nodes[l].id.clone()),
+            path: ids(&c.path),
+            body: c.text.is_none().then(|| body(&g.nodes[c.source])),
+            text: c.text,
+            title: g.nodes[c.source].label.clone(),
+        })
+        .collect()
 }
 
 /// A node reached from the subject, `hops` away.
@@ -261,23 +293,7 @@ pub struct Context {
 /// layer-propagated decisions of node `i`. Panics if `i` is out of range.
 pub fn context(g: &Graph, i: usize) -> Context {
     let ids = |v: &[usize]| -> Vec<String> { v.iter().map(|&l| g.nodes[l].id.clone()).collect() };
-    let constraints = effective_constraints(g, i)
-        .into_iter()
-        .map(|c| ConstraintView {
-            source: g.nodes[c.source].id.clone(),
-            origin: match c.origin {
-                Origin::Direct => "direct",
-                Origin::Layer => "layer",
-                Origin::DirectAndLayer => "direct+layer",
-            },
-            inherited: c.inherited,
-            distance: c.distance,
-            via_layers: ids(&c.via_layers),
-            body: c.text.is_none().then(|| body(&g.nodes[c.source])),
-            text: c.text,
-            title: g.nodes[c.source].label.clone(),
-        })
-        .collect();
+    let constraints = constraints_of(g, i);
     let ancestors = reachable(g, i, &["contains".into()], Direction::In, None)
         .into_iter()
         .map(|(j, hops)| Reached {
@@ -381,6 +397,31 @@ mod tests {
         let j = serde_json::to_value(&c).unwrap();
         assert!(j["ancestors"][0].get("title").is_none());
         assert_eq!(j["dependencies"][0]["hops"], 1);
+    }
+
+    #[test]
+    fn constraints_of_reports_origin_source_and_path() {
+        let nodes = [
+            json!({"id": "F", "type": "feature", "title": "Feat", "links": {"contains": ["B"]}}),
+            json!({"id": "P", "type": "policy", "title": "Pol", "statement": "be nice", "links": {"constrains": ["F"]}}),
+            json!({"id": "B", "type": "behavior", "title": "Beh", "constraints": ["own rule"]}),
+        ];
+        let refs: Vec<Value> = nodes.iter().map(|n| json!({"id": n["id"]})).collect();
+        let map: serde_json::Map<String, Value> = nodes
+            .into_iter()
+            .map(|n| (n["id"].as_str().unwrap().to_owned(), n))
+            .collect();
+        let g = Graph::from_bundle(&json!({"graph": {"nodes": refs}, "nodes": map})).unwrap();
+        let v = constraints_of(&g, g.index_of("B").unwrap());
+        assert_eq!(v.len(), 2);
+        assert_eq!(
+            (v[0].origin, v[0].text.as_deref()),
+            ("own", Some("own rule"))
+        );
+        assert_eq!((v[1].origin, v[1].source.as_str()), ("inherited", "P"));
+        assert_eq!(v[1].path, ["P", "F", "B"]);
+        assert!(v[1].inherited && v[1].layer.is_none());
+        assert_eq!(context(&g, g.index_of("B").unwrap()).constraints.len(), 2);
     }
 
     #[test]

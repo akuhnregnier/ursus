@@ -16,11 +16,10 @@ pub struct PinChange {
     pub new: String,
 }
 
-/// An opened specgraph directory (index in memory, node files read on demand).
+/// An opened specgraph directory for editing: a [`SpecDir`] whose index is mutated in memory.
 #[derive(Clone)]
 pub struct Dir {
-    root: PathBuf,
-    index: Value,
+    spec: SpecDir,
 }
 
 /// Canonical file text.
@@ -32,18 +31,20 @@ pub fn pretty(v: &Value) -> String {
 
 impl Dir {
     pub fn open(dir: &Path) -> Result<Dir, String> {
-        let SpecDir { root, index } = SpecDir::open(dir)?;
-        if !index.get("nodes").is_some_and(Value::is_array) {
+        let spec = SpecDir::open(dir)?;
+        if !spec.index.get("nodes").is_some_and(Value::is_array) {
             return Err("graph.json: nodes must be an array".into());
         }
-        Ok(Dir { root, index })
+        Ok(Dir { spec })
     }
 
     fn entries(&self) -> &Vec<Value> {
-        self.index["nodes"].as_array().expect("checked in open")
+        self.spec.index["nodes"]
+            .as_array()
+            .expect("checked in open")
     }
     fn entry_mut(&mut self, id: &str) -> Option<&mut Value> {
-        self.index["nodes"]
+        self.spec.index["nodes"]
             .as_array_mut()?
             .iter_mut()
             .find(|e| e.get("id").and_then(Value::as_str) == Some(id))
@@ -73,8 +74,12 @@ impl Dir {
         safe_rel(&rel).ok_or_else(|| format!("Path escapes graph directory: {rel}"))?;
         Ok(rel)
     }
+    /// Real path of a node file; refuses paths escaping the graph dir, also through symlinks.
+    fn node_path(&self, id: &str) -> Result<PathBuf, String> {
+        self.spec.resolve(&self.rel_path(id)?)
+    }
     pub fn read_node(&self, id: &str) -> Result<Value, String> {
-        let p = self.root.join(self.rel_path(id)?);
+        let p = self.node_path(id)?;
         let text = std::fs::read_to_string(&p).map_err(|e| format!("{}: {e}", p.display()))?;
         serde_json::from_str(&text).map_err(|e| format!("{}: {e}", p.display()))
     }
@@ -87,7 +92,7 @@ impl Dir {
             }
         }
         Ok(sha256_hex(
-            &std::fs::read(self.root.join(self.rel_path(id)?)).map_err(|e| e.to_string())?,
+            &std::fs::read(self.node_path(id)?).map_err(|e| e.to_string())?,
         ))
     }
     /// Write the node file; refresh the index `sha256` if the entry carries one. Returns whether the bytes changed.
@@ -95,11 +100,12 @@ impl Dir {
         self.write_node_at(id, node, true)
     }
     fn write_node_at(&mut self, id: &str, node: &Value, write: bool) -> Result<bool, String> {
-        let p = self.root.join(self.rel_path(id)?);
+        let p = self.node_path(id)?;
         let text = pretty(node);
         let changed = std::fs::read_to_string(&p).map_or(true, |old| old != text);
         if changed && write {
-            std::fs::create_dir_all(p.parent().unwrap_or(&self.root)).map_err(|e| e.to_string())?;
+            std::fs::create_dir_all(p.parent().unwrap_or(&self.spec.root))
+                .map_err(|e| e.to_string())?;
             std::fs::write(&p, &text).map_err(|e| format!("{}: {e}", p.display()))?;
         }
         if let Some(e) = self.entry_mut(id).filter(|e| e.get("sha256").is_some()) {
@@ -108,8 +114,8 @@ impl Dir {
         Ok(changed)
     }
     pub fn save_index(&self) -> Result<(), String> {
-        let p = self.root.join("graph.json");
-        std::fs::write(&p, pretty(&self.index)).map_err(|e| format!("{}: {e}", p.display()))
+        let p = self.spec.root.join("graph.json");
+        std::fs::write(&p, pretty(&self.spec.index)).map_err(|e| format!("{}: {e}", p.display()))
     }
 
     /// Create a node (validated against the node schema before anything is written) and index it; with
@@ -146,7 +152,7 @@ impl Dir {
         if self.entries().iter().any(|e| e.get("sha256").is_some()) {
             entry["sha256"] = json!("");
         }
-        self.index["nodes"]
+        self.spec.index["nodes"]
             .as_array_mut()
             .expect("array")
             .push(entry);
@@ -244,8 +250,8 @@ impl Dir {
                 changed.push(self.rel_path(&id)?);
             }
         }
-        let before = std::fs::read_to_string(self.root.join("graph.json")).unwrap_or_default();
-        if before != pretty(&self.index) {
+        let before = std::fs::read_to_string(self.spec.root.join("graph.json")).unwrap_or_default();
+        if before != pretty(&self.spec.index) {
             changed.push("graph.json".into());
         }
         if write {

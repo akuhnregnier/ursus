@@ -61,7 +61,7 @@ Each effective constraint reports:
 | source | the constraining node, or the node itself for an own string |
 | path | node path from the source to N |
 | inherited | true if it does not apply at N itself |
-| origin | own/direct, `layer`, or `direct+layer` |
+| origin | `own`, `direct`, `inherited`, `layer`, or `direct+layer` (`ursus_core::query::constraints_of`) |
 | via_layers | layers it came through, nearest first |
 | distance | `precedence_distance`: 0 for direct, otherwise hops to the nearest layer |
 

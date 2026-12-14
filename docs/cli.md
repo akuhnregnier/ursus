@@ -76,7 +76,7 @@ ursus context ID [--json] [-g PATH]
 Everything an agent needs to implement a node:
 
 - the node body;
-- the effective constraints, from its own `constraints[]` strings and from constraining nodes, each with its origin (`direct`, `layer`, or `direct+layer`), its `via` layers, and its constraint text;
+- the effective constraints, from its own `constraints[]` strings and from constraining nodes, each with its origin (`own`, `direct`, `inherited`, `layer`, or `direct+layer`), its source `path`, its `via` layers, and its constraint text;
 - the contains-ancestors;
 - the transitive `depends_on` dependencies, with hop count and text;
 - decisions propagated through layers.
