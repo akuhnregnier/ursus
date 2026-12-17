@@ -503,18 +503,40 @@ pub fn has_constraints_mask(g: &Graph) -> Vec<bool> {
         .collect()
 }
 
-/// Mask of nodes on which node `id` is an effective constraint (itself excluded).
-pub fn constrained_by_mask(g: &Graph, id: &str) -> Vec<bool> {
-    let Some(x) = g.index_of(id) else {
-        return vec![false; g.nodes.len()];
-    };
+/// `(node index, distance)` pairs (an alias because clippy rejects the spelled-out pair of vectors).
+pub type Hits = Vec<(usize, usize)>;
+
+/// Nodes on which node `x` is an effective constraint (`(node, distance)`; `x` itself is included when a layer
+/// makes it constrain itself) and nodes that receive `x` as a propagated layer decision, each ordered by
+/// (distance, node index). One pass over the graph.
+pub fn affected_by(g: &Graph, x: usize) -> (Hits, Hits) {
     let ix = Index::new(g);
-    (0..g.nodes.len())
-        .map(|i| {
-            ix.resolve(i)
-                .constraints
-                .iter()
-                .any(|c| c.text.is_none() && c.source == x)
-        })
-        .collect()
+    let (mut constrained, mut decided) = (Vec::new(), Vec::new());
+    for i in 0..g.nodes.len() {
+        let r = ix.resolve(i);
+        if let Some(c) = r
+            .constraints
+            .iter()
+            .find(|c| c.text.is_none() && c.source == x)
+        {
+            constrained.push((i, c.distance));
+        }
+        if let Some(d) = r.decisions.iter().find(|d| d.decision == x) {
+            decided.push((i, d.distance));
+        }
+    }
+    constrained.sort_by_key(|&(i, d)| (d, i));
+    decided.sort_by_key(|&(i, d)| (d, i));
+    (constrained, decided)
+}
+
+/// Mask of nodes on which node `id` is an effective constraint (`id` itself is set when a layer makes it constrain itself).
+pub fn constrained_by_mask(g: &Graph, id: &str) -> Vec<bool> {
+    let mut mask = vec![false; g.nodes.len()];
+    if let Some(x) = g.index_of(id) {
+        for (i, _) in affected_by(g, x).0 {
+            mask[i] = true;
+        }
+    }
+    mask
 }

@@ -83,6 +83,22 @@ Everything an agent needs to implement a node:
 
 With `--json` it returns `constraints`, `ancestors`, `dependencies` and `layer_decisions`.
 
+### `affected`
+
+```text
+ursus affected ID [--json] [-g PATH]
+```
+
+What to revisit after a change to node `ID`; the reverse of `context`. Prints one `GROUP<TAB>ID<TAB>hops<TAB>title` line per node, nearest first within each group:
+
+- `constrained`: nodes on which `ID` is an effective constraint (through `constrains`, inherited down `contains`, or a layer), with the constraint distance;
+- `decided`: nodes that receive `ID` as a decision propagated through layers;
+- `dependents`: transitive `depends_on` dependents (not `contains` children), with the dependency depth.
+
+`hops` is a constraint or layer distance for `constrained` and `decided`, and a dependency depth for `dependents`. A decision that also constrains shows up in both `decided` and `constrained`.
+
+With `--json` it returns `constrained`, `decided` and `dependents`. Run the changed node's `verification` once for the whole codebase, then review only the violations it finds and the nodes listed here whose own `verification` touches the same area.
+
 ### `new`
 
 ```text

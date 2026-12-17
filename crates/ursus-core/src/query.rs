@@ -1,6 +1,6 @@
 //! Graph queries, kept edge-name agnostic: transitive dependency closure (`depends_on` BFS keeping the minimal
 //! depth), group subgraph (transitive `contains` closure) and text search. Pinned by `tests/golden/query`.
-use crate::constraints::{effective_constraints, propagated_decisions, Origin};
+use crate::constraints::{affected_by, effective_constraints, propagated_decisions, Origin};
 use crate::model::Graph;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -327,6 +327,37 @@ pub fn context(g: &Graph, i: usize) -> Context {
         ancestors,
         dependencies,
         layer_decisions,
+    }
+}
+
+/// Nodes whose spec changes when node `X` changes (`ursus affected`).
+#[derive(Clone, Debug, Serialize)]
+pub struct Affected {
+    /// `X` is an effective constraint on these (direct, inherited via `contains`, or layer), nearest first; `hops` = constraint distance.
+    pub constrained: Vec<Reached>,
+    /// `X` is a decision propagated to these through layers, nearest first; `hops` = layer distance.
+    pub decided: Vec<Reached>,
+    /// Transitive `depends_on` dependents of `X`, nearest first; `hops` = dependency depth.
+    pub dependents: Vec<Reached>,
+}
+
+/// What must be revisited after a change to node `i`. Panics if `i` is out of range.
+pub fn affected(g: &Graph, i: usize) -> Affected {
+    let reached = |v: Vec<(usize, usize)>| -> Vec<Reached> {
+        v.into_iter()
+            .map(|(j, hops)| Reached {
+                id: g.nodes[j].id.clone(),
+                hops,
+                title: g.nodes[j].label.clone(),
+            })
+            .collect()
+    };
+    let (constrained, decided) = affected_by(g, i);
+    let others = |v: Vec<(usize, usize)>| v.into_iter().filter(|&(j, _)| j != i).collect();
+    Affected {
+        constrained: reached(others(constrained)),
+        decided: reached(others(decided)),
+        dependents: reached(reachable(g, i, &["depends_on".into()], Direction::In, None)),
     }
 }
 

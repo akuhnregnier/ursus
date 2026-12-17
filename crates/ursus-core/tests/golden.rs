@@ -410,3 +410,15 @@ fn queries_match_golden() {
         files.len()
     );
 }
+
+/// A decision that its own layer makes constrain itself is in its own `constrained_by_mask`: sgui's
+/// `constrained_by` filter relies on this, so it is pinned here. `query::affected` leaves the node itself out.
+#[test]
+fn constrained_by_mask_includes_self_constraining_nodes() {
+    let g = Graph::from_dir(&resolve("examples/03-layered-webapp")).unwrap();
+    let x = g.index_of("DEC-DATA-01").unwrap();
+    assert!(constraints::constrained_by_mask(&g, "DEC-DATA-01")[x]);
+    let a = query::affected(&g, x);
+    assert!(a.constrained.iter().all(|r| r.id != "DEC-DATA-01"));
+    assert!(a.decided.iter().all(|r| r.id != "DEC-DATA-01"));
+}

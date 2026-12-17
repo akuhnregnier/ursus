@@ -125,3 +125,29 @@ fn write_commands_keep_the_graph_strictly_valid() {
     assert!(lint.contains("components: 2 (largest "), "{lint}");
     assert!(lint.contains("island (2 node(s)): ZED ZED-01"), "{lint}");
 }
+
+#[test]
+fn affected_lists_constrained_decided_and_dependents() {
+    let g = golden().join("examples/03-layered-webapp");
+    let lines = out(ursus().args(["affected", "DEC-DATA-01", "-g"]).arg(&g));
+    assert!(lines.contains("constrained\tDATA\t0\t"), "{lines}");
+    assert!(lines.contains("constrained\tRECIPES-01\t2\t"), "{lines}");
+    assert!(
+        !lines.contains("\tDEC-DATA-01\t"),
+        "the node itself is excluded"
+    );
+    let json: serde_json::Value = serde_json::from_str(&out(ursus()
+        .args(["affected", "DEC-DATA-01", "--json", "-g"])
+        .arg(&g)))
+    .unwrap();
+    assert!(lines.contains("decided\tRECIPES\t1\t"), "{lines}");
+    assert!(lines.contains("dependents\tFND-DB-01\t1\t"), "{lines}");
+    for k in ["constrained", "decided", "dependents"] {
+        assert!(!json[k].as_array().unwrap().is_empty(), "{k}");
+    }
+    ursus()
+        .args(["affected", "NOPE", "-g"])
+        .arg(&g)
+        .assert()
+        .code(2);
+}

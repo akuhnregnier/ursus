@@ -42,6 +42,12 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// What to revisit after a change to a node: nodes it constrains (direct, inherited, layer), decisions it propagates, transitive dependents.
+    Affected {
+        id: String,
+        #[arg(long)]
+        json: bool,
+    },
     /// Create a node (validated against the schema before writing) and index it.
     New {
         /// Node type, e.g. feature, behavior, decision.
@@ -124,6 +130,24 @@ fn show(g: &Graph, id: &str, as_json: bool) -> Result<(), String> {
         }
         for (src, ty, tgt) in g.dangling.iter().filter(|d| d.0 == id) {
             println!("--- dangling: {src} {ty} -> {tgt}");
+        }
+    }
+    Ok(())
+}
+
+fn affected(g: &Graph, id: &str, as_json: bool) -> Result<(), String> {
+    let a = query::affected(g, node_idx(g, id)?);
+    if as_json {
+        print_json(&a);
+        return Ok(());
+    }
+    for (group, v) in [
+        ("constrained", &a.constrained),
+        ("decided", &a.decided),
+        ("dependents", &a.dependents),
+    ] {
+        for r in v {
+            println!("{group}\t{}\t{}\t{}", r.id, r.hops, r.title);
         }
     }
     Ok(())
@@ -243,6 +267,7 @@ fn run(cli: Cli) -> Result<u8, String> {
                 .for_each(|n| println!("{}\t{}", n.id, n.label));
         }
         Cmd::Context { id, json } => context(&Graph::from_dir(dir)?, &id, json)?,
+        Cmd::Affected { id, json } => affected(&Graph::from_dir(dir)?, &id, json)?,
         Cmd::New {
             ty,
             id,
