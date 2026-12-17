@@ -48,6 +48,17 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// Fail when a commit changes code (`--code` paths) without changing the spec graph or carrying a `Spec:` trailer.
+    Sync {
+        /// Commits to check (a git range); default: the last commit. Ignored with `--staged`.
+        range: Option<String>,
+        /// Repo-relative path prefix whose change needs a spec change (repeatable).
+        #[arg(long, required = true)]
+        code: Vec<String>,
+        /// Check the staged changes against this commit message file instead of commits (a `commit-msg` hook).
+        #[arg(long, value_name = "MSGFILE")]
+        staged: Option<PathBuf>,
+    },
     /// Create a node (validated against the schema before writing) and index it.
     New {
         /// Node type, e.g. feature, behavior, decision.
@@ -239,6 +250,97 @@ fn stats(g: &Graph, as_json: bool) {
         .for_each(|(k, v)| println!("  {k}\t{v}"));
 }
 
+fn git(root: &std::path::Path, args: &[&str]) -> Result<String, String> {
+    let o = std::process::Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(args)
+        .output()
+        .map_err(|e| format!("git: {e}"))?;
+    if !o.status.success() {
+        return Err(format!(
+            "git {}: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&o.stderr).trim()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&o.stdout).into_owned())
+}
+
+/// `ursus sync`: every commit in `range` (or the staged change with a message file) that touches `code` must
+/// touch the graph or carry a `Spec:` trailer. Exit 1 lists the offending commits.
+fn sync(
+    dir: &std::path::Path,
+    range: Option<String>,
+    code: &[String],
+    staged: Option<PathBuf>,
+) -> Result<u8, String> {
+    let g = Graph::from_dir(dir)?;
+    let gdir = ursus_core::specdir::find_graph_dir(dir)?
+        .canonicalize()
+        .map_err(|e| e.to_string())?;
+    let top = PathBuf::from(git(&gdir, &["rev-parse", "--show-toplevel"])?.trim())
+        .canonicalize()
+        .map_err(|e| e.to_string())?;
+    let prefix = gdir
+        .strip_prefix(&top)
+        .map_err(|_| "the graph is outside the git repository".to_string())?
+        .to_string_lossy()
+        .into_owned();
+    let known = |id: &str| g.index_of(id).is_some();
+    let lines = |s: String| s.lines().map(str::to_owned).collect::<Vec<_>>();
+    // (label, files, message)
+    let mut changes: Vec<(String, Vec<String>, String)> = Vec::new();
+    if let Some(msg) = staged {
+        let message: String = std::fs::read_to_string(&msg)
+            .map_err(|e| format!("{}: {e}", msg.display()))?
+            .lines()
+            .filter(|l| !l.starts_with('#'))
+            .collect::<Vec<_>>()
+            .join("\n");
+        changes.push((
+            "staged change".into(),
+            lines(git(&top, &["diff", "--cached", "--name-only"])?),
+            message,
+        ));
+    } else {
+        let range = range.unwrap_or_else(|| "HEAD^..HEAD".into());
+        for c in lines(git(
+            &top,
+            &["rev-list", "--no-merges", "--reverse", &range],
+        )?) {
+            let files = lines(git(
+                &top,
+                &[
+                    "diff-tree",
+                    "--no-commit-id",
+                    "--name-only",
+                    "-r",
+                    "--root",
+                    &c,
+                ],
+            )?);
+            let msg = git(&top, &["show", "-s", "--format=%B", &c])?;
+            let subject = msg.lines().next().unwrap_or("").to_owned();
+            changes.push((format!("{} {subject}", &c[..c.len().min(8)]), files, msg));
+        }
+    }
+    let mut bad = 0;
+    for (label, files, message) in &changes {
+        if let Err(why) = ursus_core::sync::check_change(files, message, &prefix, code, &known) {
+            eprintln!("{label}: {why}");
+            bad += 1;
+        }
+    }
+    println!(
+        "{}: {} of {} change(s) break the spec/code rule",
+        if bad == 0 { "ok" } else { "FAIL" },
+        bad,
+        changes.len()
+    );
+    Ok(u8::from(bad > 0))
+}
+
 fn run(cli: Cli) -> Result<u8, String> {
     let dir = &cli.graph;
     match cli.cmd {
@@ -266,6 +368,11 @@ fn run(cli: Cli) -> Result<u8, String> {
                 .filter(|n| search_text(n, &q))
                 .for_each(|n| println!("{}\t{}", n.id, n.label));
         }
+        Cmd::Sync {
+            range,
+            code,
+            staged,
+        } => return sync(dir, range, &code, staged),
         Cmd::Context { id, json } => context(&Graph::from_dir(dir)?, &id, json)?,
         Cmd::Affected { id, json } => affected(&Graph::from_dir(dir)?, &id, json)?,
         Cmd::New {

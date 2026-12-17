@@ -99,6 +99,19 @@ What to revisit after a change to node `ID`; the reverse of `context`. Prints on
 
 With `--json` it returns `constrained`, `decided` and `dependents`. Run the changed node's `verification` once for the whole codebase, then review only the violations it finds and the nodes listed here whose own `verification` touches the same area.
 
+### `sync`
+
+```text
+ursus sync [RANGE] --code PATH... [--staged MSGFILE] [-g PATH]
+```
+
+Checks that code and spec change together, using git. Every commit in `RANGE` (a git range, default `HEAD^..HEAD`; merges skipped) that touches a `--code` path (repo-relative prefix, repeatable) must also touch the graph directory, or carry a trailer in its message:
+
+- `Spec: none (<reason>)`: the change alters no behaviour. The reason is required.
+- `Spec: ID[, ID...]`: existing nodes already cover the change unedited. Every id must exist in the graph.
+
+With `--staged MSGFILE` it checks the staged change against that message file instead (lines starting with `#` ignored), so it can run as a `commit-msg` hook. Exit `0` ok, `1` with each offending commit and the reason on stderr, `2` on usage or git errors. Which paths are code is the project's call; ursus only checks that touching them is accompanied by the graph.
+
 ### `new`
 
 ```text

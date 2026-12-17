@@ -30,7 +30,7 @@ The integrity checker applies these to every edge type (codes in [Validation](va
 | `supersedes` | "A replaces B" | newer to older | Prunes superseded constraints and decisions from layer propagation (including transitively). |
 
 !!! note "What is not checked"
-    There is no check that `constrains` targets a particular type, and no cycle check for the edge types other than `depends_on` and `contains`. A node may have several `contains` parents.
+    There is no check that `constrains` or `derived_from` link particular node types (any type may derive from any other; only the pins are compared), and no cycle check for the edge types other than `depends_on` and `contains`. A node may have several `contains` parents.
 
 ## Checks on `contains`
 

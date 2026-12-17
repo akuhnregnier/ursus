@@ -151,3 +151,74 @@ fn affected_lists_constrained_decided_and_dependents() {
         .assert()
         .code(2);
 }
+
+#[test]
+fn sync_enforces_code_changes_carry_a_spec_change_or_trailer() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path();
+    copy(
+        &golden().join("examples/03-layered-webapp"),
+        &repo.join("specgraph"),
+    );
+    let git = |args: &[&str]| {
+        let o = std::process::Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            o.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+    };
+    git(&["init", "-q"]);
+    git(&["add", "-A"]);
+    git(&["commit", "-q", "-m", "base"]);
+    let commit = |file: &str, msg: &str| {
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::write(repo.join(file), msg).unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", msg]);
+    };
+    let sync = |extra: &[&str]| {
+        ursus()
+            .args(["sync", "--code", "src", "-g"])
+            .arg(repo)
+            .args(extra)
+            .output()
+            .unwrap()
+    };
+    commit("src/a.rs", "code only");
+    let o = sync(&[]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("code only"));
+    commit("src/b.rs", "pin bump\n\nSpec: none (dependency bump)");
+    assert_eq!(sync(&[]).status.code(), Some(0));
+    commit("src/c.rs", "covered\n\nSpec: RECIPES-01");
+    assert_eq!(sync(&[]).status.code(), Some(0));
+    commit("src/d.rs", "bad id\n\nSpec: NOPE-1");
+    assert_eq!(sync(&[]).status.code(), Some(1));
+    assert_eq!(
+        sync(&["HEAD~4..HEAD~3"]).status.code(),
+        Some(1),
+        "a range is checked commit by commit"
+    );
+    assert_eq!(sync(&["HEAD~3..HEAD~1"]).status.code(), Some(0));
+    // staged mode: message file, staged files
+    std::fs::write(repo.join("src/e.rs"), "x").unwrap();
+    git(&["add", "-A"]);
+    let msg = repo.join("MSG");
+    std::fs::write(&msg, "wip\n# comment\n").unwrap();
+    assert_eq!(
+        sync(&["--staged", msg.to_str().unwrap()]).status.code(),
+        Some(1)
+    );
+    std::fs::write(&msg, "wip\n\nSpec: none (typo)\n").unwrap();
+    assert_eq!(
+        sync(&["--staged", msg.to_str().unwrap()]).status.code(),
+        Some(0)
+    );
+}
