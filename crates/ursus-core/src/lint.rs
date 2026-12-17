@@ -74,13 +74,13 @@ pub fn components(g: &Graph) -> Components {
     }
     let mut groups: Vec<Vec<String>> = Vec::new();
     let mut slot = std::collections::HashMap::new();
-    for i in 0..g.nodes.len() {
+    for (i, node) in g.nodes.iter().enumerate() {
         let root = find(&mut parent, i);
         let k = *slot.entry(root).or_insert_with(|| {
             groups.push(Vec::new());
             groups.len() - 1
         });
-        groups[k].push(g.nodes[i].id.clone());
+        groups[k].push(node.id.clone());
     }
     // Stable sort: equal sizes keep the order of their first node.
     groups.sort_by_key(|c| std::cmp::Reverse(c.len()));
