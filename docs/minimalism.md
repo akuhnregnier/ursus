@@ -13,6 +13,15 @@ One behavior, one decision, one policy per node. A behavior has one trigger, one
 
 Prefer a command, HTTP check or test name over prose. A node that cannot be verified is a wish. *Enforced:* a verification must exist. *Heuristic:* that it is runnable (`kind: command` and `http` are structured; `manual` and `observation` are the escape hatches).
 
+**A verification must not be weak.** It has to fail when the behavior is broken or gone. Nothing in the tooling checks this; reviewers (people and agents, see the `ursus-review` and `ursus-coherence` skills) do. Weak means:
+
+- it greps for a string, counts matches or tests that a file exists, which proves text is present and not that the behavior works;
+- its test filter or name can match nothing and still exit 0 (a renamed test, a regex special character such as `+`, a runner that treats zero tests as a pass), or it names a test that no longer exists;
+- it exercises something nearby (a build, a different case) instead of the stated outcome;
+- it passes both before and after the change that the node describes.
+
+Prefer one targeted test that asserts the outcome, with a name that cannot silently drift from the node.
+
 ## 3. State once
 
 Cross-cutting rules are one policy or decision attached with `constrains` and propagated, not copied into each behavior. Duplicated constraint text is a smell. *Support:* [propagation](constraints.md). *Heuristic:* near-duplicate text.
@@ -44,7 +53,7 @@ A node derived from an artifact or another node carries a pin; a stale or missin
 ## Checklist for a reviewer
 
 - [ ] Every new node is needed: removing it would let an implementation diverge or a check disappear.
-- [ ] Every behavior has a runnable verification.
+- [ ] Every behavior has a runnable verification that is not weak (it fails if the behavior breaks).
 - [ ] No rule is stated twice; shared rules are constrainers on a grouping node.
 - [ ] Each decision has a rationale and no ambiguity with other decisions of its category in reachable layers.
 - [ ] `check --strict` passes.

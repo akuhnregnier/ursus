@@ -14,8 +14,8 @@ The graph is the contract between a person and an agent: people decide what the 
     - the nodes it `implements` (domain, API contract) and its `depends_on` targets;
     - the foundations the work relies on (scaffolding).
 3. **Implement** only what the node says. Anything not in the graph is a decision for a person, not for the agent.
-4. **Verify** by running the node's `verification`, and the verification of each effective constraint's source.
-5. **Update the graph in the same commit.** If the work changed what the spec says, edit the nodes in the commit that changes the code (see [Keep spec and code in one commit](#keep-spec-and-code-in-one-commit)).
+4. **Verify** by running the node's `verification`, and the verification of each effective constraint's source. If a verification is weak (see [minimalism](minimalism.md#2-executable-verification): a string grep, a filter that can match nothing, a check that passes without the behavior), strengthen it in the same change instead of trusting it.
+5. **Update the graph in the same commit.** If the work changed what the spec says, edit the nodes in the commit that changes the code (see [Keep spec and code in one commit](#keep-spec-and-code-in-one-commit)), and run `ursus affected` on every node you changed ([After changing any node](#after-changing-any-node-run-affected)).
 6. **Check the graph** with `--strict` if the work touched it.
 
 ## Change the graph
@@ -36,17 +36,18 @@ A change to behaviour lands as one commit that edits the code and the graph node
 - `sync` only sees that the graph was touched, not that it was touched coherently. Whether the code does what the nodes say, and whether a behaviour change lacks a node, is judged by a reviewer: the `ursus-coherence` skill gives an agent the diff and `ursus context` for the touched nodes.
 - Run `sync` in CI over the pushed range and, optionally, as a `commit-msg` hook with `--staged`. Which paths count as code is the project's choice, so each project passes its own `--code` list.
 
-## Change a node others depend on
+## After changing any node: run `affected`
 
-A constraint, decision or dependency near the top of the graph can reach most nodes. The graph records no per-node "checked against version N", so nothing marks them stale; do it deliberately:
+Any node can reach others: a constraint or decision reaches what it constrains, a dependency reaches its dependents, a layer reaches everything below it. The graph records no per-node "checked against version N", so nothing marks the reached nodes stale; do it every time, before committing:
 
-1. `ursus affected ID` lists what the change reaches: nodes it constrains (directly, inherited, through layers), nodes receiving it as a layer decision, and transitive `depends_on` dependents.
-2. Run the changed node's own `verification` once over the whole code base. A rule that can only be checked by reading each descendant's code is too vague to be a constraint.
-3. Review only what that run flags, plus the listed nodes whose own `verification` touches the same area. Loosening or rewording a rule needs no re-check; tightening or adding one does.
+1. `ursus affected ID` for each node you changed (edited, added with links, superseded). It lists what the change reaches: nodes it constrains (directly, inherited, through layers), nodes receiving it as a layer decision, and transitive `depends_on` dependents.
+2. **Review** each listed node against the change: does its `expectation`, `verification` or code still hold? An empty list is an answer too (nothing reaches it). Tightening or adding a rule needs a look; loosening or rewording one usually needs none.
+3. **Act** on what the review finds, in the same commit: edit the node, fix the code, or record why nothing changes in the commit message. Do not leave a reached node unreviewed.
+4. For a rule that reaches many nodes, run the changed node's own `verification` once over the whole code base and review what it flags, instead of reading each descendant. A rule that can only be checked by reading each descendant's code is too vague to be a constraint.
 
 ## Audit code against the graph
 
-For each behavior, run its verification and compare the effective constraints with what the code does. A failing verification is a code bug or a stale node; deciding which is a human call. Nodes without a runnable verification are findings by themselves.
+For each behavior, run its verification and compare the effective constraints with what the code does. A failing verification is a code bug or a stale node; deciding which is a human call. Nodes without a runnable verification, or with a weak one, are findings by themselves.
 
 ## Review a graph
 

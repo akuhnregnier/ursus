@@ -21,7 +21,7 @@ Develop with `just test`, `just lint`. Docs live in `docs/` (MkDocs).
 
 ## Claude skills
 
-`skills/` holds four skills (`ursus-author`, `ursus-implement`, `ursus-audit`, `ursus-review`) that drive the `ursus` CLI; see `docs/skills.md`. Install `ursus` first, then symlink (updates follow the repo) or copy them into your skills dir:
+`skills/` holds five skills (`ursus-author`, `ursus-implement`, `ursus-audit`, `ursus-review`, `ursus-coherence`) that drive the `ursus` CLI; see `docs/skills.md`. Install `ursus` first, then symlink (updates follow the repo) or copy them into your skills dir:
 
 ```sh
 mkdir -p ~/.claude/skills

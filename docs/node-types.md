@@ -101,6 +101,8 @@ A contract-shaped node's `verification` is an array; each entry is either a non-
 | `policy` | `ruleId` | |
 
 !!! warning "Not checked by the schema"
+    Verification quality is not checked by tooling: reviewers judge that a verification is not weak ([minimalism](minimalism.md#2-executable-verification)).
+
     The format documentation asks that a `foundation`'s verification be self-contained shell commands. Neither the schema nor the integrity checker verifies this, and nothing runs the commands: verification text is data for people and agents.
 
 ## Constraints field
