@@ -1,0 +1,13 @@
+# Proposals from the experiments (see ../LOG.md for evidence)
+
+Applied on branch claude/brave-cori-ykyyii (skills/): v7 skills.
+Not applied (docs/ has a separate owner): `docs-v7.patch` (minimalism.md):
+1. "filter that can match nothing" -> "selects no test; check by listing what it selects; a filter that selects the
+   asserting test is not weak for being a filter". Evidence: haiku flagged a working cargo filter as blocking (b2h/b06r);
+   0/3 such false alarms after the change (b3h).
+2. Before/after check spelled out (revert source, keep new tests, verification must fail). Reviewers then ran it in
+   12/22 reviews (vs 3/22); no verdict change on this benchmark (its remaining misses are not before/after-detectable).
+3. NEEDS OWNER DECISION: a behavior that `implements` a domain may restate the domain invariant it makes testable;
+   not "a rule stated twice". Evidence: the clean control b06 was failed on exactly this in b3h (1/3), b5h (2/3), and
+   0/3 after the clause (b7h). If the owner disagrees, drop it from skills/ursus-review too and fix the control instead.
+Not proposed: `ursus review RANGE` CLI (patches/v5-ursus-review-cmd.patch): no gain, more turns.
