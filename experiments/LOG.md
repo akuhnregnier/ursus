@@ -22,3 +22,16 @@
   missed -> label issue), recall 100%, extras 8 valid/11 dubious, $1.61. v2: verdict 12/12, recall 95% (a07
   code-beyond-spec demoted to nit!), 9 valid/11 dubious, $1.17. => no real difference; severity rule can under-call.
   Benchmark saturates: defects all inside the diff. Next: hard cases (a13+) where evidence is outside the diff.
+- Batch c1 (track C, implement, sonnet, v0): tasks c01 (`degree` filter op) and c02 (text filter ignores diacritics), x2.
+  All 4: one commit, all mechanical checks PASS (ursus check/fmt/lint/sync, cargo fmt/test/clippy), $0.20-0.41, 12-24 turns.
+  Reviewed by coherence v0 (batch i1): all coherent, only nits. Real issue found by reviewers: c02 both runs silently
+  hand-rolled a diacritic table, in tension with POL-DEPS-01 ("prefer reusing a mature crate") -> a decision for a person
+  taken silently (skill says "stop and ask", impossible headless). Idea v3-implement: record such choices visibly
+  ("Decisions not in the graph:" section in commit/report, or propose a decision node) so review/person sees them.
+- Batch c3 (implement, sonnet, v3 = Open decisions rule): all 4 pass mechanical checks. Open decisions listed in 2/4
+  (c01r: self-loop/min>max semantics; c02: chose icu crates per POL-DEPS-01 reuse, flagged unverified 6-month age).
+  c02r added icu_normalizer silently (no Open decisions line). Behaviour shift: v0 both hand-rolled a fold table,
+  v3 both reused a crate (the "re-read reuse policies" nudge works). Compliance with the listing rule only 50%: the rule
+  sits mid-step-3; candidate v4: make it a required commit-message checklist item at step 5 (Record).
+- Batch a2 (track A HARD a13-a22: evidence outside diff; sonnet): v0 AND v3 both 10/10 verdicts, 100% recall.
+  Sonnet + vanilla skills saturate even these. Next lever: make the workflow reliable on haiku (cost), batch a3h.

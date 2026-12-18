@@ -1,0 +1,256 @@
+From 1576846cc68531fc92f56f31d4c77f8d2c38b799 Mon Sep 17 00:00:00 2001
+From: dev <dev@example.invalid>
+Date: Fri, 18 Dec 2026 01:04:35 +0000
+Subject: [PATCH] paths: report whether max_paths cut the result
+
+The path panel shows "N paths" but could not tell a user that N was the
+500-path cap rather than the real count, which made the count look
+authoritative on dense graphs. find_paths_report returns the paths plus a
+`truncated` flag (it enumerates one path past the cap to know); find_paths
+is now a thin wrapper over it and returns exactly what it did before.
+The web panel is not wired to the flag yet; that is a separate change in
+sgui-web.
+
+While moving the body, the two near-identical macro arms for directed and
+undirected petgraphs became one generic `enumerate`, so the limits (edge
+types, max_len, shortest_only, cap) are applied in one place.
+
+PATHS-02 states the cap and the flag. I ran `ursus affected PATHS-02`
+(empty: nothing depends on it) and searched the graph for find_paths,
+max_paths and 500 (only PATHS-02, L-CORE's module map and unrelated 500 ms
+values come up; the module map line stays accurate). The verification
+filter `paths` selects the existing paths test and the two new
+paths_report_* tests, which assert the flag at, above and below the cap,
+directed, shortest_only and the empty cases.
+
+Spec: PATHS-02
+---
+ crates/sgui-core/src/lib.rs             |  2 +-
+ crates/sgui-core/src/paths.rs           | 88 ++++++++++++++++---------
+ crates/sgui-core/tests/core.rs          | 68 +++++++++++++++++++
+ specgraph/nodes/behaviors/PATHS-02.json |  2 +-
+ 4 files changed, 126 insertions(+), 34 deletions(-)
+
+diff --git a/crates/sgui-core/src/lib.rs b/crates/sgui-core/src/lib.rs
+index 0e5b7a0..b1b35ac 100644
+--- a/crates/sgui-core/src/lib.rs
++++ b/crates/sgui-core/src/lib.rs
+@@ -18,5 +18,5 @@ pub use filter::Filter;
+ pub use layout::{Layout, ParamKind, Params};
+ pub use mapping::{load, Mapping, TypeStyle};
+ pub use model::{Edge, Graph, Node};
+-pub use paths::{find_paths, PathOpts};
++pub use paths::{find_paths, find_paths_report, PathOpts, PathReport};
+ pub use query::{group_subgraph, reach_depths, reachable, search_text, Direction};
+diff --git a/crates/sgui-core/src/paths.rs b/crates/sgui-core/src/paths.rs
+index f1d0987..af6a7fa 100644
+--- a/crates/sgui-core/src/paths.rs
++++ b/crates/sgui-core/src/paths.rs
+@@ -1,6 +1,7 @@
+ use crate::model::Graph;
+ use petgraph::algo::{all_simple_paths, dijkstra};
+-use petgraph::graph::{DiGraph, NodeIndex, UnGraph};
++use petgraph::graph::{DiGraph, Graph as PGraph, NodeIndex, UnGraph};
++use petgraph::EdgeType;
+ use serde::{Deserialize, Serialize};
+ use std::collections::BTreeSet;
+ 
+@@ -31,49 +32,72 @@ impl Default for PathOpts {
+     }
+ }
+ 
++/// Outcome of a path search: the paths and whether the `max_paths` cap cut the enumeration short.
++#[derive(Clone, Debug, Default, PartialEq, Eq)]
++pub struct PathReport {
++    /// Simple paths as node-index sequences, sorted.
++    pub paths: Vec<Vec<usize>>,
++    /// True when more paths exist within the other limits than `max_paths` allowed (`paths` is then a
++    /// prefix of the enumeration, not the complete answer).
++    pub truncated: bool,
++}
++
+ /// Simple paths (as node-index sequences) from `from` to `to`.
+ pub fn find_paths(g: &Graph, from: usize, to: usize, o: &PathOpts) -> Vec<Vec<usize>> {
++    find_paths_report(g, from, to, o).paths
++}
++
++/// Like [`find_paths`], but also says whether the result was cut at `max_paths`.
++pub fn find_paths_report(g: &Graph, from: usize, to: usize, o: &PathOpts) -> PathReport {
+     if from >= g.nodes.len() || to >= g.nodes.len() || from == to {
+-        return vec![];
++        return PathReport::default();
+     }
+-    let edges: Vec<(u32, u32)> = g
++    let edges: Vec<(usize, usize)> = g
+         .edges
+         .iter()
+         .filter(|e| e.from != e.to && (o.edge_types.is_empty() || o.edge_types.contains(&e.ty)))
+-        .map(|e| (e.from as u32, e.to as u32))
++        .map(|e| (e.from, e.to))
+         .collect();
+-    let (s, t) = (NodeIndex::new(from), NodeIndex::new(to));
+     let n = g.nodes.len();
+-    macro_rules! run {
+-        ($pg:expr) => {{
+-            let mut pg = $pg;
+-            for _ in 0..n {
+-                pg.add_node(());
+-            }
+-            for &(a, b) in &edges {
+-                pg.add_edge(NodeIndex::new(a as usize), NodeIndex::new(b as usize), ());
+-            }
+-            let mut max_len = o.max_len;
+-            if o.shortest_only {
+-                match dijkstra(&pg, s, Some(t), |_| 1usize).get(&t) {
+-                    Some(&d) if d <= max_len => max_len = d,
+-                    _ => return vec![],
+-                }
+-            }
+-            let mut out: Vec<Vec<usize>> =
+-                all_simple_paths::<Vec<_>, _, std::hash::RandomState>(&pg, s, t, 0, Some(max_len.saturating_sub(1)))
+-                    .take(o.max_paths)
+-                    .map(|p| p.into_iter().map(|i| i.index()).collect())
+-                    .collect();
+-            out.sort();
+-            out
+-        }};
+-    }
+     if o.directed {
+-        run!(DiGraph::<(), ()>::new())
++        enumerate(DiGraph::<(), ()>::new(), n, &edges, (from, to), o)
+     } else {
+-        run!(UnGraph::<(), ()>::new_undirected())
++        enumerate(UnGraph::<(), ()>::new_undirected(), n, &edges, (from, to), o)
++    }
++}
++
++/// Fill `pg` with `n` nodes and `edges`, then list the simple paths `s -> t` allowed by `o`.
++fn enumerate<Ty: EdgeType>(
++    mut pg: PGraph<(), (), Ty>,
++    n: usize,
++    edges: &[(usize, usize)],
++    (s, t): (usize, usize),
++    o: &PathOpts,
++) -> PathReport {
++    for _ in 0..n {
++        pg.add_node(());
++    }
++    for &(a, b) in edges {
++        pg.add_edge(NodeIndex::new(a), NodeIndex::new(b), ());
++    }
++    let (s, t) = (NodeIndex::new(s), NodeIndex::new(t));
++    let mut max_len = o.max_len;
++    if o.shortest_only {
++        match dijkstra(&pg, s, Some(t), |_| 1usize).get(&t) {
++            Some(&d) if d <= max_len => max_len = d,
++            _ => return PathReport::default(),
++        }
+     }
++    // One path beyond the cap tells us whether the cap cut anything off.
++    let mut paths: Vec<Vec<usize>> =
++        all_simple_paths::<Vec<_>, _, std::hash::RandomState>(&pg, s, t, 0, Some(max_len.saturating_sub(1)))
++            .take(o.max_paths.saturating_add(1))
++            .map(|p| p.into_iter().map(|i| i.index()).collect())
++            .collect();
++    let truncated = paths.len() > o.max_paths;
++    paths.truncate(o.max_paths);
++    paths.sort();
++    PathReport { paths, truncated }
+ }
+ 
+ /// Union of all nodes on the found paths.
+diff --git a/crates/sgui-core/tests/core.rs b/crates/sgui-core/tests/core.rs
+index 6182068..c285540 100644
+--- a/crates/sgui-core/tests/core.rs
++++ b/crates/sgui-core/tests/core.rs
+@@ -58,6 +58,74 @@ fn paths() {
+     assert_eq!(find_paths(&g, 0, 3, &opts).len(), 2);
+ }
+ 
++// 0 and 1 joined by `k` disjoint two-hop routes through nodes 2..2+k, plus a pendant node 2+k on 0.
++fn routes(k: usize) -> Graph {
++    let mut es = vec![];
++    for m in 2..2 + k {
++        es.push((0, m));
++        es.push((m, 1));
++    }
++    es.push((0, 2 + k));
++    dense_graph(3 + k, &es)
++}
++
++#[test]
++fn paths_report_says_when_max_paths_cut_the_result() {
++    let g = routes(6);
++    let at = |max_paths: usize| PathOpts {
++        max_paths,
++        ..Default::default()
++    };
++    // cap above, at and below the number of paths (6)
++    let r = find_paths_report(&g, 0, 1, &at(500));
++    assert_eq!((r.paths.len(), r.truncated), (6, false));
++    let r = find_paths_report(&g, 0, 1, &at(6));
++    assert_eq!(
++        (r.paths.len(), r.truncated),
++        (6, false),
++        "exactly at the cap is not a cut"
++    );
++    let r = find_paths_report(&g, 0, 1, &at(5));
++    assert_eq!((r.paths.len(), r.truncated), (5, true));
++    assert!(r.paths.windows(2).all(|w| w[0] < w[1]), "sorted, no duplicates");
++    let r = find_paths_report(&g, 0, 1, &at(0));
++    assert_eq!((r.paths.len(), r.truncated), (0, true));
++    // the report agrees with find_paths on the paths themselves
++    for cap in [0, 1, 5, 6, 500] {
++        assert_eq!(
++            find_paths(&g, 0, 1, &at(cap)),
++            find_paths_report(&g, 0, 1, &at(cap)).paths
++        );
++    }
++}
++
++#[test]
++fn paths_report_edge_cases_directed_shortest_and_empty() {
++    let g = routes(3);
++    let opts = PathOpts {
++        max_paths: 1,
++        ..Default::default()
++    };
++    // unconnected and identical endpoints: nothing to cut
++    let apart = dense_graph(3, &[(0, 1)]);
++    assert_eq!(find_paths_report(&apart, 0, 2, &opts), PathReport::default());
++    assert_eq!(find_paths_report(&g, 1, 1, &opts), PathReport::default());
++    // directed: no edge leads back from 1, so no route 1 -> 0 even though 3 undirected ones exist
++    let directed = PathOpts {
++        directed: true,
++        ..opts.clone()
++    };
++    assert_eq!(find_paths_report(&g, 1, 0, &directed), PathReport::default());
++    assert!(find_paths_report(&g, 1, 0, &opts).truncated);
++    // shortest only: the three equally short routes are cut to one
++    let shortest = PathOpts {
++        shortest_only: true,
++        ..opts
++    };
++    let r = find_paths_report(&g, 0, 1, &shortest);
++    assert_eq!((r.paths.len(), r.truncated), (1, true));
++}
++
+ #[test]
+ fn filters() {
+     let g = graph();
+diff --git a/specgraph/nodes/behaviors/PATHS-02.json b/specgraph/nodes/behaviors/PATHS-02.json
+index d0f45a3..c37788a 100644
+--- a/specgraph/nodes/behaviors/PATHS-02.json
++++ b/specgraph/nodes/behaviors/PATHS-02.json
+@@ -3,7 +3,7 @@
+   "id": "PATHS-02",
+   "type": "behavior",
+   "title": "Core path finding",
+-  "expectation": "When paths are requested between two nodes, simple paths or shortest paths are returned, restricted to the selected edge types and maximum length.",
++  "expectation": "When paths are requested between two nodes, simple paths or shortest paths are returned, restricted to the selected edge types and maximum length. At most max_paths paths (default 500) are returned; paths::find_paths_report also says whether more existed (truncated), and find_paths returns the same paths without the flag.",
+   "verification": "cargo test -p sgui-core --test core -- paths",
+   "links": {
+     "depends_on": [
+-- 
+2.43.0
+

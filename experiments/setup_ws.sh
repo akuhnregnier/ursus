@@ -11,7 +11,8 @@ base=$(python3 -c "import json;print(json.load(open('$EXP/cases/$C/case.json'))[
 rm -rf "$WS"; mkdir -p "$(dirname "$WS")"
 git clone -q "/home/user/$repo" "$WS"
 cd "$WS"; git checkout -q -B review "$base"
-git -c user.name=dev -c user.email=dev@example.invalid am -q "$EXP/cases/$C/change.patch"
+[ -f "$EXP/cases/$C/change.patch" ] && git -c user.name=dev -c user.email=dev@example.invalid am -q "$EXP/cases/$C/change.patch"
+git config user.name dev; git config user.email dev@example.invalid
 mkdir -p "$WS/.ursus-variant" && cp -r "$EXP/variants/$V/skills" "$EXP/variants/$V/docs" "$WS/.ursus-variant/"
 echo .ursus-variant >> .git/info/exclude
 # variant may ship its own CLI build

@@ -1,0 +1,329 @@
+From 458de9e4841dcb469e9e6cc8ece72c820dfa69d3 Mon Sep 17 00:00:00 2001
+From: dev <dev@example.invalid>
+Date: Fri, 18 Dec 2026 01:00:53 +0000
+Subject: [PATCH] filter: add a `degree` op; share the visible-node scan in
+ layout
+
+`degree` selects nodes by their number of distinct neighbours (edge type
+and direction ignored, parallel edges counted once), e.g. {"op":"degree",
+"max":0} for isolated nodes or {"op":"degree","min":10} for hubs. The ops
+are listed in the NL prompt from the enum, so the doc and catalog entries
+in nl_filter are added and the prompt test now expects `degree`.
+
+While in there, Filter::eval is split into one small function per
+non-trivial op (no behaviour change; the match was getting long enough
+that the new arm did not fit on a screen), and layout's drag-region setup
+reads the visible ids and the size threshold through two helpers instead
+of inline.
+
+DOM-FILTER and FILTER-02 list the new op; filters_degree_* pins it.
+
+Spec: DOM-FILTER, FILTER-02
+---
+ crates/sgui-core/src/filter.rs           | 136 ++++++++++++++---------
+ crates/sgui-core/src/layout.rs           |  13 ++-
+ crates/sgui-core/src/nl_filter.rs        |   5 +
+ crates/sgui-core/tests/core.rs           |  21 ++++
+ crates/sgui-core/tests/nl_filter.rs      |   1 +
+ specgraph/nodes/behaviors/FILTER-02.json |   2 +-
+ specgraph/nodes/domains/DOM-FILTER.json  |   2 +-
+ 7 files changed, 123 insertions(+), 57 deletions(-)
+
+diff --git a/crates/sgui-core/src/filter.rs b/crates/sgui-core/src/filter.rs
+index 933f909..86e417e 100644
+--- a/crates/sgui-core/src/filter.rs
++++ b/crates/sgui-core/src/filter.rs
+@@ -59,6 +59,14 @@ pub enum Filter {
+         #[serde(flatten)]
+         opts: PathOpts,
+     },
++    /// Nodes with at least `min` and, when given, at most `max` distinct neighbours (any edge type,
++    /// direction ignored; parallel edges and self-loops count once / not at all).
++    Degree {
++        #[serde(default)]
++        min: usize,
++        #[serde(default)]
++        max: Option<usize>,
++    },
+     /// Nodes on which node `id` is an effective constraint (direct or inherited via `contains`).
+     ConstrainedBy {
+         id: String,
+@@ -91,66 +99,20 @@ impl Filter {
+         match self {
+             Filter::All => vec![true; n],
+             Filter::Type { types } => g.nodes.iter().map(|x| types.contains(&x.ty)).collect(),
+-            Filter::Text { text } => {
+-                let q = text.to_lowercase();
+-                g.nodes
+-                    .iter()
+-                    .map(|x| {
+-                        x.id.to_lowercase().contains(&q)
+-                            || x.label.to_lowercase().contains(&q)
+-                            || x.ty.to_lowercase().contains(&q)
+-                            || x.data.to_string().to_lowercase().contains(&q)
+-                    })
+-                    .collect()
+-            }
+-            Filter::EdgeType { types } => {
+-                let mut m = vec![false; n];
+-                for e in g.edges.iter().filter(|e| types.contains(&e.ty)) {
+-                    m[e.from] = true;
+-                    m[e.to] = true;
+-                }
+-                m
+-            }
+-            Filter::Neighbourhood { id, depth } => {
+-                let Some(s) = g.index_of(id) else { return vec![false; n] };
+-                reach_depths(g, s, &[], Direction::Both, Some(*depth))
+-                    .iter()
+-                    .map(Option::is_some)
+-                    .collect()
+-            }
++            Filter::Text { text } => text_mask(g, text),
++            Filter::EdgeType { types } => edge_type_mask(g, types),
++            Filter::Neighbourhood { id, depth } => reach_mask(g, id, &[], Direction::Both, Some(*depth), true),
+             Filter::Reach {
+                 id,
+                 edge_types,
+                 direction,
+                 depth,
+                 include_self,
+-            } => {
+-                let Some(s) = g.index_of(id) else { return vec![false; n] };
+-                reach_depths(g, s, edge_types, *direction, *depth)
+-                    .iter()
+-                    .enumerate()
+-                    .map(|(i, d)| d.is_some() && (*include_self || i != s))
+-                    .collect()
+-            }
+-            Filter::Group { id } => {
+-                let mut m = vec![false; n];
+-                if let Some(s) = g.index_of(id) {
+-                    for i in group_subgraph(g, s) {
+-                        m[i] = true;
+-                    }
+-                }
+-                m
+-            }
++            } => reach_mask(g, id, edge_types, *direction, *depth, *include_self),
++            Filter::Group { id } => group_mask(g, id),
+             Filter::Search { text } => g.nodes.iter().map(|x| search_text(x, text)).collect(),
+-            Filter::Path { from, to, opts } => {
+-                let mut m = vec![false; n];
+-                if let (Some(a), Some(b)) = (g.index_of(from), g.index_of(to)) {
+-                    for i in path_nodes(&find_paths(g, a, b, opts)) {
+-                        m[i] = true;
+-                    }
+-                }
+-                m
+-            }
++            Filter::Path { from, to, opts } => path_mask(g, from, to, opts),
++            Filter::Degree { min, max } => degree_mask(g, *min, *max),
+             Filter::ConstrainedBy { id } => crate::constraints::constrained_by_mask(g, id),
+             Filter::HasConstraints => crate::constraints::has_constraints_mask(g),
+             Filter::And { args } => args
+@@ -164,6 +126,74 @@ impl Filter {
+     }
+ }
+ 
++fn text_mask(g: &Graph, text: &str) -> Vec<bool> {
++    let q = text.to_lowercase();
++    g.nodes
++        .iter()
++        .map(|x| {
++            x.id.to_lowercase().contains(&q)
++                || x.label.to_lowercase().contains(&q)
++                || x.ty.to_lowercase().contains(&q)
++                || x.data.to_string().to_lowercase().contains(&q)
++        })
++        .collect()
++}
++
++fn edge_type_mask(g: &Graph, types: &[String]) -> Vec<bool> {
++    let mut m = vec![false; g.nodes.len()];
++    for e in g.edges.iter().filter(|e| types.contains(&e.ty)) {
++        m[e.from] = true;
++        m[e.to] = true;
++    }
++    m
++}
++
++/// Nodes reached from `id` (all unknown ids select nothing).
++fn reach_mask(
++    g: &Graph,
++    id: &str,
++    edge_types: &[String],
++    direction: Direction,
++    depth: Option<usize>,
++    include_self: bool,
++) -> Vec<bool> {
++    let Some(s) = g.index_of(id) else {
++        return vec![false; g.nodes.len()];
++    };
++    reach_depths(g, s, edge_types, direction, depth)
++        .iter()
++        .enumerate()
++        .map(|(i, d)| d.is_some() && (include_self || i != s))
++        .collect()
++}
++
++fn group_mask(g: &Graph, id: &str) -> Vec<bool> {
++    let mut m = vec![false; g.nodes.len()];
++    if let Some(s) = g.index_of(id) {
++        for i in group_subgraph(g, s) {
++            m[i] = true;
++        }
++    }
++    m
++}
++
++fn path_mask(g: &Graph, from: &str, to: &str, opts: &PathOpts) -> Vec<bool> {
++    let mut m = vec![false; g.nodes.len()];
++    if let (Some(a), Some(b)) = (g.index_of(from), g.index_of(to)) {
++        for i in path_nodes(&find_paths(g, a, b, opts)) {
++            m[i] = true;
++        }
++    }
++    m
++}
++
++fn degree_mask(g: &Graph, min: usize, max: Option<usize>) -> Vec<bool> {
++    g.adjacency()
++        .iter()
++        .map(|nb| nb.len() >= min && max.map_or(true, |m| nb.len() <= m))
++        .collect()
++}
++
+ fn zip(a: Vec<bool>, b: Vec<bool>, f: impl Fn(bool, bool) -> bool) -> Vec<bool> {
+     a.into_iter().zip(b).map(|(x, y)| f(x, y)).collect()
+ }
+diff --git a/crates/sgui-core/src/layout.rs b/crates/sgui-core/src/layout.rs
+index 3399c8e..59da409 100644
+--- a/crates/sgui-core/src/layout.rs
++++ b/crates/sgui-core/src/layout.rs
+@@ -92,6 +92,10 @@ impl Default for Params {
+ 
+ /// Above this many visible nodes a drag only simulates a local region (the rest stays frozen).
+ const LOCAL_MIN: usize = 300;
++/// Is a graph with `visible` visible nodes large enough for drags to simulate only a local region?
++fn is_large(visible: usize) -> bool {
++    visible >= LOCAL_MIN
++}
+ /// Nodes in the local region of a drag (nearest to the dragged node, plus all its neighbours).
+ const LOCAL_NODES: usize = 220;
+ 
+@@ -218,11 +222,16 @@ impl Layout {
+         self.visible[i] && (self.live.is_empty() || self.live[i])
+     }
+ 
++    /// Indices of the visible nodes.
++    fn visible_ids(&self) -> Vec<usize> {
++        (0..self.pos.len()).filter(|&i| self.visible[i]).collect()
++    }
++
+     /// Recompute the local region around the dragged node `d` (small graphs: everything).
+     fn set_local(&mut self, d: usize) {
+         self.live_epoch += 1;
+-        let vis: Vec<usize> = (0..self.pos.len()).filter(|&i| self.visible[i]).collect();
+-        if vis.len() <= LOCAL_MIN {
++        let vis = self.visible_ids();
++        if !is_large(vis.len()) {
+             self.live.clear();
+             return;
+         }
+diff --git a/crates/sgui-core/src/nl_filter.rs b/crates/sgui-core/src/nl_filter.rs
+index dae9045..b7360c0 100644
+--- a/crates/sgui-core/src/nl_filter.rs
++++ b/crates/sgui-core/src/nl_filter.rs
+@@ -46,6 +46,7 @@ fn catalog() -> Vec<Filter> {
+             to: s("NODE_ID_2"),
+             opts: PathOpts::default(),
+         },
++        Filter::Degree { min: 1, max: None },
+         Filter::ConstrainedBy { id: s("NODE_ID") },
+         Filter::HasConstraints,
+         Filter::And {
+@@ -84,6 +85,10 @@ fn doc(f: &Filter) -> &'static str {
+             "every node lying on a path between nodes `from` and `to` (edge direction ignored unless `directed`); \
+              `edge_types` restricts the edges followed, `max_len` bounds hops, `shortest_only` keeps only shortest paths"
+         }
++        Filter::Degree { .. } => {
++            "nodes with at least `min` and at most `max` (null = no upper bound) distinct neighbours, any edge type, \
++             direction ignored (`max` 0 = isolated nodes)"
++        }
+         Filter::ConstrainedBy { .. } => {
+             "the nodes that ONE constraining node `id` constrains (what it constrains, what that contains, and nodes \
+              inheriting from it); `id` is a single node id, never a type"
+diff --git a/crates/sgui-core/tests/core.rs b/crates/sgui-core/tests/core.rs
+index 6182068..6a93e06 100644
+--- a/crates/sgui-core/tests/core.rs
++++ b/crates/sgui-core/tests/core.rs
+@@ -76,6 +76,27 @@ fn filters() {
+     assert!(Filter::parse(r#"{"op":"bogus"}"#).is_err());
+ }
+ 
++#[test]
++fn filters_degree_counts_distinct_neighbours() {
++    // N0-N1, N0-N2, N0-N3, N1-N2 and a parallel N1-N2 edge: degrees 3, 2, 2, 1; N4 has no edge.
++    let g = dense_graph(5, &[(0, 1), (0, 2), (0, 3), (1, 2), (2, 1)]);
++    let m = |s: &str| Filter::parse(s).unwrap().eval(&g);
++    assert_eq!(m(r#"{"op":"degree"}"#), vec![true; 5]);
++    assert_eq!(m(r#"{"op":"degree","min":2}"#), vec![true, true, true, false, false]);
++    assert_eq!(
++        m(r#"{"op":"degree","min":2,"max":2}"#),
++        vec![false, true, true, false, false]
++    );
++    assert_eq!(m(r#"{"op":"degree","max":0}"#), vec![false, false, false, false, true]);
++    assert_eq!(
++        m(r#"{"op":"degree","min":1,"max":1}"#),
++        vec![false, false, false, true, false]
++    );
++    let both = m(r#"{"op":"and","args":[{"op":"degree","min":2},{"op":"not","arg":{"op":"degree","min":3}}]}"#);
++    assert_eq!(both, vec![false, true, true, false, false]);
++    assert!(Filter::parse(r#"{"op":"degree","min":-1}"#).is_err());
++}
++
+ fn dense_graph(n: usize, edges: &[(usize, usize)]) -> Graph {
+     let nodes = (0..n)
+         .map(|i| Node {
+diff --git a/crates/sgui-core/tests/nl_filter.rs b/crates/sgui-core/tests/nl_filter.rs
+index 1be8ad3..30e47ac 100644
+--- a/crates/sgui-core/tests/nl_filter.rs
++++ b/crates/sgui-core/tests/nl_filter.rs
+@@ -59,6 +59,7 @@ fn prompt_is_built_from_the_graph_and_the_dsl() {
+         "group",
+         "search",
+         "path",
++        "degree",
+         "constrained_by",
+         "has_constraints",
+         "and",
+diff --git a/specgraph/nodes/behaviors/FILTER-02.json b/specgraph/nodes/behaviors/FILTER-02.json
+index fa2f916..433a706 100644
+--- a/specgraph/nodes/behaviors/FILTER-02.json
++++ b/specgraph/nodes/behaviors/FILTER-02.json
+@@ -3,7 +3,7 @@
+   "id": "FILTER-02",
+   "type": "behavior",
+   "title": "Filter DSL evaluates to a mask",
+-  "expectation": "When a filter (type, text, edge_type, neighbourhood, path, and/or/not) is evaluated on a graph, it returns the expected visibility mask.",
++  "expectation": "When a filter (type, text, edge_type, neighbourhood, path, degree, and/or/not) is evaluated on a graph, it returns the expected visibility mask.",
+   "verification": "cargo test -p sgui-core --test core -- filters",
+   "links": {
+     "implements": [
+diff --git a/specgraph/nodes/domains/DOM-FILTER.json b/specgraph/nodes/domains/DOM-FILTER.json
+index 0776b7e..ae57ba6 100644
+--- a/specgraph/nodes/domains/DOM-FILTER.json
++++ b/specgraph/nodes/domains/DOM-FILTER.json
+@@ -3,7 +3,7 @@
+   "id": "DOM-FILTER",
+   "type": "domain",
+   "title": "Filter DSL",
+-  "statement": "The filter DSL is a serde-tagged JSON enum {\"op\": ...} with ops all, type, text, edge_type, neighbourhood, reach, group, search, path, constrained_by, has_constraints, and, or, not. Evaluating it against a Graph yields a visibility mask, one boolean per node; evaluation is pure.",
++  "statement": "The filter DSL is a serde-tagged JSON enum {\"op\": ...} with ops all, type, text, edge_type, neighbourhood, reach, group, search, path, degree (nodes with a given range of distinct neighbours, direction and edge type ignored), constrained_by, has_constraints, and, or, not. Evaluating it against a Graph yields a visibility mask, one boolean per node; evaluation is pure.",
+   "verification": [
+     {
+       "kind": "command",
+-- 
+2.43.0
+

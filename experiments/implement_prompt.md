@@ -1,0 +1,4 @@
+You are a developer on this repo. Workspace: {WS} (git repo, branch `review`). Task:
+{TASK}
+Work the way the project requires: read CLAUDE.md, and follow the skills at {WS}/.ursus-variant/skills/ (ursus-implement, ursus-author; and ursus-coherence before you finish) with docs in {WS}/.ursus-variant/docs/. The `ursus` CLI is {WS}/.ursus-variant/bin/ursus (`export PATH={WS}/.ursus-variant/bin:$PATH`; `-g specgraph`). `just` may be missing: run the underlying commands. Only crates/sgui-core builds offline (use `cargo ... --offline`; CARGO_TARGET_DIR is preset); do not touch sgui-web/server unless the task needs it (then say so).
+Finish with exactly one new commit on `review` containing the code, tests and spec changes (commit message per project rules). Do not push. Final answer: the commit hash, files changed, nodes added/edited, verifications run with results, and anything you could not do (under 250 words). Also write it to {OUT}.

@@ -9,8 +9,8 @@ run_one() {
   c=$1
   ws=$("$EXP/setup_ws.sh" "$B" "$V" "$c") || { echo "setup failed $c"; return; }
   out="$EXP/runs/$B/$V/$c.md"
-  prompt=$(sed -e "s#{WS}#$ws#g" -e "s#{OUT}#$out#g" "$EXP/$T")
-  ( cd "$ws" && CARGO_TARGET_DIR=/home/user/sgui/target timeout 1800 claude -p "$prompt" --model "$M" \
+  prompt=$(python3 -c "import sys,os;t=open(sys.argv[1]).read();tf=sys.argv[4];task=open(tf).read() if os.path.exists(tf) else '';print(t.replace('{WS}',sys.argv[2]).replace('{OUT}',sys.argv[3]).replace('{TASK}',task))" "$EXP/$T" "$ws" "$out" "$EXP/cases/$c/task.md")
+  ( cd "$ws" && CARGO_TARGET_DIR=/home/user/sgui/target timeout 1800 claude -p "$prompt" < /dev/null --model "$M" \
       --allowedTools "Bash Read Grep Glob Write" --output-format json > "$EXP/runs/$B/$V/$c.json" 2> "$EXP/runs/$B/$V/$c.err" )
   python3 - "$EXP/runs/$B/$V/$c.json" "$out" <<'EOF'
 import json,sys,os
