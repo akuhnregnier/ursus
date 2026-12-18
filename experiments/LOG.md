@@ -8,3 +8,12 @@
   skipped `affected`. Idea (code): `ursus verify`-style mechanical check that a verification's test filter selects >=1 test.
 - Batch b1h (haiku): 8/8 seeded found; control b06 wrongly "findings" on nits. Skill has no severity/blocking notion,
   so verdict flips on nitpicks. => v1 idea: each finding blocking|nit, verdict clean iff no blocking.
+- Batch b2h (haiku, v1 = blocking/nit severity): b03, b05 seeded still blocking-found; control b06 clean once, but rerun
+  b06r flagged FILTER-06's *working* cargo filter as blocking "can match nothing" (doc wording invites: any filter "can").
+  => v2 = v1 + "selects no test (list what it selects); a filter selecting the asserting test is not weak".
+- Batch b3h (haiku, v2): b06 x3 + b02 (must still catch non-matching filter). Running.
+- Batch b3h (haiku, v2): b02 both seeded still blocking (recall kept). Control b06 x3: 2 clean, 1 "findings" with a
+  single blocking "duplicate rule: FILTER-06 restates DOM-FILTER's 'evaluation is pure'". No filter false alarms (0/3,
+  vs 1/2 in v1). Remaining FP source = doc gap: may a behavior restate (and make testable) an invariant of the domain it
+  `implements`? minimalism.md "each rule stated once" doesn't say. Candidate v3 clarification (needs owner intent).
+  Track B score so far (haiku): v0 control 0/1 clean, v1 1/2, v2 2/3; recall 100% all variants.
