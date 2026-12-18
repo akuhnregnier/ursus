@@ -103,3 +103,7 @@
 - Window-3 plan: (1) implement skill: "every clause you add to a node needs an assertion" and "review affected nodes in
   other layers (e2e/web) too" -> v11, test with haiku implementer x2 on c01-c06; (2) larger multi-node tasks;
   (3) ursus-audit / ursus-author skill experiments (untested so far).
+- Batch c11h (haiku implementer, v11 = v10 + "every added clause needs a mutation-failing assertion" + "affected in
+  all layers"), c01-c06 x2: 12/12 commits, all mechanical PASS, Open decisions 12/12, avg $0.10/task (v10: $0.05-0.09).
+  Strict sonnet v10 review: v11 incoherent 2/12; v10 haiku replicate (c10h + c0Nr) incoherent 2/12. => no gain, higher
+  cost: v11 NOT adopted. Implementer quality looks capped by task difficulty/reviewer strictness, not by skill wording.

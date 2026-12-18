@@ -1,0 +1,240 @@
+From 29c082446e8162fbef2e742d22d3f05a137f03f3 Mon Sep 17 00:00:00 2001
+From: dev <dev@example.invalid>
+Date: Fri, 18 Dec 2026 07:43:51 +0000
+Subject: [PATCH] Path finding: shortest first, cap keeps the shortest paths
+
+find_paths returned paths in lexicographic order of node indices, and
+the max_paths cap took the first N paths of an unordered DFS, so long
+paths could displace short ones. Now paths are ordered by hop count
+(fewest edges first), ties by node index sequence, and the cap keeps
+the first N of that order.
+
+The search runs one hop count at a time from the shortest distance and
+takes only the room left under the cap, so dense graphs still stop
+early. Each path is returned once: parallel edges between the same
+pair used to yield duplicates.
+
+Open decisions:
+- Ties within a hop count use lexicographic node-index order, not another stable order (touches PATHS-02).
+- Arcs are inserted so petgraph's neighbour order gives that tie order; a hand-written search would avoid the reliance but conflicts with DEC-PETGRAPH (paths_cap_keeps_shortest pins it).
+- max_len 0 now returns no paths; before it returned direct edges, exceeding the limit (PATHS-02).
+- Parallel edges now yield each path once; before, duplicate paths were returned (PATHS-02).
+
+Co-Authored-By: Claude Haiku 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_011PKfZtiN2WxWb5R2TrVWS7
+---
+ crates/sgui-core/src/paths.rs           | 88 ++++++++++++++-----------
+ crates/sgui-core/tests/core.rs          | 72 ++++++++++++++++++++
+ specgraph/nodes/behaviors/PATHS-02.json |  2 +-
+ 3 files changed, 124 insertions(+), 38 deletions(-)
+
+diff --git a/crates/sgui-core/src/paths.rs b/crates/sgui-core/src/paths.rs
+index f1d0987..96b91b6 100644
+--- a/crates/sgui-core/src/paths.rs
++++ b/crates/sgui-core/src/paths.rs
+@@ -1,6 +1,6 @@
+ use crate::model::Graph;
+ use petgraph::algo::{all_simple_paths, dijkstra};
+-use petgraph::graph::{DiGraph, NodeIndex, UnGraph};
++use petgraph::graph::{DiGraph, NodeIndex};
+ use serde::{Deserialize, Serialize};
+ use std::collections::BTreeSet;
+ 
+@@ -32,48 +32,62 @@ impl Default for PathOpts {
+ }
+ 
+ /// Simple paths (as node-index sequences) from `from` to `to`.
++///
++/// Order: fewest edges first; within one hop count, lexicographic by node-index sequence. The
++/// result is deterministic. `max_paths` keeps the first paths of that order, so the cap drops the
++/// longest paths and, at the longest hop count kept, the lexicographically last ones.
+ pub fn find_paths(g: &Graph, from: usize, to: usize, o: &PathOpts) -> Vec<Vec<usize>> {
+-    if from >= g.nodes.len() || to >= g.nodes.len() || from == to {
++    let n = g.nodes.len();
++    if from >= n || to >= n || from == to || o.max_paths == 0 {
+         return vec![];
+     }
+-    let edges: Vec<(u32, u32)> = g
+-        .edges
+-        .iter()
+-        .filter(|e| e.from != e.to && (o.edge_types.is_empty() || o.edge_types.contains(&e.ty)))
+-        .map(|e| (e.from as u32, e.to as u32))
+-        .collect();
++    let mut arcs: Vec<(usize, usize)> = Vec::new();
++    for e in &g.edges {
++        if e.from == e.to || !(o.edge_types.is_empty() || o.edge_types.contains(&e.ty)) {
++            continue;
++        }
++        arcs.push((e.from, e.to));
++        if !o.directed {
++            arcs.push((e.to, e.from));
++        }
++    }
++    // petgraph yields a node's out-neighbours in reverse insertion order. Inserting each node's arcs
++    // by descending target makes the search visit neighbours in ascending index order, so a
++    // depth-limited search yields each hop count lexicographically (pinned by `paths_cap_keeps_shortest`).
++    arcs.sort_unstable_by_key(|&(a, b)| (a, std::cmp::Reverse(b)));
++    arcs.dedup();
++    let mut pg = DiGraph::<(), ()>::with_capacity(n, arcs.len());
++    for _ in 0..n {
++        pg.add_node(());
++    }
++    for (a, b) in arcs {
++        pg.add_edge(NodeIndex::new(a), NodeIndex::new(b), ());
++    }
+     let (s, t) = (NodeIndex::new(from), NodeIndex::new(to));
+-    let n = g.nodes.len();
+-    macro_rules! run {
+-        ($pg:expr) => {{
+-            let mut pg = $pg;
+-            for _ in 0..n {
+-                pg.add_node(());
+-            }
+-            for &(a, b) in &edges {
+-                pg.add_edge(NodeIndex::new(a as usize), NodeIndex::new(b as usize), ());
+-            }
+-            let mut max_len = o.max_len;
+-            if o.shortest_only {
+-                match dijkstra(&pg, s, Some(t), |_| 1usize).get(&t) {
+-                    Some(&d) if d <= max_len => max_len = d,
+-                    _ => return vec![],
+-                }
+-            }
+-            let mut out: Vec<Vec<usize>> =
+-                all_simple_paths::<Vec<_>, _, std::hash::RandomState>(&pg, s, t, 0, Some(max_len.saturating_sub(1)))
+-                    .take(o.max_paths)
+-                    .map(|p| p.into_iter().map(|i| i.index()).collect())
+-                    .collect();
+-            out.sort();
+-            out
+-        }};
++    let Some(&shortest) = dijkstra(&pg, s, Some(t), |_| 1usize).get(&t) else {
++        return vec![];
++    };
++    if shortest > o.max_len {
++        return vec![];
+     }
+-    if o.directed {
+-        run!(DiGraph::<(), ()>::new())
+-    } else {
+-        run!(UnGraph::<(), ()>::new_undirected())
++    let longest = if o.shortest_only { shortest } else { o.max_len };
++    // Hop count by hop count, shortest first. Each level takes only the room left under the cap, so
++    // the search stops early on dense graphs instead of enumerating every path of a level.
++    let mut out: Vec<Vec<usize>> = Vec::new();
++    for hops in shortest..=longest {
++        let room = o.max_paths - out.len();
++        let mut level: Vec<Vec<usize>> =
++            all_simple_paths::<Vec<_>, _, std::hash::RandomState>(&pg, s, t, hops - 1, Some(hops - 1))
++                .take(room)
++                .map(|p| p.into_iter().map(|i| i.index()).collect())
++                .collect();
++        level.sort();
++        out.extend(level);
++        if out.len() == o.max_paths {
++            break;
++        }
+     }
++    out
+ }
+ 
+ /// Union of all nodes on the found paths.
+diff --git a/crates/sgui-core/tests/core.rs b/crates/sgui-core/tests/core.rs
+index 6182068..948db9f 100644
+--- a/crates/sgui-core/tests/core.rs
++++ b/crates/sgui-core/tests/core.rs
+@@ -58,6 +58,78 @@ fn paths() {
+     assert_eq!(find_paths(&g, 0, 3, &opts).len(), 2);
+ }
+ 
++/// Undirected 0..=7 with 0 -> 3 routes of 2 hops ([0,5,3], [0,7,3]) and 3 hops ([0,1,2,3], [0,6,4,3]).
++/// Lexicographic order would put [0,1,2,3] first; hop order puts the 2-hop paths first.
++fn two_and_three_hop_graph() -> Graph {
++    dense_graph(
++        8,
++        &[
++            (0, 1),
++            (1, 2),
++            (2, 3),
++            (0, 7),
++            (7, 3),
++            (0, 5),
++            (5, 3),
++            (0, 6),
++            (6, 4),
++            (4, 3),
++        ],
++    )
++}
++
++#[test]
++fn paths_shortest_first() {
++    let g = two_and_three_hop_graph();
++    let all = find_paths(&g, 0, 3, &PathOpts::default());
++    assert_eq!(
++        all,
++        vec![vec![0, 5, 3], vec![0, 7, 3], vec![0, 1, 2, 3], vec![0, 6, 4, 3]]
++    );
++    let shortest = PathOpts {
++        shortest_only: true,
++        ..Default::default()
++    };
++    assert_eq!(find_paths(&g, 0, 3, &shortest), vec![vec![0, 5, 3], vec![0, 7, 3]]);
++    let too_short = PathOpts {
++        max_len: 1,
++        ..Default::default()
++    };
++    assert!(find_paths(&g, 0, 3, &too_short).is_empty());
++    let none = PathOpts {
++        max_len: 0,
++        ..Default::default()
++    };
++    assert!(find_paths(&g, 0, 3, &none).is_empty());
++}
++
++#[test]
++fn paths_cap_keeps_shortest() {
++    let g = two_and_three_hop_graph();
++    let capped = |n| PathOpts {
++        max_paths: n,
++        ..Default::default()
++    };
++    assert_eq!(find_paths(&g, 0, 3, &capped(1)), vec![vec![0, 5, 3]]);
++    assert_eq!(
++        find_paths(&g, 0, 3, &capped(3)),
++        vec![vec![0, 5, 3], vec![0, 7, 3], vec![0, 1, 2, 3]]
++    );
++    assert!(find_paths(&g, 0, 3, &capped(0)).is_empty());
++}
++
++#[test]
++fn paths_parallel_edges_once() {
++    // Two edges 0-1 (parallel, same type) must not yield the same path twice.
++    let g = dense_graph(4, &[(0, 1), (0, 1), (1, 3)]);
++    assert_eq!(find_paths(&g, 0, 3, &PathOpts::default()), vec![vec![0, 1, 3]]);
++    let directed = PathOpts {
++        directed: true,
++        ..Default::default()
++    };
++    assert_eq!(find_paths(&g, 0, 3, &directed), vec![vec![0, 1, 3]]);
++}
++
+ #[test]
+ fn filters() {
+     let g = graph();
+diff --git a/specgraph/nodes/behaviors/PATHS-02.json b/specgraph/nodes/behaviors/PATHS-02.json
+index d0f45a3..d684906 100644
+--- a/specgraph/nodes/behaviors/PATHS-02.json
++++ b/specgraph/nodes/behaviors/PATHS-02.json
+@@ -3,7 +3,7 @@
+   "id": "PATHS-02",
+   "type": "behavior",
+   "title": "Core path finding",
+-  "expectation": "When paths are requested between two nodes, simple paths or shortest paths are returned, restricted to the selected edge types and maximum length.",
++  "expectation": "When paths are requested between two nodes, simple paths or shortest paths are returned, restricted to the selected edge types and maximum length. Each path is returned once, even with parallel edges. Paths are ordered shortest first (fewest edges), ties by node index sequence; the max_paths cap keeps the first paths of that order, never an arbitrary subset.",
+   "verification": "cargo test -p sgui-core --test core -- paths",
+   "links": {
+     "depends_on": [
+-- 
+2.43.0
+
