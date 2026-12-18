@@ -1,0 +1,1 @@
+Decision (project owner): we will replace the fjadra crate with our own force simulation (Barnes-Hut), because we need deterministic f64 results across platforms. Record this decision in the spec (code follows later).

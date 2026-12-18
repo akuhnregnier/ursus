@@ -1,0 +1,1 @@
+Spec request (project owner): when a node is selected, the details panel should list its incoming edges grouped by edge type, each group sorted by source id. Specify this behaviour (spec only; it will be implemented later).

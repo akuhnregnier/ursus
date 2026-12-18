@@ -141,3 +141,13 @@ Docs proposals (owner): proposals/docs-v7.patch; domain-restatement clause needs
   (~$1.1/22) < 1x sonnet (~$1.3/22), and sonnet single has 3/12 test-retest flips. => RECOMMEND: merge gate = 3 cheap
   independent ursus-coherence reviews, majority verdict, union of confirmed findings. (docs/workflow.md proposal.)
 - m3h + a9h/a10h on m-cases with v10 coherence: 18/18 individual haiku verdicts correct (all three runs per case).
+- Track E (ursus-author, haiku): e1 new behavior, e2 already covered by DEPTH-01, e3 decision replacing DEC-FJADRA;
+  v0 and v10 x2. Both variants: e2 no commit 4/4 (correct), e3 supersedes 4/4, all check/fmt clean. 3-vote haiku graph
+  review: 8/8 "findings", validly: requests were "spec only, code later", so new nodes' verifications name missing
+  tests / assert a future state, and the superseded DEC-FJADRA kept a contradicting grep verification. Authors flagged
+  the spec-ahead-of-code conflict in only 2/8. DOC GAPS: (1) spec-ahead-of-code vs one-commit rule; (2) verification of
+  superseded decisions (docs keep them "in history", say nothing on their verification).
+- v13 = v10 + ursus-author step "Spec ahead of code" (say so, verification = exact test to add, Open decisions; reword
+  a superseded decision's verification). e1/e3 x2: Open decisions 4/4 (vs 2/8 flagged), DEC-FJADRA verification
+  reworded to a manual note 2/2. ADOPTED (owner to confirm superseded-verification handling; alternative is tooling that
+  skips verifications of superseded nodes).

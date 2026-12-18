@@ -22,3 +22,9 @@ Evidence: LOG.md window 3 (majority vote, test-retest, pipelines p1/p2, haiku vs
 > enough to pay for itself on small changes.
 
 (Model names deliberately omitted: "small, fast model" = the cheapest tier that follows the skills.)
+
+## Owner decisions raised by the author track (LOG.md track E)
+- Spec ahead of code: skills/ursus-author now says spec-only requests for unimplemented behaviour conflict with the
+  one-commit rule, and asks for `Open decisions:` + the exact test to add. docs/workflow.md could state it too.
+- Superseded decisions: what happens to their `verification`? Skill now rewords it to what still holds; alternatively
+  `ursus` could skip/flag verifications of superseded nodes (tooling change; not implemented).
