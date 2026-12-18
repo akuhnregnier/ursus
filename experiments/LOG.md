@@ -151,3 +151,6 @@ Docs proposals (owner): proposals/docs-v7.patch; domain-restatement clause needs
   a superseded decision's verification). e1/e3 x2: Open decisions 4/4 (vs 2/8 flagged), DEC-FJADRA verification
   reworded to a manual note 2/2. ADOPTED (owner to confirm superseded-verification handling; alternative is tooling that
   skips verifications of superseded nodes).
+- FINAL regression (skills/ at c7da914 = vfinal, haiku, single runs): coherence 26/28 (a20 control flagged, m02 missed;
+  within single-run noise, majority vote fixes such flips), graph review 7/8 (b06 control flagged), implement 6/6 all
+  mechanical PASS with Open decisions 6/6. Resume trigger for window 4 deleted at the user's request (out of tokens).
