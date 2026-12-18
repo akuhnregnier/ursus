@@ -14,7 +14,7 @@ cd "$WS"; git checkout -q -B review "$base"
 [ -f "$EXP/cases/$C/change.patch" ] && git -c user.name=dev -c user.email=dev@example.invalid am -q "$EXP/cases/$C/change.patch"
 git config user.name dev; git config user.email dev@example.invalid
 mkdir -p "$WS/.ursus-variant" && cp -r "$EXP/variants/$V/skills" "$EXP/variants/$V/docs" "$WS/.ursus-variant/"
-echo .ursus-variant >> .git/info/exclude
+printf ".ursus-variant\n.target\n" >> .git/info/exclude
 # variant may ship its own CLI build
 BIN=/home/user/ursus/target/release/ursus
 [ -x "$EXP/variants/$V/bin/ursus" ] && BIN="$EXP/variants/$V/bin/ursus"

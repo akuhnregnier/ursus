@@ -41,3 +41,23 @@
   implement edit only. Next: v4 = v0 + evidence-only/no-speculation rule; v5 = v0 + new CLI `ursus review RANGE`.
 - Relabelled a01, a02 (builder "coherent" controls) as weak-verification/incoherent: confirmed real by grader mutation.
   Controls left: a03, a20, a21, a22 (+ a-cases verdicts must be regraded with new labels).
+- Batch a4h (haiku, 22 cases, corrected labels): v4 (evidence-only) regex verdict 22/22, recall 17/17, extras 9 valid/
+  6 dubious, $0.32, 217 turns (best). v0 repeat 22/22 regex, 21 valid/10 dubious, $0.34. v5 (`ursus review` cmd)
+  20/22 (a01 missed, 2x unsure), 16 valid/7 dubious, $0.37, 244 turns => the one-call review command did NOT help
+  (long affected/verification-hit lists dilute; heuristic hits noisy). Kept as patch only; not proposed.
+  Note: per-variant differences of 1-2 cases are within run-to-run noise (v0 haiku: 20.5/22 then 22/22).
+- HARNESS BUG found: shared CARGO_TARGET_DIR across concurrent workspaces of the same crate swapped test binaries
+  (c6/c01 "FAIL test-core 9 passed 1 failed" was another checkout's binary; rerun alone: 11 passed). Earlier reviewer
+  claims of failing tests (a12 "real extra", grader-confirmed?) may be artifacts. Fixed from batch a6h-rerun on:
+  per-workspace target dir ($ws/.target, removed after run). Batches before this: treat test-failure findings as suspect.
+- Batch c6 (implement, sonnet, v6): Open decisions listed 4/4 (v3 2/4, v0 0/4); all mechanical checks PASS (c01 FAIL
+  was the harness bug). Both c02 runs reuse icu_normalizer (already in Cargo.lock) and say so.
+- Batches a5h/a6h (haiku, v6 x2, v4 repeat; a6h with per-workspace target = cold builds) and b5h (graph review v6):
+  a5h/v6 19.5/22, a6h/v6 20/22 (dubious 6 each), a6h/v4 19/22 (dubious 11) vs a4h/v4 22/22 => run-to-run variance is
+  +-2-3 cases; variant gaps <3 cases are NOT significant. Consistent misses: a01/a02 (subtle weak verification: test
+  selects + passes but does not pin the behaviour / parser hole), a07 (extra code demoted to nit), a04/a14 "unsure".
+  b5h/v6: recall 8/8, controls b06r/b06s fail again on "FILTER-06 restates DOM-FILTER purity" => doc gap still decisive.
+  Robust gains of v6 so far: Open decisions 4/4 (implement), fewer dubious extras than v0/v4 (6 vs 9-11).
+- Next: v7 = v6 + (a) before/after check for weak verification (run the node's verification with the code change
+  reverted; passing = weak), (b) minimalism: a behavior that `implements` a domain may restate the invariant it makes
+  testable (not "a rule stated twice") -- proposal, needs owner confirmation.

@@ -1,0 +1,59 @@
+# Minimalism properties
+
+A spec graph is read by agents with a limited context and maintained by people with limited patience. Every node must earn its place. These are the properties ursus aims for. Each is marked with how far tools can see it today.
+
+!!! warning "Status of this page"
+    The format itself defines structural limits (listed per property). The "heuristic" parts are guidance from the upstream documentation, and the vet heuristics planned for ursus (redundant edges, near-duplicates, stale pins, components) are not yet specified here; see the [CLI reference](cli.md) for what exists.
+
+## 1. Atomic
+
+One behavior, one decision, one policy per node. A behavior has one trigger, one behavior, one outcome; titles stay short (at most 100 characters for behavior and grouping, 140 otherwise). *Enforced:* lengths and field shape. *Heuristic:* "one thing".
+
+## 2. Executable verification
+
+Prefer a command, HTTP check or test name over prose. A node that cannot be verified is a wish. *Enforced:* a verification must exist. *Heuristic:* that it is runnable (`kind: command` and `http` are structured; `manual` and `observation` are the escape hatches).
+
+**A verification must not be weak.** It has to fail when the behavior is broken or gone. Nothing in the tooling checks this; reviewers (people and agents, see the `ursus-review` and `ursus-coherence` skills) do. Weak means:
+
+- it greps for a string, counts matches or tests that a file exists, which proves text is present and not that the behavior works;
+- its test filter or name selects no test and still exits 0 (a renamed test, a regex special character such as `+`, a runner that treats zero tests as a pass), or it names a test that no longer exists. Check by listing what it selects (`cargo test -- --list FILTER`, `playwright test --list -g T`); a filter that selects the test asserting the outcome is not weak for being a filter;
+- it exercises something nearby (a build, a different case) instead of the stated outcome;
+- it passes both before and after the change that the node describes.
+
+Prefer one targeted test that asserts the outcome, with a name that cannot silently drift from the node.
+
+## 3. State once
+
+Cross-cutting rules are one policy or decision attached with `constrains` and propagated, not copied into each behavior. Duplicated constraint text is a smell. *Support:* [propagation](constraints.md). *Heuristic:* near-duplicate text.
+
+## 4. Decisions only where implementers would diverge
+
+Add a `decision` node when two implementers could pick dangerously different options (storage engine, layering, API style), and give the rationale (required, at least 10 characters). Do not record choices nobody could make differently. Record rejected options in `metadata.rejected_alternatives` instead of new nodes.
+
+## 5. Forward links only, derived inverses
+
+Store each link once, in the source. Do not hand-maintain "contained by" lists or `graph.index.json`. *Enforced:* the schema has no inverse edge fields.
+
+## 6. No stored status
+
+Draft and approved come from version control. No status, date or progress fields in nodes.
+
+## 7. Everything reachable and attached
+
+Each behavior should sit in a feature (`contains`); each rule should constrain something. A node with no edges at all is an `orphan` error in `check` (except in a one-node graph). Separate small islands are reported by `ursus lint` (components).
+
+## 8. Dependencies are real
+
+`depends_on` expresses "cannot work or be built without", not "related to". Keep it acyclic and layered: features depend on layers, layers on foundations, never the other way round ([rules](edge-types.md#checks-on-depends_on)).
+
+## 9. Pins track what they derive from
+
+A node derived from an artifact or another node carries a pin; a stale or missing pin is surfaced by the checker (`--strict` for the latter).
+
+## Checklist for a reviewer
+
+- [ ] Every new node is needed: removing it would let an implementation diverge or a check disappear.
+- [ ] Every behavior has a runnable verification that is not weak (it fails if the behavior breaks).
+- [ ] No rule is stated twice; shared rules are constrainers on a grouping node.
+- [ ] Each decision has a rationale and no ambiguity with other decisions of its category in reachable layers.
+- [ ] `check --strict` passes.
