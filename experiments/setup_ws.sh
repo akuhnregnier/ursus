@@ -13,6 +13,7 @@ git clone -q "/home/user/$repo" "$WS"
 cd "$WS"; git checkout -q -B review "$base"
 [ -f "$EXP/cases/$C/change.patch" ] && git -c user.name=dev -c user.email=dev@example.invalid am -q "$EXP/cases/$C/change.patch"
 git config user.name dev; git config user.email dev@example.invalid
+if python3 -c "import json,sys;sys.exit(0 if json.load(open('$EXP/cases/$C/case.json')).get('squash') else 1)"; then git reset -q --soft HEAD~1 && git commit -q --amend --no-edit; fi
 mkdir -p "$WS/.ursus-variant" && cp -r "$EXP/variants/$V/skills" "$EXP/variants/$V/docs" "$WS/.ursus-variant/"
 printf ".ursus-variant\n.target\n" >> .git/info/exclude
 # variant may ship its own CLI build

@@ -107,3 +107,8 @@
   all layers"), c01-c06 x2: 12/12 commits, all mechanical PASS, Open decisions 12/12, avg $0.10/task (v10: $0.05-0.09).
   Strict sonnet v10 review: v11 incoherent 2/12; v10 haiku replicate (c10h + c0Nr) incoherent 2/12. => no gain, higher
   cost: v11 NOT adopted. Implementer quality looks capped by task difficulty/reviewer strictness, not by skill wording.
+- Track D (ursus-audit, v10 skills): d01-d04 = stale-node cases a05/a13/a18/a19 squashed into history (no diff to
+  read), auditor scoped to the feature. Haiku: recall 3/4 (missed d01: saw LOCAL_NODES=160, never compared with
+  DEC-LOCALDRAG's "about 220"), 14 valid extras (mostly weak verifications already in sgui's graph), $0.10 total.
+  Sonnet: 4/4, 4 valid extras, $0.86. => audit works on both; haiku misses number-vs-node comparisons occasionally.
+  Idea v12-audit: step 2 "list every number/limit/name a node states and grep the code for it" (claims checklist).
