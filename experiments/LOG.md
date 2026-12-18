@@ -87,3 +87,5 @@
 - Mutation cases m01-m06 (+a01): test selects + passes + fails at base, but does not pin the stated property
   (m01-m04), controls m05/m06. Haiku x2: v8 weak caught 3/10, controls 4/4; v9 (+mutation check per stated property)
   weak caught 8/10, controls 4/4, same cost (~$0.11/7 cases). Clear gain. Checking v9 on the 22 general cases (a8h).
+- Batch a8h (haiku, v9, 22 general cases): regex verdict 22/22, recall 17/19, 13 valid/4 dubious, $0.36 (v6/v7:
+  21/22, 20.5/22). No regression => v9 coherence (mutation check) ADOPTED into skills/.
