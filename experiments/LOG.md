@@ -61,3 +61,12 @@
 - Next: v7 = v6 + (a) before/after check for weak verification (run the node's verification with the code change
   reverted; passing = weak), (b) minimalism: a behavior that `implements` a domain may restate the invariant it makes
   testable (not "a rule stated twice") -- proposal, needs owner confirmation.
+- Batch b7h (graph review, haiku, v7): recall 8/8, controls 2/3 clean (v6: 1/3), dubious extras 3 (v6: 12).
+- Batch a7h (coherence, haiku, 22 cases): v7 20.5/22, recall 18/19, 11 valid/4 dubious, $0.36; v6 21/22, 18/19,
+  9 valid/4 dubious, $0.32. Before/after check run in 12/22 v7 reviews (v6 3/22) but no verdict gain: remaining miss
+  a01 (test passes, does not pin the whole-word rule) is not before/after-detectable.
+- CHECKPOINT: v7 skills applied to ursus skills/ on the branch (commit 754aef9); docs edits proposed in
+  proposals/ (docs owner); domain-restatement clause flagged for owner decision. ursus tests + self check pass.
+- Next window plan: (1) track C with harder/ambiguous tasks (several nodes, policy tension), v0 vs v7, graded by
+  check_impl + haiku v7 coherence; (2) new a01-type cases (test selects+passes but doesn't pin the stated property)
+  and a "mutate the line the node describes" instruction; (3) more control repeats for graph review.
