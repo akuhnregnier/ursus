@@ -89,3 +89,5 @@
   weak caught 8/10, controls 4/4, same cost (~$0.11/7 cases). Clear gain. Checking v9 on the 22 general cases (a8h).
 - Batch a8h (haiku, v9, 22 general cases): regex verdict 22/22, recall 17/19, 13 valid/4 dubious, $0.36 (v6/v7:
   21/22, 20.5/22). No regression => v9 coherence (mutation check) ADOPTED into skills/.
+- Batches b10h/b11h (graph review, haiku, v10 = v9 + evidence-only in ursus-review): verdicts 16/16, controls 6/6
+  clean (v0 0/1, v1 1/2, v2 2/3, v6 1/3, v7 2/3), recall 8/8 (b10h graded), 3 dubious, $0.09/8 cases => ADOPTED.
