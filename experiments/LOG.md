@@ -112,3 +112,14 @@
   DEC-LOCALDRAG's "about 220"), 14 valid extras (mostly weak verifications already in sgui's graph), $0.10 total.
   Sonnet: 4/4, 4 valid extras, $0.86. => audit works on both; haiku misses number-vs-node comparisons occasionally.
   Idea v12-audit: step 2 "list every number/limit/name a node states and grep the code for it" (claims checklist).
+- Batch d12/d10r (audit, haiku): v12 (claims checklist) recall 7/8, 15 valid/1 dubious; v10 replicate 4/4 (v10 total
+  7/8 over two runs). No difference => v12 NOT adopted. d01 (number in a decision vs constant) is the recurring miss.
+
+## Summary after window 2 (2026-12-18 ~08:05 UTC)
+Adopted into skills/ (branch commits 754aef9, a90146d, 39ba428, b4d3cbc): v10 = see variants/v10/NOTES chain
+(v0 -> v1 severity -> v2 wording -> v4 evidence-only -> v6/v7 combine + domain clause + before/after -> v8 implement
+before/after & replace weak verification -> v9 coherence mutation check -> v10 review evidence-only).
+Rejected: v3 silent-decision review kind, v5 `ursus review` CLI, v11 implement clause rule, v12 audit claims list.
+Key numbers (haiku): coherence 22/22 general, mutation-type 8/10 (v8 3/10); graph review controls 6/6 (v0 0/1);
+implement 12/12 pass mechanical, Open decisions 12/12 (v0 0/4); haiku ~1/5-1/8 of sonnet cost at similar quality.
+Docs proposals (owner): proposals/docs-v7.patch; domain-restatement clause needs owner decision.
