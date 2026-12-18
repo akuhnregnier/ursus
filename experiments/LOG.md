@@ -70,3 +70,17 @@
 - Next window plan: (1) track C with harder/ambiguous tasks (several nodes, policy tension), v0 vs v7, graded by
   check_impl + haiku v7 coherence; (2) new a01-type cases (test selects+passes but doesn't pin the stated property)
   and a "mutate the line the node describes" instruction; (3) more control repeats for graph review.
+- Batch c7 (implement, sonnet, harder tasks c03 paths shortest-first, c04 false bug report (dup ids already rejected),
+  c05 local-drag threshold as param, c06 neighbourhood direction; v0 vs v7): all 8 pass mechanical checks, $0.18-0.30.
+  c04: both correctly found the report false and only added regression tests (good). v7 listed concrete Open decisions
+  in 4/4 (default direction, f64 param type, no UI control, tie order). Haiku v7 review (i7): v0-c03 incoherent
+  (before/after: new test passes on old code -> weak), v0-c05 incoherent (DOM-PARAMS verification extended as grep);
+  v7 all coherent BUT v7-c05 extends the same grep (reviewer missed it -> reviewer variance). Pattern: implementers
+  copy the pre-existing weak verification style of the node they edit instead of strengthening it (skill step 4 says to).
+- Real sgui spec issues seen by reviewers (pre-existing, for the owner): DOM-PARAMS verification is a grep on literals;
+  LEGEND-03 `-g` filter possibly selects PANELS-01's test only (b1h/b05 report); PANELS-01 e2e test is shared.
+- Batch c8 (implement, sonnet, v8 = v7 + self before/after check + replace-never-extend weak verification), c03/c05 x2:
+  all pass mechanical checks; no grep verification added (v0/v7 c05: both extended DOM-PARAMS's grep; v8: 2/2 replaced
+  it with a test). Haiku v7 review (i8): c03 2/2 coherent (v0 c03 was incoherent: test passed on old code); c05 1/2
+  incoherent because the replacement test checks only some of the listed defaults (valid, partial). => v8 implement
+  edit adopted (skills/ursus-implement).

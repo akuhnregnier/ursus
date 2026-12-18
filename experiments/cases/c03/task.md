@@ -1,0 +1,1 @@
+Feature request (project owner): path finding should return paths shortest first (fewest hops; ties in a stable, deterministic order), and the cap on the number of paths must keep the shortest ones, not an arbitrary subset.

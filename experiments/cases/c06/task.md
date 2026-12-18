@@ -1,0 +1,1 @@
+Feature request (project owner): the neighbourhood filter should accept a direction (in, out, or both; both is today's behaviour) so users can see only what a node depends on or only what depends on it.
