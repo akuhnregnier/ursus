@@ -17,3 +17,8 @@
   vs 1/2 in v1). Remaining FP source = doc gap: may a behavior restate (and make testable) an invariant of the domain it
   `implements`? minimalism.md "each rule stated once" doesn't say. Candidate v3 clarification (needs owner intent).
   Track B score so far (haiku): v0 control 0/1 clean, v1 1/2, v2 2/3; recall 100% all variants.
+- Infra: headless `claude -p` works -> run_batch.sh (parallel, usage JSON per run) + grade.sh (sonnet grader, checks claims).
+- Batch a1 (track A, ursus-coherence, sonnet, 12 cases): v0 verdict 12/12 (a02 "control" had a real defect the builder
+  missed -> label issue), recall 100%, extras 8 valid/11 dubious, $1.61. v2: verdict 12/12, recall 95% (a07
+  code-beyond-spec demoted to nit!), 9 valid/11 dubious, $1.17. => no real difference; severity rule can under-call.
+  Benchmark saturates: defects all inside the diff. Next: hard cases (a13+) where evidence is outside the diff.
