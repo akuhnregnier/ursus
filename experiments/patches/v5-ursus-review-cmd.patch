@@ -1,0 +1,819 @@
+From 3372e4466fe62c96f58702af4c5cdb186a2ce203 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 18 Dec 2026 01:44:53 +0000
+Subject: [PATCH] Add ursus review: spec-side summary of a git range
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_011PKfZtiN2WxWb5R2TrVWS7
+---
+ crates/ursus-cli/src/main.rs    | 245 +++++++++++++++++++++++
+ crates/ursus-cli/tests/cli.rs   | 138 +++++++++++++
+ crates/ursus-core/src/lib.rs    |   1 +
+ crates/ursus-core/src/review.rs | 335 ++++++++++++++++++++++++++++++++
+ crates/ursus-core/src/sync.rs   |  20 ++
+ 5 files changed, 739 insertions(+)
+ create mode 100644 crates/ursus-core/src/review.rs
+
+diff --git a/crates/ursus-cli/src/main.rs b/crates/ursus-cli/src/main.rs
+index 629c663..bbe6f7e 100644
+--- a/crates/ursus-cli/src/main.rs
++++ b/crates/ursus-cli/src/main.rs
+@@ -48,6 +48,14 @@ enum Cmd {
+         #[arg(long)]
+         json: bool,
+     },
++    /// Everything a reviewer needs about the spec side of a git range: changed nodes, `Spec:` trailer nodes, affected nodes, verification hits, code files.
++    Review {
++        /// Git range `A..B` (a single commit means `C^..C`). The graph is read from the working tree (range end).
++        range: String,
++        /// Repo-relative path prefix of code (repeatable); changed files under it are listed and scanned for test names.
++        #[arg(long)]
++        code: Vec<String>,
++    },
+     /// Fail when a commit changes code (`--code` paths) without changing the spec graph or carrying a `Spec:` trailer.
+     Sync {
+         /// Commits to check (a git range); default: the last commit. Ignored with `--staged`.
+@@ -341,6 +349,242 @@ fn sync(
+     Ok(u8::from(bad > 0))
+ }
+ 
++/// Git ids of a node file's JSON at `rev`: `id` field, else the file stem.
++fn node_at(top: &std::path::Path, rev: &str, path: &str) -> Option<(String, serde_json::Value)> {
++    let v: serde_json::Value =
++        serde_json::from_str(&git(top, &["show", &format!("{rev}:{path}")]).ok()?).ok()?;
++    let id = v
++        .get("id")
++        .and_then(|i| i.as_str())
++        .map(str::to_owned)
++        .or_else(|| {
++            std::path::Path::new(path)
++                .file_stem()
++                .map(|s| s.to_string_lossy().into_owned())
++        })?;
++    Some((id, v))
++}
++
++/// `ursus review`: see `Cmd::Review`.
++fn review(dir: &std::path::Path, range: &str, code: &[String]) -> Result<u8, String> {
++    use ursus_core::review::{self, Kind};
++    let g = Graph::from_dir(dir)?;
++    let gdir = ursus_core::specdir::find_graph_dir(dir)?
++        .canonicalize()
++        .map_err(|e| e.to_string())?;
++    let top = PathBuf::from(git(&gdir, &["rev-parse", "--show-toplevel"])?.trim())
++        .canonicalize()
++        .map_err(|e| e.to_string())?;
++    let prefix = gdir
++        .strip_prefix(&top)
++        .map_err(|_| "the graph is outside the git repository".to_string())?
++        .to_string_lossy()
++        .into_owned();
++    let (a, b) = match range.split_once("..") {
++        Some((a, b)) => (a.to_owned(), b.trim_start_matches('.').to_owned()),
++        None => (format!("{range}^"), range.to_owned()),
++    };
++    let (a, b) = (a.as_str(), if b.is_empty() { "HEAD" } else { b.as_str() });
++    let lines = |s: String| s.lines().map(str::to_owned).collect::<Vec<_>>();
++    let nodes_dir = if prefix.is_empty() {
++        "nodes".to_owned()
++    } else {
++        format!("{prefix}/nodes")
++    };
++
++    // 1. changed nodes (only the changed node files are read at either end)
++    let (mut old, mut new) = (
++        std::collections::BTreeMap::new(),
++        std::collections::BTreeMap::new(),
++    );
++    for l in lines(git(
++        &top,
++        &[
++            "diff",
++            "--name-status",
++            "--no-renames",
++            a,
++            b,
++            "--",
++            &nodes_dir,
++        ],
++    )?) {
++        let Some((st, path)) = l.split_once('\t') else {
++            continue;
++        };
++        if !path.ends_with(".json") {
++            continue;
++        }
++        if st != "A" {
++            if let Some((id, v)) = node_at(&top, a, path) {
++                old.insert(id, v);
++            }
++        }
++        if st != "D" {
++            if let Some((id, v)) = node_at(&top, b, path) {
++                new.insert(id, v);
++            }
++        }
++    }
++    let changes = review::diff_nodes(&old, &new);
++    println!("changed nodes ({}):", changes.len());
++    for c in &changes {
++        let tag = match c.kind {
++            Kind::Added => "added",
++            Kind::Modified => "modified",
++            Kind::Removed => "removed",
++        };
++        let note = if c.kind == Kind::Modified {
++            format!(" [{}]", c.fields.join(", "))
++        } else {
++            String::new()
++        };
++        println!("  {tag}\t{}{note}", c.id);
++        for (f, o, n) in &c.texts {
++            println!(
++                "    {f}: {} -> {}",
++                review::truncate(o, 160),
++                review::truncate(n, 160)
++            );
++        }
++    }
++
++    // 2. trailer nodes
++    let mut trailer: Vec<String> = Vec::new();
++    for c in lines(git(
++        &top,
++        &["rev-list", "--no-merges", "--reverse", &format!("{a}..{b}")],
++    )?) {
++        for id in ursus_core::sync::trailer_ids(&git(&top, &["show", "-s", "--format=%B", &c])?) {
++            if !trailer.contains(&id) {
++                trailer.push(id);
++            }
++        }
++    }
++    println!("trailer nodes ({}):", trailer.len());
++    for id in &trailer {
++        let t = g
++            .index_of(id)
++            .map_or("UNKNOWN (not a node)".to_owned(), |i| {
++                g.nodes[i].label.clone()
++            });
++        println!("  {id}\t{t}");
++    }
++
++    // 3. affected
++    let changed_ids: Vec<&String> = changes.iter().map(|c| &c.id).collect();
++    let mut subjects: Vec<&String> = changed_ids.clone();
++    subjects.extend(trailer.iter().filter(|t| !changed_ids.contains(t)));
++    // id -> (title, [(group, subjects)])
++    type Why<'a> = Vec<(&'a str, Vec<&'a str>)>;
++    let mut seen: std::collections::BTreeMap<String, (String, Why)> = Default::default();
++    for s in &subjects {
++        let Some(i) = g.index_of(s) else { continue };
++        let af = query::affected(&g, i);
++        for (group, v) in [
++            ("constrained", &af.constrained),
++            ("decided", &af.decided),
++            ("dependents", &af.dependents),
++        ] {
++            for r in v {
++                let e = seen
++                    .entry(r.id.clone())
++                    .or_insert((r.title.clone(), vec![]));
++                match e.1.iter_mut().find(|x| x.0 == group) {
++                    Some(x) => x.1.push(s),
++                    None => e.1.push((group, vec![s])),
++                }
++            }
++        }
++    }
++    println!("affected ({}):", seen.len());
++    for (id, (title, why)) in &seen {
++        let state = if changed_ids.contains(&id) {
++            "reviewed: changed"
++        } else {
++            "unchanged: review it"
++        };
++        let why: Vec<String> = why
++            .iter()
++            .map(|(gr, by)| format!("{gr} by {}", by.join(",")))
++            .collect();
++        println!("  {id}\t{state}\t{}\t{title}", why.join("; "));
++    }
++
++    // 4+5. code files and verification hits
++    let is_test = |p: &str| {
++        p.split('/')
++            .any(|c| matches!(c, "tests" | "test" | "e2e" | "__tests__"))
++    };
++    let under_code = |p: &str| {
++        code.iter().any(|c| {
++            let c = c.trim_end_matches('/');
++            c.is_empty() || p == c || p.starts_with(&format!("{c}/"))
++        })
++    };
++    let in_graph = |p: &str| {
++        prefix.is_empty() && (p == "graph.json" || p.starts_with("nodes/"))
++            || !prefix.is_empty() && p.starts_with(&format!("{prefix}/"))
++    };
++    let files: Vec<String> = lines(git(&top, &["diff", "--name-only", "--no-renames", a, b])?)
++        .into_iter()
++        .filter(|p| !in_graph(p))
++        .collect();
++    let code_files: Vec<&String> = files.iter().filter(|p| under_code(p)).collect();
++    let scan: Vec<&String> = files
++        .iter()
++        .filter(|p| under_code(p) || is_test(p))
++        .collect();
++    let mut tokens: Vec<String> = Vec::new();
++    let mut push = |t: String| {
++        if !tokens.contains(&t) {
++            tokens.push(t);
++        }
++    };
++    for p in &scan {
++        push((*p).clone());
++        if let Some(base) = p.rsplit('/').next() {
++            push(base.to_owned());
++            // `cargo test --test testids` names a source file by its stem
++            if let Some((stem, "rs" | "ts" | "js" | "py" | "go")) = base.rsplit_once('.') {
++                push(stem.to_owned());
++            }
++        }
++    }
++    let diff = git(
++        &top,
++        &[
++            "diff",
++            "-U0",
++            "--no-color",
++            "--no-ext-diff",
++            "--no-renames",
++            a,
++            b,
++            "--",
++        ],
++    )?;
++    for f in review::parse_diff(&diff)
++        .iter()
++        .filter(|f| scan.iter().any(|p| **p == f.path))
++    {
++        let content = git(&top, &["show", &format!("{b}:{}", f.path)]).unwrap_or_default();
++        review::touched_names(f, &content)
++            .into_iter()
++            .for_each(&mut push);
++    }
++    let hits = review::verification_hits(&g, &tokens);
++    println!("verification hits ({}):", hits.len());
++    for (id, toks) in &hits {
++        println!("  {id}\t{}", toks.join(", "));
++    }
++    println!("code files ({}):", code_files.len());
++    for p in code_files {
++        println!("  {p}");
++    }
++    Ok(0)
++}
++
+ fn run(cli: Cli) -> Result<u8, String> {
+     let dir = &cli.graph;
+     match cli.cmd {
+@@ -373,6 +617,7 @@ fn run(cli: Cli) -> Result<u8, String> {
+             code,
+             staged,
+         } => return sync(dir, range, &code, staged),
++        Cmd::Review { range, code } => return review(dir, &range, &code),
+         Cmd::Context { id, json } => context(&Graph::from_dir(dir)?, &id, json)?,
+         Cmd::Affected { id, json } => affected(&Graph::from_dir(dir)?, &id, json)?,
+         Cmd::New {
+diff --git a/crates/ursus-cli/tests/cli.rs b/crates/ursus-cli/tests/cli.rs
+index a54127d..3df57c0 100644
+--- a/crates/ursus-cli/tests/cli.rs
++++ b/crates/ursus-cli/tests/cli.rs
+@@ -222,3 +222,141 @@ fn sync_enforces_code_changes_carry_a_spec_change_or_trailer() {
+         Some(0)
+     );
+ }
++
++#[test]
++fn review_reports_changed_nodes_trailers_affected_and_verification_hits() {
++    let tmp = tempfile::tempdir().unwrap();
++    let repo = tmp.path();
++    copy(
++        &golden().join("examples/03-layered-webapp"),
++        &repo.join("specgraph"),
++    );
++    let node = |id: &str| repo.join(format!("specgraph/nodes/behaviors/{id}.json"));
++    let edit = |id: &str, from: &str, to: &str| {
++        let t = std::fs::read_to_string(node(id)).unwrap();
++        assert!(t.contains(from), "{from}");
++        std::fs::write(node(id), t.replace(from, to)).unwrap();
++    };
++    edit(
++        "RECIPES-02",
++        "npm test -- --grep RECIPES-02",
++        "cargo test shows_steps_in_order; npx playwright test e2e/view.spec.ts",
++    );
++    std::fs::create_dir_all(repo.join("tests")).unwrap();
++    std::fs::create_dir_all(repo.join("e2e")).unwrap();
++    std::fs::write(
++        repo.join("tests/view.rs"),
++        "#[test]\nfn shows_steps_in_order() {\n    assert!(true);\n}\n",
++    )
++    .unwrap();
++    std::fs::write(repo.join("e2e/view.spec.ts"), "test('view', () => {});\n").unwrap();
++    let git = |args: &[&str]| {
++        let o = std::process::Command::new("git")
++            .arg("-C")
++            .arg(repo)
++            .args(["-c", "user.name=t", "-c", "user.email=t@t"])
++            .args(args)
++            .output()
++            .unwrap();
++        assert!(
++            o.status.success(),
++            "{args:?}: {}",
++            String::from_utf8_lossy(&o.stderr)
++        );
++    };
++    git(&["init", "-q"]);
++    git(&["add", "-A"]);
++    git(&["commit", "-q", "-m", "base"]);
++    // the range: a spec edit, an added and a removed node, code, and tests edited under `Spec: none`
++    edit(
++        "RECIPES-01",
++        "stores the recipe and opens its page.",
++        "stores the recipe, then opens its page.",
++    );
++    std::fs::remove_file(node("SEARCH-03")).unwrap();
++    let index = repo.join("specgraph/graph.json");
++    let mut j: serde_json::Value =
++        serde_json::from_str(&std::fs::read_to_string(&index).unwrap()).unwrap();
++    j["nodes"]
++        .as_array_mut()
++        .unwrap()
++        .retain(|n| n["id"] != "SEARCH-03");
++    std::fs::write(&index, serde_json::to_string_pretty(&j).unwrap() + "\n").unwrap();
++    ursus()
++        .args([
++            "new",
++            "behavior",
++            "NEW-1",
++            "--title",
++            "New",
++            "--expectation",
++            "The system does a new thing.",
++            "--verification",
++            "cargo test new_thing",
++            "-g",
++        ])
++        .arg(repo.join("specgraph"))
++        .assert()
++        .code(0);
++    std::fs::write(
++        repo.join("e2e/view.spec.ts"),
++        "test('view', () => { 1; });\n",
++    )
++    .unwrap();
++    std::fs::create_dir_all(repo.join("src")).unwrap();
++    std::fs::write(repo.join("src/lib.rs"), "pub fn x() {}\n").unwrap();
++    std::fs::write(
++        repo.join("tests/view.rs"),
++        "#[test]\nfn shows_steps_in_order() {\n    assert!(1 == 1);\n}\n",
++    )
++    .unwrap();
++    git(&["add", "-A"]);
++    git(&["commit", "-q", "-m", "change\n\nSpec: NOPE-9, ACCOUNTS-01"]);
++    let oo = ursus()
++        .args([
++            "review",
++            "HEAD~1..HEAD",
++            "--code",
++            "src",
++            "--code",
++            "tests",
++            "-g",
++        ])
++        .arg(repo)
++        .output()
++        .unwrap();
++    let o = String::from_utf8_lossy(&oo.stdout).into_owned();
++    assert_eq!(
++        oo.status.code(),
++        Some(0),
++        "{}",
++        String::from_utf8_lossy(&oo.stderr)
++    );
++    // a section is its unindented header line plus the indented lines below it
++    let section = |name: &str| -> String {
++        let mut it = o.lines().skip_while(|l| !l.starts_with(name));
++        let head = it.next().unwrap_or_else(|| panic!("{name} in\n{o}"));
++        let body: Vec<&str> = it.take_while(|l| l.starts_with("  ")).collect();
++        format!("{head}\n{}", body.join("\n"))
++    };
++    let changed = section("changed nodes");
++    assert!(
++        changed.contains("modified\tRECIPES-01 [expectation]"),
++        "{o}"
++    );
++    assert!(changed.contains("stores the recipe and opens its page. -> "));
++    assert!(changed.contains("removed\tSEARCH-03") && changed.contains("added\tNEW-1"));
++    let trailer = section("trailer nodes");
++    assert!(trailer.contains("NOPE-9\tUNKNOWN") && trailer.contains("ACCOUNTS-01"));
++    let affected = section("affected");
++    assert!(
++        affected.contains("RECIPES-02\tunchanged: review it\tdependents by RECIPES-01"),
++        "{o}"
++    );
++    let hits = section("verification hits");
++    assert!(hits.contains("RECIPES-02\t"), "{o}");
++    assert!(hits.contains("shows_steps_in_order") && hits.contains("e2e/view.spec.ts"));
++    let code = section("code files");
++    assert!(code.contains("src/lib.rs") && code.contains("tests/view.rs"));
++    assert!(!code.contains("specgraph"));
++}
+diff --git a/crates/ursus-core/src/lib.rs b/crates/ursus-core/src/lib.rs
+index a7948c9..2b7dcf4 100644
+--- a/crates/ursus-core/src/lib.rs
++++ b/crates/ursus-core/src/lib.rs
+@@ -6,6 +6,7 @@ pub mod edit;
+ pub mod lint;
+ pub mod model;
+ pub mod query;
++pub mod review;
+ pub mod schema;
+ pub mod specdir;
+ pub mod sync;
+diff --git a/crates/ursus-core/src/review.rs b/crates/ursus-core/src/review.rs
+new file mode 100644
+index 0000000..6c7dcf0
+--- /dev/null
++++ b/crates/ursus-core/src/review.rs
+@@ -0,0 +1,335 @@
++//! Pure logic behind `ursus review`: what a reviewer of a code+spec change needs about the spec side.
++//! Node diffs between two snapshots, names touched by a code diff, and the nodes whose `verification`
++//! text mentions them. `ursus-cli` feeds it from git.
++use crate::model::Graph;
++use serde_json::Value;
++use std::collections::BTreeMap;
++
++/// Normative text fields shown as `old -> new`.
++pub const TEXT_FIELDS: [&str; 4] = ["expectation", "statement", "constraints", "verification"];
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum Kind {
++    Added,
++    Modified,
++    Removed,
++}
++
++#[derive(Clone, Debug)]
++pub struct NodeChange {
++    pub id: String,
++    pub kind: Kind,
++    /// Top-level fields that differ (Modified only).
++    pub fields: Vec<String>,
++    /// `(field, old, new)` for changed normative text fields (Modified only), untruncated.
++    pub texts: Vec<(String, String, String)>,
++}
++
++fn text_of(v: Option<&Value>) -> String {
++    match v {
++        None | Some(Value::Null) => String::new(),
++        Some(Value::String(s)) => s.clone(),
++        Some(o) => o.to_string(),
++    }
++}
++
++/// Added / modified / removed nodes between two `id -> node JSON` snapshots, sorted by id.
++pub fn diff_nodes(old: &BTreeMap<String, Value>, new: &BTreeMap<String, Value>) -> Vec<NodeChange> {
++    let mut out = Vec::new();
++    for (id, n) in new {
++        let kind = match old.get(id) {
++            None => Kind::Added,
++            Some(o) if o == n => continue,
++            Some(_) => Kind::Modified,
++        };
++        let (mut fields, mut texts) = (Vec::new(), Vec::new());
++        if let (Kind::Modified, Some(Value::Object(o)), Value::Object(m)) = (kind, old.get(id), n) {
++            let mut keys: Vec<&String> = m.keys().collect();
++            keys.extend(o.keys().filter(|k| !m.contains_key(*k)));
++            for k in keys {
++                if o.get(k) != m.get(k) {
++                    fields.push(k.clone());
++                    if TEXT_FIELDS.contains(&k.as_str()) {
++                        texts.push((k.clone(), text_of(o.get(k)), text_of(m.get(k))));
++                    }
++                }
++            }
++        }
++        out.push(NodeChange {
++            id: id.clone(),
++            kind,
++            fields,
++            texts,
++        });
++    }
++    for id in old.keys().filter(|id| !new.contains_key(*id)) {
++        out.push(NodeChange {
++            id: id.clone(),
++            kind: Kind::Removed,
++            fields: vec![],
++            texts: vec![],
++        });
++    }
++    out.sort_by(|a, b| a.id.cmp(&b.id));
++    out
++}
++
++/// Shorten `s` to at most `max` chars (whitespace collapsed), marking the cut with `...`.
++pub fn truncate(s: &str, max: usize) -> String {
++    let s = s.split_whitespace().collect::<Vec<_>>().join(" ");
++    if s.chars().count() <= max {
++        return s;
++    }
++    let cut: String = s.chars().take(max).collect();
++    format!("{cut}...")
++}
++
++fn is_ident(c: char) -> bool {
++    c.is_alphanumeric() || c == '_'
++}
++
++/// Test / function names declared on one source line: `fn NAME`, `def NAME`, `test("..")`, `it('..')`.
++pub fn names_in_line(line: &str) -> Vec<String> {
++    let mut out = Vec::new();
++    for kw in ["fn ", "def ", "function "] {
++        let mut rest = line;
++        while let Some(i) = rest.find(kw) {
++            let before_ok = rest[..i].chars().next_back().is_none_or(|c| !is_ident(c));
++            let after = &rest[i + kw.len()..];
++            let name: String = after.chars().take_while(|c| is_ident(*c)).collect();
++            if before_ok && !name.is_empty() {
++                out.push(name);
++            }
++            rest = after;
++        }
++    }
++    for kw in ["test(", "it(", "test.only(", "test.skip(", "describe("] {
++        let mut rest = line;
++        while let Some(i) = rest.find(kw) {
++            let before_ok = rest[..i]
++                .chars()
++                .next_back()
++                .is_none_or(|c| !is_ident(c) && c != '.');
++            let after = rest[i + kw.len()..].trim_start();
++            if let Some(q) = after
++                .chars()
++                .next()
++                .filter(|c| matches!(c, '"' | '\'' | '`'))
++            {
++                if let Some(end) = after[1..].find(q) {
++                    if before_ok && end > 0 {
++                        out.push(after[1..1 + end].to_owned());
++                    }
++                }
++            }
++            rest = &rest[i + kw.len()..];
++        }
++    }
++    out
++}
++
++/// One file of a `git diff -U0`: its path, the new-side changed line ranges and the removed lines' text.
++#[derive(Clone, Debug, Default)]
++pub struct FileDiff {
++    pub path: String,
++    /// 1-based inclusive `(start, end)` in the new file (a pure deletion is `(start, start)`).
++    pub ranges: Vec<(usize, usize)>,
++    pub added: Vec<String>,
++    pub removed: Vec<String>,
++}
++
++/// Parse unified `-U0` diff text.
++pub fn parse_diff(diff: &str) -> Vec<FileDiff> {
++    let mut out: Vec<FileDiff> = Vec::new();
++    for l in diff.lines() {
++        if let Some(p) = l.strip_prefix("+++ ") {
++            let p = p.strip_prefix("b/").unwrap_or(p);
++            out.push(FileDiff {
++                path: if p == "/dev/null" {
++                    String::new()
++                } else {
++                    p.to_owned()
++                },
++                ..Default::default()
++            });
++        } else if let Some(p) = l.strip_prefix("--- ") {
++            // `--- a/path` precedes `+++`; a deleted file has `+++ /dev/null`: keep the old path then.
++            if let Some(p) = p.strip_prefix("a/") {
++                out.push(FileDiff {
++                    path: p.to_owned(),
++                    ..Default::default()
++                });
++            }
++        } else if let Some(h) = l.strip_prefix("@@ ") {
++            let Some(f) = out.last_mut() else { continue };
++            let plus = h
++                .split_whitespace()
++                .find(|t| t.starts_with('+'))
++                .unwrap_or("+0");
++            let mut it = plus[1..].split(',');
++            let start: usize = it.next().and_then(|n| n.parse().ok()).unwrap_or(0);
++            let len: usize = it.next().and_then(|n| n.parse().ok()).unwrap_or(1);
++            f.ranges.push((
++                start.max(1),
++                (start + len.saturating_sub(1)).max(start.max(1)),
++            ));
++        } else if let Some(t) = l.strip_prefix('+') {
++            if let Some(f) = out.last_mut() {
++                f.added.push(t.to_owned());
++            }
++        } else if let Some(t) = l.strip_prefix('-') {
++            if let Some(f) = out.last_mut() {
++                f.removed.push(t.to_owned());
++            }
++        }
++    }
++    // `--- a/x` then `+++ b/x` produce two entries: merge consecutive entries of the same path.
++    let mut merged: Vec<FileDiff> = Vec::new();
++    for f in out {
++        match merged.last_mut() {
++            Some(m) if m.path == f.path || f.path.is_empty() && m.ranges.is_empty() => {
++                m.ranges.extend(f.ranges);
++                m.added.extend(f.added);
++                m.removed.extend(f.removed);
++            }
++            Some(m) if m.ranges.is_empty() && m.added.is_empty() && m.removed.is_empty() => *m = f,
++            _ => merged.push(f),
++        }
++    }
++    merged.retain(|f| !f.path.is_empty());
++    merged
++}
++
++/// Names of tests/functions a file diff touches: declared on changed lines, plus the nearest declaration at or
++/// above each changed range in `new_content` (the file at range end; empty when the file was deleted).
++pub fn touched_names(f: &FileDiff, new_content: &str) -> Vec<String> {
++    let mut out: Vec<String> = Vec::new();
++    let mut add = |n: String| {
++        if !out.contains(&n) {
++            out.push(n);
++        }
++    };
++    for l in f.added.iter().chain(&f.removed) {
++        names_in_line(l).into_iter().for_each(&mut add);
++    }
++    let lines: Vec<&str> = new_content.lines().collect();
++    for &(start, _) in &f.ranges {
++        if let Some(n) = (0..start.min(lines.len()))
++            .rev()
++            .find_map(|i| names_in_line(lines[i]).into_iter().next())
++        {
++            add(n);
++        }
++    }
++    out
++}
++
++/// Does `hay` contain `needle` delimited by non-identifier characters?
++fn mentions(hay: &str, needle: &str) -> bool {
++    hay.match_indices(needle).any(|(i, _)| {
++        let b = hay[..i].chars().next_back().is_none_or(|c| !is_ident(c));
++        let a = hay[i + needle.len()..]
++            .chars()
++            .next()
++            .is_none_or(|c| !is_ident(c));
++        b && a
++    })
++}
++
++/// Nodes whose `verification` text mentions one of `tokens` (test names, file paths): `(node id, matched tokens)`.
++/// Very short or generic tokens are ignored.
++pub fn verification_hits(g: &Graph, tokens: &[String]) -> Vec<(String, Vec<String>)> {
++    let useful = |t: &&String| {
++        t.chars().count() >= 4 && !matches!(t.as_str(), "main" | "test" | "tests" | "setup")
++    };
++    let mut out = Vec::new();
++    for n in &g.nodes {
++        let v = text_of(n.data.get("verification"));
++        if v.is_empty() {
++            continue;
++        }
++        let hit: Vec<String> = tokens
++            .iter()
++            .filter(useful)
++            .filter(|t| mentions(&v, t))
++            .cloned()
++            .collect();
++        if !hit.is_empty() {
++            out.push((n.id.clone(), hit));
++        }
++    }
++    out
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use serde_json::json;
++
++    #[test]
++    fn node_diff_lists_changed_fields_and_texts() {
++        let m = |v: Vec<(&str, Value)>| {
++            v.into_iter()
++                .map(|(k, v)| (k.to_owned(), v))
++                .collect::<BTreeMap<_, _>>()
++        };
++        let old = m(vec![
++            ("A", json!({"id":"A","expectation":"x","title":"t"})),
++            ("B", json!({"id":"B"})),
++            ("C", json!({"id":"C"})),
++        ]);
++        let new = m(vec![
++            (
++                "A",
++                json!({"id":"A","expectation":"y","title":"t","verification":"v"}),
++            ),
++            ("B", json!({"id":"B"})),
++            ("D", json!({"id":"D"})),
++        ]);
++        let d = diff_nodes(&old, &new);
++        let k: Vec<_> = d.iter().map(|c| (c.id.as_str(), c.kind)).collect();
++        assert_eq!(
++            k,
++            [
++                ("A", Kind::Modified),
++                ("C", Kind::Removed),
++                ("D", Kind::Added)
++            ]
++        );
++        assert_eq!(d[0].fields, ["expectation", "verification"]);
++        assert_eq!(
++            d[0].texts[0],
++            ("expectation".into(), "x".into(), "y".into())
++        );
++    }
++
++    #[test]
++    fn names() {
++        assert_eq!(names_in_line("    pub fn foo_bar(x: u8) {"), ["foo_bar"]);
++        assert_eq!(
++            names_in_line("test('opens the menu', async () => {"),
++            ["opens the menu"]
++        );
++        assert!(names_in_line("let defn = 1; // prefn x").is_empty());
++    }
++
++    #[test]
++    fn diff_to_names() {
++        let d = "--- a/t.rs\n+++ b/t.rs\n@@ -3 +3 @@\n-    assert!(a);\n+    assert!(b);\n";
++        let f = &parse_diff(d)[0];
++        assert_eq!(
++            (f.path.as_str(), f.ranges.as_slice()),
++            ("t.rs", &[(3, 3)][..])
++        );
++        assert_eq!(
++            touched_names(f, "#[test]\nfn my_test() {\n    assert!(b);\n}\n"),
++            ["my_test"]
++        );
++    }
++
++    #[test]
++    fn truncation_collapses_whitespace() {
++        assert_eq!(truncate("a  b\nc", 10), "a b c");
++        assert_eq!(truncate("abcdef", 3), "abc...");
++    }
++}
+diff --git a/crates/ursus-core/src/sync.rs b/crates/ursus-core/src/sync.rs
+index 6621376..f1708a1 100644
+--- a/crates/ursus-core/src/sync.rs
++++ b/crates/ursus-core/src/sync.rs
+@@ -10,6 +10,26 @@ fn under(path: &str, prefix: &str) -> bool {
+     p.is_empty() || path == p || path.strip_prefix(p).is_some_and(|r| r.starts_with('/'))
+ }
+ 
++/// Node ids named by the `Spec:` trailer(s) of `message` (empty for `Spec: none (...)` or no trailer).
++pub fn trailer_ids(message: &str) -> Vec<String> {
++    let mut out: Vec<String> = Vec::new();
++    for t in message
++        .lines()
++        .filter_map(|l| l.strip_prefix("Spec:"))
++        .map(str::trim)
++    {
++        if t.starts_with("none") {
++            continue;
++        }
++        for id in t.split([',', ' ']).filter(|s| !s.is_empty()) {
++            if !out.iter().any(|o| o == id) {
++                out.push(id.to_owned());
++            }
++        }
++    }
++    out
++}
++
+ /// Why `files` + `message` break the rule, or `Ok`. `spec_prefix` is the graph directory relative to the repo
+ /// root (empty when `graph.json` sits at the root, then only `graph.json` and `nodes/` count); `code` are path
+ /// prefixes whose change needs a spec change; `known` says whether a node id exists.
+-- 
+2.43.0
+

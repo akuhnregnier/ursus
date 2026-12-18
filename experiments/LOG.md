@@ -35,3 +35,9 @@
   sits mid-step-3; candidate v4: make it a required commit-message checklist item at step 5 (Record).
 - Batch a2 (track A HARD a13-a22: evidence outside diff; sonnet): v0 AND v3 both 10/10 verdicts, 100% recall.
   Sonnet + vanilla skills saturate even these. Next lever: make the workflow reliable on haiku (cost), batch a3h.
+- Batch a3h (haiku, all 22 track-A cases): v0 verdict 97.7%, recall 97%, extras 17 valid/9 dubious/0 false, $0.34 total
+  (sonnet ~$2.9 for the same 22) => haiku is a viable reviewer at ~1/8 cost. v3 (silent-decision kind) 95.5%, recall
+  100%, but 29 dubious + 2 false and a control failed => v3 coherence edit is net negative for review; keep its
+  implement edit only. Next: v4 = v0 + evidence-only/no-speculation rule; v5 = v0 + new CLI `ursus review RANGE`.
+- Relabelled a01, a02 (builder "coherent" controls) as weak-verification/incoherent: confirmed real by grader mutation.
+  Controls left: a03, a20, a21, a22 (+ a-cases verdicts must be regraded with new labels).
