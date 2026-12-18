@@ -136,3 +136,8 @@ Docs proposals (owner): proposals/docs-v7.patch; domain-restatement clause needs
   CONCLUSION: implementation quality on these tasks is at the measurement floor; the remaining flagged items are
   borderline judgement calls (untested stated edge cases). Review->fix loops are not worth their cost here; single-pass
   haiku with v10 skills is the cost-efficient choice. Further gains need bigger tasks or a better (multi-vote) grader.
+- Majority vote (haiku v9/v10 coherence, 3 independent runs, majority "incoherent" if >=2): general 22 cases
+  single-run mean 96.2% -> majority 22/22; mutation m01-m06 single mean 92.6% -> majority 6/6. Cost 3x haiku
+  (~$1.1/22) < 1x sonnet (~$1.3/22), and sonnet single has 3/12 test-retest flips. => RECOMMEND: merge gate = 3 cheap
+  independent ursus-coherence reviews, majority verdict, union of confirmed findings. (docs/workflow.md proposal.)
+- m3h + a9h/a10h on m-cases with v10 coherence: 18/18 individual haiku verdicts correct (all three runs per case).

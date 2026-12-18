@@ -11,3 +11,14 @@ Not applied (docs/ has a separate owner): `docs-v7.patch` (minimalism.md):
    not "a rule stated twice". Evidence: the clean control b06 was failed on exactly this in b3h (1/3), b5h (2/3), and
    0/3 after the clause (b7h). If the owner disagrees, drop it from skills/ursus-review too and fix the control instead.
 Not proposed: `ursus review RANGE` CLI (patches/v5-ursus-review-cmd.patch): no gain, more turns.
+
+## Proposed addition to docs/workflow.md (section "Keep spec and code in one commit" or a new "Review gate")
+Evidence: LOG.md window 3 (majority vote, test-retest, pipelines p1/p2, haiku vs sonnet).
+
+> **Review gate.** Run the `ursus-coherence` skill as three independent reviewers on a small, fast model and take the
+> majority verdict; merge the confirmed findings. Three small-model reviews cost less than one large-model review and
+> disagree less often (a single review flips its verdict on borderline changes about one time in four). Implementation
+> itself runs well on a small model with the skills; an implement -> review -> fix loop did not improve the result
+> enough to pay for itself on small changes.
+
+(Model names deliberately omitted: "small, fast model" = the cheapest tier that follows the skills.)
