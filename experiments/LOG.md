@@ -130,3 +130,9 @@ Docs proposals (owner): proposals/docs-v7.patch; domain-restatement clause needs
   finals (q1s): incoherent 4/12 (c02 x2: stated letter folds untested; c05 x2: `<=`/`<` boundary untested) vs
   single-pass haiku 2/12 => no gain; the haiku in-loop reviewer passes mutation-level weak verifications.
 - Pipeline p2: same, but in-loop reviewer = sonnet (running).
+- Pipeline p2 (haiku implement/fix, SONNET in-loop reviewer): 12/12 mechanical PASS, 6/12 sent to fix, ~$0.23/task.
+  Strict sonnet review: 2/12 incoherent (p1 4/12, single-pass haiku 2/12, single-pass sonnet 3/5).
+- Strict-reviewer test-retest on the same 12 p2 commits: 9/12 agree (flips on c02, c02r, c05) => +-2/12 noise.
+  CONCLUSION: implementation quality on these tasks is at the measurement floor; the remaining flagged items are
+  borderline judgement calls (untested stated edge cases). Review->fix loops are not worth their cost here; single-pass
+  haiku with v10 skills is the cost-efficient choice. Further gains need bigger tasks or a better (multi-vote) grader.
