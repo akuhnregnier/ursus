@@ -123,3 +123,10 @@ Rejected: v3 silent-decision review kind, v5 `ursus review` CLI, v11 implement c
 Key numbers (haiku): coherence 22/22 general, mutation-type 8/10 (v8 3/10); graph review controls 6/6 (v0 0/1);
 implement 12/12 pass mechanical, Open decisions 12/12 (v0 0/4); haiku ~1/5-1/8 of sonnet cost at similar quality.
 Docs proposals (owner): proposals/docs-v7.patch; domain-restatement clause needs owner decision.
+
+## 2026-12-18 window 3 (from 09:00 UTC)
+- Pipeline p1 (pipeline.sh: haiku implement -> haiku v10 coherence review in same ws -> haiku fix/amend if
+  incoherent), c01-c06 x2: 12/12 mechanical PASS, 4/12 sent to fix, ~$0.10/task total. Strict sonnet v10 review of
+  finals (q1s): incoherent 4/12 (c02 x2: stated letter folds untested; c05 x2: `<=`/`<` boundary untested) vs
+  single-pass haiku 2/12 => no gain; the haiku in-loop reviewer passes mutation-level weak verifications.
+- Pipeline p2: same, but in-loop reviewer = sonnet (running).

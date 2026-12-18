@@ -1,0 +1,394 @@
+From 08545eb03b10abf9d071c7002cd8451a8f823387 Mon Sep 17 00:00:00 2001
+From: dev <dev@example.invalid>
+Date: Fri, 18 Dec 2026 09:20:31 +0000
+Subject: [PATCH] Path finding: shortest paths first, cap keeps the shortest
+
+find_paths returned simple paths in DFS discovery order, cut at
+max_paths, then sorted by node index. The cap could drop short paths
+and the order was not by length.
+
+Paths now come fewest edges first, ties in ascending node-index order.
+Length levels are searched one at a time (iterative deepening), with
+branches pruned by hop distance to the target, and the search stops at
+max_paths, so a capped result is a prefix of the uncapped one.
+
+Also fixed: max_len bounds edges as documented, so max_len 0 yields no
+paths (it used to yield direct edges); parallel edges no longer repeat
+a path.
+
+Tests: paths_shortest_first_and_capped (fails on the old code; also
+covers shortest_only) and a property test comparing against brute-force
+enumeration.
+
+Open decisions:
+- Ties ordered by ascending node index (alternative: by node id); PATHS-02
+- max_len 0 now yields no paths (was direct edges); documented as edges; PATHS-02
+- Parallel edges give one path (alternative: keep duplicates); PATHS-02
+- Path search hand-written, not petgraph all_simple_paths (no distance pruning, cannot cap a length level without exhausting it); DEC-PETGRAPH rationale and statement reworded to match
+
+Review:
+- Fixed: DEC-PETGRAPH verification was `grep -q petgraph Cargo.toml`, which still passed with default-features = true. It now asserts through cargo tree that petgraph has no `default` feature enabled. Before/after: with default-features = true it exits 1; restored, exit 0.
+- Fixed: PATHS-02 verification still passed when shortest_only ignored the shortest length. paths_shortest_first_and_capped now asserts that shortest_only on the 0-5 graph returns only [0,2,5] and [0,4,5]; with that mutation it fails.
+- Not changed (non-blocking): PATHS-02 does not mention parallel edges. Whether they collapse to one path is still a person's call, so the node text is not changed; it stays in Open decisions above.
+
+Spec: PATHS-02 DEC-PETGRAPH L-CORE
+
+Co-Authored-By: Claude Haiku 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_011PKfZtiN2WxWb5R2TrVWS7
+---
+ crates/sgui-core/src/paths.rs                 | 140 +++++++++++++-----
+ .../sgui-core/tests/core.proptest-regressions |   8 +
+ crates/sgui-core/tests/core.rs                |  92 ++++++++++++
+ specgraph/nodes/behaviors/PATHS-02.json       |   2 +-
+ specgraph/nodes/decisions/DEC-PETGRAPH.json   |   6 +-
+ specgraph/nodes/layers/L-CORE.json            |   2 +-
+ 6 files changed, 207 insertions(+), 43 deletions(-)
+ create mode 100644 crates/sgui-core/tests/core.proptest-regressions
+
+diff --git a/crates/sgui-core/src/paths.rs b/crates/sgui-core/src/paths.rs
+index f1d0987..37e3bcf 100644
+--- a/crates/sgui-core/src/paths.rs
++++ b/crates/sgui-core/src/paths.rs
+@@ -1,6 +1,6 @@
+ use crate::model::Graph;
+-use petgraph::algo::{all_simple_paths, dijkstra};
+-use petgraph::graph::{DiGraph, NodeIndex, UnGraph};
++use petgraph::algo::dijkstra;
++use petgraph::graph::{DiGraph, NodeIndex};
+ use serde::{Deserialize, Serialize};
+ use std::collections::BTreeSet;
+ 
+@@ -15,7 +15,7 @@ pub struct PathOpts {
+     pub shortest_only: bool,
+     /// Follow edge direction (default: ignore direction).
+     pub directed: bool,
+-    /// Safety cap on returned paths.
++    /// Cap on returned paths. The shortest paths are kept, so a capped result is a prefix of the uncapped one.
+     pub max_paths: usize,
+ }
+ 
+@@ -31,48 +31,112 @@ impl Default for PathOpts {
+     }
+ }
+ 
+-/// Simple paths (as node-index sequences) from `from` to `to`.
++/// Simple paths (as node-index sequences) from `from` to `to`, fewest edges first; paths of equal
++/// length are in lexicographic order of their node indices. At most `o.max_paths` are returned,
++/// the first ones in that order.
+ pub fn find_paths(g: &Graph, from: usize, to: usize, o: &PathOpts) -> Vec<Vec<usize>> {
+-    if from >= g.nodes.len() || to >= g.nodes.len() || from == to {
++    let n = g.nodes.len();
++    if from >= n || to >= n || from == to || o.max_paths == 0 {
+         return vec![];
+     }
+-    let edges: Vec<(u32, u32)> = g
+-        .edges
+-        .iter()
+-        .filter(|e| e.from != e.to && (o.edge_types.is_empty() || o.edge_types.contains(&e.ty)))
+-        .map(|e| (e.from as u32, e.to as u32))
++    // Followed arcs; an undirected edge is followed both ways. Self-loops never lie on a simple path.
++    let mut adj: Vec<Vec<usize>> = vec![vec![]; n];
++    let mut rev = DiGraph::<(), ()>::new();
++    for _ in 0..n {
++        rev.add_node(());
++    }
++    for e in &g.edges {
++        if e.from == e.to || !(o.edge_types.is_empty() || o.edge_types.contains(&e.ty)) {
++            continue;
++        }
++        let mut arc = |a: usize, b: usize| {
++            adj[a].push(b);
++            rev.add_edge(NodeIndex::new(b), NodeIndex::new(a), ());
++        };
++        arc(e.from, e.to);
++        if !o.directed {
++            arc(e.to, e.from);
++        }
++    }
++    for list in &mut adj {
++        list.sort_unstable();
++        list.dedup();
++    }
++    // Hops from each node to `to`: a lower bound used to prune branches that cannot finish in time.
++    let dist = dijkstra(&rev, NodeIndex::new(to), None, |_| 1usize);
++    let to_t: Vec<usize> = (0..n)
++        .map(|v| dist.get(&NodeIndex::new(v)).copied().unwrap_or(usize::MAX))
+         .collect();
+-    let (s, t) = (NodeIndex::new(from), NodeIndex::new(to));
+-    let n = g.nodes.len();
+-    macro_rules! run {
+-        ($pg:expr) => {{
+-            let mut pg = $pg;
+-            for _ in 0..n {
+-                pg.add_node(());
++    let Some(&shortest) = dist.get(&NodeIndex::new(from)) else {
++        return vec![];
++    };
++    let longest = if o.shortest_only {
++        shortest.min(o.max_len)
++    } else {
++        o.max_len
++    };
++    let mut search = Search {
++        adj: &adj,
++        to_t: &to_t,
++        target: to,
++        len: 0,
++        cap: o.max_paths,
++        on_path: vec![false; n],
++        path: vec![from],
++        out: vec![],
++    };
++    search.on_path[from] = true;
++    // Iterative deepening: all paths of one length before the next, so the cap keeps the shortest.
++    // Neighbours are visited in index order, so paths of one length come out lexicographically.
++    for len in shortest..=longest {
++        search.len = len;
++        search.dfs(from);
++        if search.out.len() >= o.max_paths {
++            break;
++        }
++    }
++    search.out
++}
++
++struct Search<'a> {
++    adj: &'a [Vec<usize>],
++    to_t: &'a [usize],
++    target: usize,
++    /// Exact number of edges of the paths being collected.
++    len: usize,
++    cap: usize,
++    on_path: Vec<bool>,
++    path: Vec<usize>,
++    out: Vec<Vec<usize>>,
++}
++
++impl Search<'_> {
++    /// Extend the current path (ending at `v`) to `target` with exactly `self.len` edges.
++    fn dfs(&mut self, v: usize) {
++        if self.out.len() >= self.cap {
++            return;
++        }
++        let used = self.path.len() - 1;
++        if v == self.target {
++            if used == self.len {
++                self.out.push(self.path.clone());
+             }
+-            for &(a, b) in &edges {
+-                pg.add_edge(NodeIndex::new(a as usize), NodeIndex::new(b as usize), ());
++            return;
++        }
++        let adj = self.adj;
++        for &w in &adj[v] {
++            if self.on_path[w] || (used + 1).saturating_add(self.to_t[w]) > self.len {
++                continue;
+             }
+-            let mut max_len = o.max_len;
+-            if o.shortest_only {
+-                match dijkstra(&pg, s, Some(t), |_| 1usize).get(&t) {
+-                    Some(&d) if d <= max_len => max_len = d,
+-                    _ => return vec![],
+-                }
++            self.on_path[w] = true;
++            self.path.push(w);
++            self.dfs(w);
++            self.path.pop();
++            self.on_path[w] = false;
++            if self.out.len() >= self.cap {
++                return;
+             }
+-            let mut out: Vec<Vec<usize>> =
+-                all_simple_paths::<Vec<_>, _, std::hash::RandomState>(&pg, s, t, 0, Some(max_len.saturating_sub(1)))
+-                    .take(o.max_paths)
+-                    .map(|p| p.into_iter().map(|i| i.index()).collect())
+-                    .collect();
+-            out.sort();
+-            out
+-        }};
+-    }
+-    if o.directed {
+-        run!(DiGraph::<(), ()>::new())
+-    } else {
+-        run!(UnGraph::<(), ()>::new_undirected())
++        }
+     }
+ }
+ 
+diff --git a/crates/sgui-core/tests/core.proptest-regressions b/crates/sgui-core/tests/core.proptest-regressions
+new file mode 100644
+index 0000000..95f0f18
+--- /dev/null
++++ b/crates/sgui-core/tests/core.proptest-regressions
+@@ -0,0 +1,8 @@
++# Seeds for failure cases proptest has generated in the past. It is
++# automatically read and these particular cases re-run before any
++# novel cases are generated.
++#
++# It is recommended to check this file in to source control so that
++# everyone who runs the test benefits from these saved cases.
++cc d69a6fa3b7a179ef90e9d1ec96a355ec47a0dbc339865938ba5a83f58cfdb4a8 # shrinks to n = 2, es = [(2, 1)], cap = 1, directed = false, max_len = 0
++cc 81b67b417df026ef9357e2574df2d5c64f27da9d67aff022b38259112e3b5dd5 # shrinks to n = 3, es = [(1, 8), (3, 2), (0, 1)], cap = 1, directed = false, max_len = 2
+diff --git a/crates/sgui-core/tests/core.rs b/crates/sgui-core/tests/core.rs
+index 6182068..ba61c56 100644
+--- a/crates/sgui-core/tests/core.rs
++++ b/crates/sgui-core/tests/core.rs
+@@ -58,6 +58,51 @@ fn paths() {
+     assert_eq!(find_paths(&g, 0, 3, &opts).len(), 2);
+ }
+ 
++#[test]
++fn paths_shortest_first_and_capped() {
++    // Undirected 0-4-5, 0-2-5 (two 2-hop paths, inserted in the order 4 then 2),
++    // and 0-1-3-5 (3 hops).
++    let g = dense_graph(6, &[(0, 4), (4, 5), (0, 2), (2, 5), (0, 1), (1, 3), (3, 5)]);
++    let all = vec![vec![0, 2, 5], vec![0, 4, 5], vec![0, 1, 3, 5]];
++    assert_eq!(find_paths(&g, 0, 5, &PathOpts::default()), all);
++    let capped = |max_paths| PathOpts {
++        max_paths,
++        ..Default::default()
++    };
++    assert_eq!(find_paths(&g, 0, 5, &capped(2)), vec![vec![0, 2, 5], vec![0, 4, 5]]);
++    assert_eq!(find_paths(&g, 0, 5, &capped(1)), vec![vec![0, 2, 5]]);
++    let opts = PathOpts {
++        max_len: 2,
++        ..Default::default()
++    };
++    assert_eq!(find_paths(&g, 0, 5, &opts), vec![vec![0, 2, 5], vec![0, 4, 5]]);
++    // shortest_only keeps only the minimal length (2 here), not the 3-hop path.
++    let opts = PathOpts {
++        shortest_only: true,
++        ..Default::default()
++    };
++    assert_eq!(find_paths(&g, 0, 5, &opts), vec![vec![0, 2, 5], vec![0, 4, 5]]);
++    let opts = PathOpts {
++        max_len: 0,
++        ..Default::default()
++    };
++    assert!(
++        find_paths(&g, 0, 5, &opts).is_empty(),
++        "max_len bounds edges, so 0 allows none"
++    );
++    // A parallel edge does not duplicate its path.
++    let g = dense_graph(3, &[(0, 1), (0, 1), (1, 2)]);
++    assert_eq!(find_paths(&g, 0, 2, &PathOpts::default()), vec![vec![0, 1, 2]]);
++    // Directed: the direct edge comes first, then the 2-hop path; no path backwards.
++    let g = dense_graph(3, &[(0, 1), (1, 2), (0, 2)]);
++    let opts = PathOpts {
++        directed: true,
++        ..Default::default()
++    };
++    assert_eq!(find_paths(&g, 0, 2, &opts), vec![vec![0, 2], vec![0, 1, 2]]);
++    assert!(find_paths(&g, 2, 0, &opts).is_empty());
++}
++
+ #[test]
+ fn filters() {
+     let g = graph();
+@@ -182,8 +227,55 @@ fn hidden_nodes_are_frozen_and_excluded() {
+     assert_eq!(l.overlaps(), 0);
+ }
+ 
++/// Every simple path from `from` to `to` with at most `max_len` edges, by plain DFS (no pruning).
++fn brute_paths(g: &Graph, from: usize, to: usize, directed: bool, max_len: usize) -> Vec<Vec<usize>> {
++    fn go(adj: &[Vec<usize>], to: usize, path: &mut Vec<usize>, out: &mut Vec<Vec<usize>>) {
++        let v = *path.last().unwrap();
++        if v == to {
++            out.push(path.clone());
++            return;
++        }
++        for &w in &adj[v] {
++            if !path.contains(&w) {
++                path.push(w);
++                go(adj, to, path, out);
++                path.pop();
++            }
++        }
++    }
++    let mut adj = vec![vec![]; g.nodes.len()];
++    for e in &g.edges {
++        if e.from != e.to {
++            adj[e.from].push(e.to);
++            if !directed {
++                adj[e.to].push(e.from);
++            }
++        }
++    }
++    let mut out = vec![];
++    go(&adj, to, &mut vec![from], &mut out);
++    out.retain(|p| p.len() - 1 <= max_len);
++    out.sort_by(|a, b| (a.len(), a).cmp(&(b.len(), b)));
++    out.dedup();
++    out
++}
++
+ proptest! {
+     #![proptest_config(ProptestConfig::with_cases(24))]
++    #[test]
++    fn capped_paths_are_the_shortest_prefix(
++        n in 2usize..9,
++        es in prop::collection::vec((0usize..9, 0usize..9), 0..20),
++        cap in 1usize..12,
++        directed in any::<bool>(),
++        max_len in 0usize..6,
++    ) {
++        let g = dense_graph(n, &es);
++        let opts = PathOpts { max_len, directed, max_paths: cap, ..Default::default() };
++        let expected: Vec<_> = brute_paths(&g, 0, 1, directed, max_len).into_iter().take(cap).collect();
++        prop_assert_eq!(find_paths(&g, 0, 1, &opts), expected);
++    }
++
+     #[test]
+     fn no_overlap_after_settle(n in 2usize..25, es in prop::collection::vec((0usize..25, 0usize..25), 0..60)) {
+         let g = dense_graph(n, &es);
+diff --git a/specgraph/nodes/behaviors/PATHS-02.json b/specgraph/nodes/behaviors/PATHS-02.json
+index d0f45a3..83c8f4f 100644
+--- a/specgraph/nodes/behaviors/PATHS-02.json
++++ b/specgraph/nodes/behaviors/PATHS-02.json
+@@ -3,7 +3,7 @@
+   "id": "PATHS-02",
+   "type": "behavior",
+   "title": "Core path finding",
+-  "expectation": "When paths are requested between two nodes, simple paths or shortest paths are returned, restricted to the selected edge types and maximum length.",
++  "expectation": "When paths are requested between two nodes, simple paths or shortest paths are returned, restricted to the selected edge types and maximum length (in edges). Paths come fewest edges first, ties in ascending node-index order. When the result is capped, the cap keeps the first paths in that order, so the shortest ones.",
+   "verification": "cargo test -p sgui-core --test core -- paths",
+   "links": {
+     "depends_on": [
+diff --git a/specgraph/nodes/decisions/DEC-PETGRAPH.json b/specgraph/nodes/decisions/DEC-PETGRAPH.json
+index 71d10c6..b9fd145 100644
+--- a/specgraph/nodes/decisions/DEC-PETGRAPH.json
++++ b/specgraph/nodes/decisions/DEC-PETGRAPH.json
+@@ -4,14 +4,14 @@
+   "type": "decision",
+   "title": "petgraph for path algorithms",
+   "category": "stack",
+-  "statement": "Path finding (simple paths, shortest path, edge-type filtering) uses petgraph with default features off.",
++  "statement": "Path finding uses petgraph with default features off for the graph and shortest hop distances; simple paths are enumerated by sgui's own distance-pruned search (crates/sgui-core/src/paths.rs).",
+   "verification": [
+     {
+       "kind": "command",
+-      "command": "grep -q petgraph crates/sgui-core/Cargo.toml"
++      "command": "cargo tree --offline -p sgui-core -e features -i petgraph | grep -q '^petgraph v' && ! cargo tree --offline -p sgui-core -e features -i petgraph | grep -q 'petgraph feature'"
+     }
+   ],
+   "metadata": {
+-    "rationale": "A standard graph library avoids hand-written path enumeration."
++    "rationale": "A standard graph library gives shortest distances. The path cap must keep the shortest paths in a fixed order, which library path iterators (all_simple_paths) cannot give without exhausting a length level, so enumeration is hand-written and pruned by distance to the target."
+   }
+ }
+diff --git a/specgraph/nodes/layers/L-CORE.json b/specgraph/nodes/layers/L-CORE.json
+index 2946902..5451ee3 100644
+--- a/specgraph/nodes/layers/L-CORE.json
++++ b/specgraph/nodes/layers/L-CORE.json
+@@ -3,7 +3,7 @@
+   "id": "L-CORE",
+   "type": "layer",
+   "title": "Core layer (sgui-core)",
+-  "description": "Pure Rust logic: mapping, layout, filters, NL filter, paths, bundling. Own modules: mapping (Mapping config, specgraph/generic presets, load into the ursus-core Graph), layout (fjadra force: link/charge/center/collide, hard overlap separation, drag_* with neighbour springs, Params), paths (petgraph: simple paths, shortest, edge-type filter), nl_filter (system_prompt_for builds the prompt from the graph; extract_json and validate check the reply incl. ids; Session repair-loop state machine; resolve), filter (serde DSL -> visibility mask), bundle (edge bundling). Spec-graph logic is re-exported from ursus-core (DEC-URSUS): model (Graph/Node/Edge), specdir (graph.json + node files -> bundle), check, schema, validate, constraints and query (effective constraints, reach, group, search).",
++  "description": "Pure Rust logic: mapping, layout, filters, NL filter, paths, bundling. Own modules: mapping (Mapping config, specgraph/generic presets, load into the ursus-core Graph), layout (fjadra force: link/charge/center/collide, hard overlap separation, drag_* with neighbour springs, Params), paths (petgraph distances; own distance-pruned simple-path search, fewest edges first, capped to the shortest; edge-type filter), nl_filter (system_prompt_for builds the prompt from the graph; extract_json and validate check the reply incl. ids; Session repair-loop state machine; resolve), filter (serde DSL -> visibility mask), bundle (edge bundling). Spec-graph logic is re-exported from ursus-core (DEC-URSUS): model (Graph/Node/Edge), specdir (graph.json + node files -> bundle), check, schema, validate, constraints and query (effective constraints, reach, group, search).",
+   "links": {
+     "contains": [
+       "LOAD-05",
+-- 
+2.43.0
+
