@@ -91,3 +91,15 @@
   21/22, 20.5/22). No regression => v9 coherence (mutation check) ADOPTED into skills/.
 - Batches b10h/b11h (graph review, haiku, v10 = v9 + evidence-only in ursus-review): verdicts 16/16, controls 6/6
   clean (v0 0/1, v1 1/2, v2 2/3, v6 1/3, v7 2/3), recall 8/8 (b10h graded), 3 dubious, $0.09/8 cases => ADOPTED.
+- HARNESS: allowedTools lacked Edit; haiku used Edit, was refused, and (correctly) stopped without working around it.
+  Edit added from batch c10h on (sonnet earlier used Write, unaffected).
+- Batch c10h/c10s (implement, v10 skills, all 6 tasks): HAIKU implementer: 6/6 one commit, all mechanical checks PASS,
+  ~$0.05/task; c04 reproduced on pinned ursus-core, found the report false, added fixture test + mutation check.
+  SONNET implementer: $0.18-0.33/task, 5/6 commits (c04: no commit, bug not reproducible, reported instead), all PASS.
+  Strict sonnet v10 reviewer (mutation check): haiku impls incoherent 2/6 (c02, c03 weak verification by mutation),
+  sonnet impls incoherent 3/5 (c01 unreviewed-affected NLF-02, c02 untested stated letters, c05 params-panel e2e/MODES-06).
+  => on these small tasks haiku implements about as well as sonnet at ~1/5 cost. Remaining implementer weakness (both
+  models): nodes state more than their tests pin; unreviewed `affected` nodes in other layers (web/e2e).
+- Window-3 plan: (1) implement skill: "every clause you add to a node needs an assertion" and "review affected nodes in
+  other layers (e2e/web) too" -> v11, test with haiku implementer x2 on c01-c06; (2) larger multi-node tasks;
+  (3) ursus-audit / ursus-author skill experiments (untested so far).

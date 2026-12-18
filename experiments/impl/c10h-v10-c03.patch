@@ -1,0 +1,214 @@
+From e46a46533317f148f192884fb325d79c693c038b Mon Sep 17 00:00:00 2001
+From: dev <dev@example.invalid>
+Date: Fri, 18 Dec 2026 06:34:24 +0000
+Subject: [PATCH] Path finding: shortest paths first, cap keeps the shortest
+
+find_paths sorted results by node-index sequence and cut the search
+at max_paths in search order, so the cap could drop short paths and
+keep long ones. Paths are now enumerated one edge count at a time,
+each level sorted by node index, duplicates removed, and max_paths
+applied to that order. max_len 0 now yields no paths, as documented.
+
+Cost: the level where the cap is reached is enumerated in full. On a
+random 60-node, 900-edge graph, 20 queries at max_len 6 take 82 ms
+in release (was 4 ms); a 300-node, 450-edge graph goes 0.6 ms to 1.1 ms.
+
+Spec: PATHS-02 expectation and rationale edited.
+
+Open decisions:
+- Ties ordered by node-index sequence; alternative is search order, which allows an early stop but depends on petgraph neighbour order (PATHS-02).
+- Full enumeration of the cap level is slower on dense graphs; alternative is an ordered DFS with early stop, which re-implements simple-path search against DEC-PETGRAPH (PATHS-02, DEC-PETGRAPH).
+- max_len 0 returns no paths; it used to return one-edge paths (PATHS-02).
+
+Co-Authored-By: Claude Haiku 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_011PKfZtiN2WxWb5R2TrVWS7
+---
+ crates/sgui-core/src/paths.rs           | 36 ++++++----
+ crates/sgui-core/tests/core.rs          | 88 +++++++++++++++++++++++++
+ specgraph/nodes/behaviors/PATHS-02.json |  5 +-
+ 3 files changed, 117 insertions(+), 12 deletions(-)
+
+diff --git a/crates/sgui-core/src/paths.rs b/crates/sgui-core/src/paths.rs
+index f1d0987..c8d7d2e 100644
+--- a/crates/sgui-core/src/paths.rs
++++ b/crates/sgui-core/src/paths.rs
+@@ -15,7 +15,7 @@ pub struct PathOpts {
+     pub shortest_only: bool,
+     /// Follow edge direction (default: ignore direction).
+     pub directed: bool,
+-    /// Safety cap on returned paths.
++    /// Cap on returned paths; the shortest are kept.
+     pub max_paths: usize,
+ }
+ 
+@@ -31,7 +31,11 @@ impl Default for PathOpts {
+     }
+ }
+ 
+-/// Simple paths (as node-index sequences) from `from` to `to`.
++/// Simple paths (as node-index sequences) from `from` to `to`, shortest first.
++///
++/// Paths are ordered by number of edges, then by node-index sequence, so the order is deterministic.
++/// `max_paths` keeps the first paths in that order: the shortest survive the cap. Each path appears
++/// once, even when parallel edges connect the same nodes.
+ pub fn find_paths(g: &Graph, from: usize, to: usize, o: &PathOpts) -> Vec<Vec<usize>> {
+     if from >= g.nodes.len() || to >= g.nodes.len() || from == to {
+         return vec![];
+@@ -53,19 +57,29 @@ pub fn find_paths(g: &Graph, from: usize, to: usize, o: &PathOpts) -> Vec<Vec<us
+             for &(a, b) in &edges {
+                 pg.add_edge(NodeIndex::new(a as usize), NodeIndex::new(b as usize), ());
+             }
+-            let mut max_len = o.max_len;
+-            if o.shortest_only {
++            let (lo, hi) = if o.shortest_only {
+                 match dijkstra(&pg, s, Some(t), |_| 1usize).get(&t) {
+-                    Some(&d) if d <= max_len => max_len = d,
++                    Some(&d) if d <= o.max_len => (d, d),
+                     _ => return vec![],
+                 }
++            } else {
++                (1, o.max_len)
++            };
++            // One edge-count at a time, so the shortest paths are always enumerated first.
++            let mut out: Vec<Vec<usize>> = Vec::new();
++            for len in lo..=hi {
++                if out.len() >= o.max_paths {
++                    break;
++                }
++                // `all_simple_paths` counts intermediate nodes: `len - 1` of them give paths of `len` edges.
++                let mut level: Vec<Vec<usize>> =
++                    all_simple_paths::<Vec<_>, _, std::hash::RandomState>(&pg, s, t, len - 1, Some(len - 1))
++                        .map(|p| p.into_iter().map(|i| i.index()).collect())
++                        .collect();
++                level.sort_unstable();
++                level.dedup();
++                out.extend(level.into_iter().take(o.max_paths - out.len()));
+             }
+-            let mut out: Vec<Vec<usize>> =
+-                all_simple_paths::<Vec<_>, _, std::hash::RandomState>(&pg, s, t, 0, Some(max_len.saturating_sub(1)))
+-                    .take(o.max_paths)
+-                    .map(|p| p.into_iter().map(|i| i.index()).collect())
+-                    .collect();
+-            out.sort();
+             out
+         }};
+     }
+diff --git a/crates/sgui-core/tests/core.rs b/crates/sgui-core/tests/core.rs
+index 6182068..8aacd5f 100644
+--- a/crates/sgui-core/tests/core.rs
++++ b/crates/sgui-core/tests/core.rs
+@@ -58,6 +58,94 @@ fn paths() {
+     assert_eq!(find_paths(&g, 0, 3, &opts).len(), 2);
+ }
+ 
++/// Five nodes with routes a->e of lengths 1 (ae), 2 (abe, ade) and 3 (acde).
++fn route_graph(extra_parallel: bool) -> Graph {
++    let mut edges = vec![
++        json!({"source":"a","target":"e","type":"r"}),
++        json!({"source":"a","target":"b","type":"r"}),
++        json!({"source":"b","target":"e","type":"r"}),
++        json!({"source":"a","target":"d","type":"r"}),
++        json!({"source":"d","target":"e","type":"r"}),
++        json!({"source":"a","target":"c","type":"r"}),
++        json!({"source":"c","target":"d","type":"r"}),
++    ];
++    if extra_parallel {
++        edges.push(json!({"source":"a","target":"e","type":"s"}));
++    }
++    let nodes: Vec<_> = ["a", "b", "c", "d", "e"].iter().map(|id| json!({"id": id})).collect();
++    load(&json!({"nodes": nodes, "edges": edges}), &Mapping::generic()).unwrap()
++}
++
++/// Route ids (e.g. "abe") for each path, to compare readably.
++fn route_names(g: &Graph, paths: &[Vec<usize>]) -> Vec<String> {
++    paths
++        .iter()
++        .map(|p| p.iter().map(|&i| g.nodes[i].id.as_str()).collect::<String>())
++        .collect()
++}
++
++#[test]
++fn paths_shortest_first_and_capped() {
++    let g = route_graph(false);
++    let (a, e) = (g.index_of("a").unwrap(), g.index_of("e").unwrap());
++    let run = |o: PathOpts| route_names(&g, &find_paths(&g, a, e, &o));
++    // Shortest first, ties by node index (b before d).
++    assert_eq!(run(PathOpts::default()), ["ae", "abe", "ade", "acde"]);
++    // The cap keeps the shortest paths, not the first ones found by search.
++    assert_eq!(
++        run(PathOpts {
++            max_paths: 2,
++            ..Default::default()
++        }),
++        ["ae", "abe"]
++    );
++    assert_eq!(
++        run(PathOpts {
++            max_paths: 3,
++            ..Default::default()
++        }),
++        ["ae", "abe", "ade"]
++    );
++    assert_eq!(
++        run(PathOpts {
++            max_len: 2,
++            ..Default::default()
++        }),
++        ["ae", "abe", "ade"]
++    );
++    assert_eq!(
++        run(PathOpts {
++            shortest_only: true,
++            max_paths: 1,
++            ..Default::default()
++        }),
++        ["ae"]
++    );
++    // max_len counts edges: zero edges reach nothing.
++    assert!(run(PathOpts {
++        max_len: 0,
++        ..Default::default()
++    })
++    .is_empty());
++}
++
++#[test]
++fn paths_parallel_edges_once() {
++    let g = route_graph(true);
++    let (a, e) = (g.index_of("a").unwrap(), g.index_of("e").unwrap());
++    let paths = find_paths(
++        &g,
++        a,
++        e,
++        &PathOpts {
++            max_paths: 2,
++            ..Default::default()
++        },
++    );
++    // Two edges a-e are one path; the duplicate must not use up the cap.
++    assert_eq!(route_names(&g, &paths), ["ae", "abe"]);
++}
++
+ #[test]
+ fn filters() {
+     let g = graph();
+diff --git a/specgraph/nodes/behaviors/PATHS-02.json b/specgraph/nodes/behaviors/PATHS-02.json
+index d0f45a3..788caa0 100644
+--- a/specgraph/nodes/behaviors/PATHS-02.json
++++ b/specgraph/nodes/behaviors/PATHS-02.json
+@@ -3,8 +3,11 @@
+   "id": "PATHS-02",
+   "type": "behavior",
+   "title": "Core path finding",
+-  "expectation": "When paths are requested between two nodes, simple paths or shortest paths are returned, restricted to the selected edge types and maximum length.",
++  "expectation": "When paths are requested between two nodes, simple paths or shortest paths are returned, restricted to the selected edge types and maximum length. Paths come shortest first (fewest edges); paths of equal length follow node-index order, and each path appears once even when parallel edges join the same nodes. The maximum-paths cap keeps the first paths in that order, so the shortest paths survive the cap.",
+   "verification": "cargo test -p sgui-core --test core -- paths",
++  "metadata": {
++    "rationale": "A capped list must hold the most direct routes, and a fixed order keeps the shown paths and their count the same between runs."
++  },
+   "links": {
+     "depends_on": [
+       "DEC-PETGRAPH"
+-- 
+2.43.0
+
