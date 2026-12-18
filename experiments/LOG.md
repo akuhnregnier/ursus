@@ -84,3 +84,6 @@
   it with a test). Haiku v7 review (i8): c03 2/2 coherent (v0 c03 was incoherent: test passed on old code); c05 1/2
   incoherent because the replacement test checks only some of the listed defaults (valid, partial). => v8 implement
   edit adopted (skills/ursus-implement).
+- Mutation cases m01-m06 (+a01): test selects + passes + fails at base, but does not pin the stated property
+  (m01-m04), controls m05/m06. Haiku x2: v8 weak caught 3/10, controls 4/4; v9 (+mutation check per stated property)
+  weak caught 8/10, controls 4/4, same cost (~$0.11/7 cases). Clear gain. Checking v9 on the 22 general cases (a8h).
