@@ -16,9 +16,10 @@ Prefer a command, HTTP check or test name over prose. A node that cannot be veri
 **A verification must not be weak.** It has to fail when the behavior is broken or gone. Nothing in the tooling checks this; reviewers (people and agents, see the `ursus-review` and `ursus-coherence` skills) do. Weak means:
 
 - it greps for a string, counts matches or tests that a file exists, which proves text is present and not that the behavior works;
-- its test filter or name can match nothing and still exit 0 (a renamed test, a regex special character such as `+`, a runner that treats zero tests as a pass), or it names a test that no longer exists;
+- its test filter or name selects no test and still exits 0 (a renamed test, a regex special character such as `+`, a runner that treats zero tests as a pass), or it names a test that no longer exists. Check by listing what it selects (`cargo test -- --list FILTER`, `playwright test --list -g T`); a filter that selects the test asserting the outcome is not weak for being a filter;
 - it exercises something nearby (a build, a different case) instead of the stated outcome;
-- it passes both before and after the change that the node describes.
+- it passes both before and after the change that the node describes. Check it: keep the new tests, put the code back as it was before the change (`git stash`/`git checkout BASE -- <changed source files>`), run the verification (it must fail or not compile), then restore the code;
+- it does not pin a property the node states (whole words, an ordering, a bound, case rules): changing the one line that implements that property leaves it passing. Check each stated property this way (a mutation check), then restore the code.
 
 Prefer one targeted test that asserts the outcome, with a name that cannot silently drift from the node.
 
@@ -54,6 +55,6 @@ A node derived from an artifact or another node carries a pin; a stale or missin
 
 - [ ] Every new node is needed: removing it would let an implementation diverge or a check disappear.
 - [ ] Every behavior has a runnable verification that is not weak (it fails if the behavior breaks).
-- [ ] No rule is stated twice; shared rules are constrainers on a grouping node.
+- [ ] No rule is stated twice; shared rules are constrainers on a grouping node. A behavior that `implements` a domain node may restate the domain invariant it makes testable (with its own verification); that is not a second statement of the rule.
 - [ ] Each decision has a rationale and no ambiguity with other decisions of its category in reachable layers.
 - [ ] `check --strict` passes.
