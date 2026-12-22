@@ -59,8 +59,8 @@ def timeshift(path, sid, hours):
 
 @some
 def test_R1_tokens(c, path):
-    p = person(c); assert c.get("/shifts", headers=p.h).status_code == 200
-    err(c.get("/shifts"), 401, "unauthorized"); err(c.get("/shifts", headers={"Authorization": "Bearer nope"}), 401, "unauthorized")
+    p = person(c); s = shift(c); assert c.get(f"/shifts/{s}/people", headers=p.h).status_code == 200
+    err(c.get(f"/shifts/{s}/people"), 401, "unauthorized"); err(c.get(f"/shifts/{s}/people", headers={"Authorization": "Bearer nope"}), 401, "unauthorized")
     tok = p.h["Authorization"][7:]; assert tok not in c.get("/people", headers=C).text and "token" not in c.get("/people", headers=C).text
 
 
@@ -204,4 +204,4 @@ def test_R14_errors(c):
 @some
 def test_R15_restart(c, path, monkeypatch):
     a = person(c); s = shift(c); up(c, s, a); app = importlib.import_module("shiftbook.main").app; monkeypatch.setenv("SHIFTBOOK_TOKEN", "second-token")
-    with TestClient(app) as d: assert d.get(f"/shifts/{s}/people", headers={"Authorization": "Bearer second-token"}).json()["confirmed"][0]["name"] == "Ann" and d.get("/shifts", headers=a.h).status_code == 200
+    with TestClient(app) as d: assert d.get(f"/shifts/{s}/people", headers={"Authorization": "Bearer second-token"}).json()["confirmed"][0]["name"] == "Ann" and d.get(f"/shifts/{s}/people", headers=a.h).status_code == 200

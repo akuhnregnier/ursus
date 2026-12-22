@@ -8,7 +8,7 @@ from pathlib import Path
 
 for c in ("api-medium", "ui-medium", "api-complex", "ui-complex"): CASES[c + "-change"] = {**CASES[c], "base": c}
 CASES["api-scratch"] = {**CASES["api-small"], "project": "shiftbook"}
-CASES["ui-scratch"] = {**CASES["ui-small"], "project": "tripboard"}
+CASES["ui-scratch"] = {**CASES["ui-small"], "project": "tripboard", "setup": "test ! -f package.json || npm ci --no-audit --no-fund"}
 CASES["api-scratch"]["accept"] = "uv run --with pytest --with httpx python -m pytest -q -c /dev/null --rootdir={A} -p no:cacheprovider --junitxml={J} {A}/test_accept.py"
 SOME = json.loads((X / "cases/some.json").read_text()) if (X / "cases/some.json").exists() else {}
 RULES = ("decision", "policy", "domain", "api_contract", "data_model", "ui_contract", "design_token", "artifact", "equivalence_contract", "pipeline")

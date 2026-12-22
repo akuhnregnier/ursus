@@ -1,3 +1,4 @@
+import { clearAppStateForLocalStorage } from "../appState";
 import React from "react";
 import { FONT_FAMILY, KEYS } from "@excalidraw/common";
 
@@ -18,12 +19,17 @@ const start = async () => { await render(<Excalidraw handleKeyboardGlobally={tru
 const set = (e: any[], s = [e[0]]) => { API.setElements(e); API.setSelectedElements(s); };
 const shortcut = () => { fireEvent.keyDown(document, { key: "a", code: "KeyA", ctrlKey: true, altKey: true }); };
 const dialog = () => Array.from(document.querySelectorAll<HTMLElement>('[role="dialog"], dialog')).find((d) => /Select similar/.test(d.textContent || "") && d.querySelectorAll('input[type="checkbox"], [role="checkbox"]').length >= 4) ?? null;
-const box = (n: string) => within(dialog()!).getByRole("checkbox", { name: n }) as HTMLElement;
+// Excalidraw's own CheckboxItem gives its box no accessible name, so the visible label counts as well
+const box = (n: string) => {
+  const d = dialog()!; const own = within(d).queryByRole("checkbox", { name: n }); if (own) return own;
+  const c = within(d).getAllByRole("checkbox").find((x) => (x.closest(".Checkbox, label") ?? x.parentElement)?.textContent?.trim() === n);
+  if (!c) throw new Error(`no checkbox ${n}`); return c;
+};
 const on = (n: string) => (box(n) as HTMLInputElement).checked ?? box(n).getAttribute("aria-checked") === "true";
 const btn = (n: string) => within(dialog()!).getByRole("button", { name: n }) as HTMLButtonElement;
 const openIt = async () => {
   fireEvent.contextMenu(GlobalTestState.interactiveCanvas, { button: 2, clientX: 50, clientY: 50 }); // the first element covers this point
-  const item = await waitFor(() => { const i = document.querySelector<HTMLElement>('[data-testid="selectSimilar"]'); expect(i).not.toBeNull(); return i!; });
+  const item = await waitFor(() => { const i = Array.from(document.querySelectorAll<HTMLElement>("[data-testid]")).find((x) => /^Select similar/.test(x.textContent || "")) ?? null; expect(i).not.toBeNull(); return i!; });
   fireEvent.click(item.querySelector("button") ?? item);
   await waitFor(() => expect(dialog()).not.toBeNull());
 };
@@ -61,7 +67,9 @@ it("R4 nothing ticked", async () => { set(four()); await openIt(); tick([]); exp
 
 it("R5 R7 remembered for the dialog and the shortcut, also after a reload", async () => {
   set(four()); await choose(["Stroke color"]); set(four()); shortcut(); expect(dialog()).toBeNull(); expect(sel()).toEqual(["a", "back", "kind", "same"]);
-  window.dispatchEvent(new Event("beforeunload")); unmountComponent(); await start(); set(four()); shortcut(); expect(sel()).toEqual(["a", "back", "kind", "same"]);
+  // a reload as excalidraw-app does it: the app state goes through its localStorage; own keys in localStorage survive too
+  const appState = JSON.parse(JSON.stringify(clearAppStateForLocalStorage(h.state)));
+  window.dispatchEvent(new Event("beforeunload")); unmountComponent(); await render(<Excalidraw handleKeyboardGlobally={true} initialData={{ appState }}><CommandPalette /></Excalidraw>); set(four()); shortcut(); expect(sel()).toEqual(["a", "back", "kind", "same"]);
   set(four()); await openIt(); expect(NAMES.map(on)).toEqual([false, true, false, false]);
 });
 

@@ -9,7 +9,7 @@ const L = (p, n) => p.getByLabel(n, { exact: true }); const B = (p, n) => p.getB
 const day = (p, n) => p.getByRole('region', { name: new RegExp(`^Day ${n}\\b`) });
 const create = async (p, days = 3, name = 'Rome') => { await L(p, 'Trip name').fill(name); await L(p, 'First day').fill('2027-03-30'); await L(p, 'Number of days').fill(String(days)); await B(p, 'Create trip').click(); await day(p, 1).waitFor(); };
 const add = async (p, d, what, o = {}) => { await day(p, d).getByRole('button', { name: /^Add entry/ }).click(); await L(p, 'What').fill(what); if (o.time) await L(p, 'Time').fill(o.time); if (o.note) await p.getByLabel(/^Note/).fill(o.note);
-  if (o.cost) { await L(p, 'Cost').fill(o.cost); await L(p, 'Currency').selectOption(o.cur || 'EUR'); await L(p, 'Paid by').selectOption({ label: o.by }); for (const x of o.not || []) await p.getByRole('checkbox', { name: x, exact: true }).uncheck(); } await B(p, 'Save').click(); await B(p, `Edit ${what}`).waitFor(); };
+  if (o.cost) { await L(p, 'Cost').fill(o.cost); await p.getByLabel(/^\s*Currency/).selectOption(o.cur || 'EUR'); await p.getByLabel(/^\s*Paid by/).selectOption({ label: o.by }); for (const x of o.not || []) await p.getByRole('checkbox', { name: x, exact: true }).uncheck(); } await B(p, 'Save').click(); await B(p, `Edit ${what}`).waitFor(); };
 const list = async (p, d) => (await day(p, d).getByRole('button', { name: /^Remove / }).evaluateAll((x) => x.map((e) => (e.getAttribute('aria-label') || e.textContent).trim().replace(/^Remove /, ''))));
 const trav = async (p, ...n) => { for (const x of n) { await L(p, 'Traveller name').fill(x); await B(p, 'Add traveller').click(); } };
 const body = (p) => p.locator('body').innerText();
