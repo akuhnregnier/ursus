@@ -1,0 +1,4 @@
+# Work log
+
+- **Partly built product** (minor). Tried: give each sampled node the two verdicts of ursus-audit step 3. What happened: policies, decisions and domains that bind SIGNUP also state things about unbuilt endpoints (POL-AUTH's coordinator list, DOM-PERSON "no response ... contains a token"), and there is no verdict or rule for "not built yet". Wanted: guidance for this case. Did: judged only the built part and said so.
+- **What makes a verification "weak"** (minor). The skill says an `asserts` entry without a test, or a check that passes with the behaviour broken. minimalism.md says to mutate every stated property, which includes `statement` and `constraints` text that no `asserts` entry names. Wanted: one definition. Did: used the wider one and marked in the report which gaps are outside `asserts`.

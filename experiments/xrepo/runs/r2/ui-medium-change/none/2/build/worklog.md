@@ -1,0 +1,5 @@
+- (minor) Ran `yarn prettier --write src`; it also reformatted the unrelated `src/index.css` (already not Prettier-clean; lint does not cover CSS). Wanted only my files touched. Reverted that file.
+- (minor) `yarn playwright test` failed: the project's Playwright wants a headless-shell build that is not installed. Wanted to run the e2e specs as configured. Used a temporary config with `launchOptions.executablePath=/opt/pw-browsers/chromium`, deleted afterwards.
+- (minor, guess) "Admins of that team" for carried-over pins: taken as whoever is an ADMIN of the team at the moment the old data is first loaded.
+- (minor, guess) "Clear that a pin is only their own": added a line above the list and a second line in the pin/unpin notifications.
+- (minor, guess) Only `apps/react-vite` has pinning, so the Next.js apps were left alone.

@@ -1,0 +1,1 @@
+- (minor) Ran `pnpm test:update --watch=false` to be sure it would not watch. The script already passes `--watch=false`, so vitest failed with "Expected a single value for option --watch". Reran as plain `pnpm test:update`.

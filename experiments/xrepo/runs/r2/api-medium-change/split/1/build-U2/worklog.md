@@ -1,0 +1,1 @@
+- `ursus show INV-01 INV-02 ...` (CLI): wanted several nodes at once, as `ursus context` accepts; `show` takes one id. Read the brief and the node file instead. Minor.

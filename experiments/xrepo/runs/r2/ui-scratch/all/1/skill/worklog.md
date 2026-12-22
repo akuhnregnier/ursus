@@ -1,0 +1,4 @@
+# Work log: ursus-audit of Tripboard
+
+- **minor** — Skill step 3, verdict vocabulary. Tried to give every node two verdicts. `DEC-SCOPE` (and half of `DEC-STACK`) have a "Review: ..." verification, which is none of good / weak / not runnable as written; cases the nodes leave open have no claim verdict either. Wanted a "manual" verdict and a named place for open cases. Did: wrote "manual review (done)" and listed open cases below the table.
+- **minor** — Skill step 3 defines a weak verification by `asserts` ("an entry of asserts has no test, or it would pass with the behavior broken"); docs `minimalism.md#2-executable-verification` also counts any property the node states. They differ for nodes such as `MOVE-02`, `TRIP-02` and `PRINT-01`, where the property that no test pins is in `expectation`/`constraints`, not in `asserts`. Did: followed the docs (the stricter reading) and said so in the report.

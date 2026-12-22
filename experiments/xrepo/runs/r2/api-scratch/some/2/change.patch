@@ -1,0 +1,3377 @@
+diff --git a/.gitignore b/.gitignore
+new file mode 100644
+index 0000000..bf51cfc
+--- /dev/null
++++ b/.gitignore
+@@ -0,0 +1,3 @@
++.venv/
++__pycache__/
++*.db
+diff --git a/.python-version b/.python-version
+new file mode 100644
+index 0000000..24ee5b1
+--- /dev/null
++++ b/.python-version
+@@ -0,0 +1 @@
++3.13
+diff --git a/pyproject.toml b/pyproject.toml
+new file mode 100644
+index 0000000..407878c
+--- /dev/null
++++ b/pyproject.toml
+@@ -0,0 +1,31 @@
++[project]
++name = "shiftbook"
++version = "0.1.0"
++description = "Volunteer shift sign-up service"
++requires-python = ">=3.13"
++dependencies = ["fastapi", "uvicorn"]
++
++[dependency-groups]
++dev = [
++    "httpx",
++    "mypy",
++    "pytest",
++    "ruff",
++]
++
++[tool.uv]
++package = false
++
++[tool.pytest.ini_options]
++testpaths = ["tests"]
++pythonpath = ["."]
++
++[tool.ruff]
++line-length = 100
++
++[tool.ruff.lint]
++select = ["E", "F", "I", "UP", "B"]
++
++[tool.mypy]
++files = ["shiftbook", "tests"]
++strict = true
+diff --git a/shiftbook/__init__.py b/shiftbook/__init__.py
+new file mode 100644
+index 0000000..e69de29
+diff --git a/shiftbook/auth.py b/shiftbook/auth.py
+new file mode 100644
+index 0000000..7f4db4d
+--- /dev/null
++++ b/shiftbook/auth.py
+@@ -0,0 +1,75 @@
++"""Bearer tokens: who is asking, and what they may do."""
++
++import hashlib
++import secrets
++from dataclasses import dataclass
++from typing import Annotated
++
++from fastapi import Depends, Request
++from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
++
++from shiftbook.db import Database
++from shiftbook.errors import ApiError
++
++_bearer = HTTPBearer(auto_error=False)
++
++
++@dataclass(frozen=True)
++class Caller:
++    person_id: str | None  # None for the environment token, which is not a person
++    role: str
++
++
++def hash_token(token: str) -> str:
++    return hashlib.sha256(token.encode()).hexdigest()
++
++
++def database(request: Request) -> Database:
++    db = request.app.state.db
++    assert isinstance(db, Database)
++    return db
++
++
++Db = Annotated[Database, Depends(database)]
++
++
++def signed_in(
++    request: Request,
++    db: Db,
++    credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(_bearer)],
++) -> Caller:
++    if credentials is not None:
++        token = credentials.credentials
++        if secrets.compare_digest(token.encode(), request.app.state.token.encode()):
++            return Caller(None, "coordinator")
++        with db.connect() as conn:
++            row = conn.execute(
++                "SELECT id, role FROM people WHERE token_hash = ? AND active",
++                (hash_token(token),),
++            ).fetchone()
++        if row is not None:
++            return Caller(row["id"], row["role"])
++    raise ApiError(401, "unauthorized", "Send a valid token as `Authorization: Bearer <token>`.")
++
++
++SignedIn = Annotated[Caller, Depends(signed_in)]
++
++
++def coordinator(caller: SignedIn) -> Caller:
++    if caller.role != "coordinator":
++        raise ApiError(403, "forbidden", "Only a coordinator can do this; ask one of them.")
++    return caller
++
++
++def own_person_id(caller: SignedIn) -> str:
++    if caller.person_id is None:
++        raise ApiError(
++            403,
++            "forbidden",
++            "The environment token is not a person; add yourself with POST /people "
++            "and use the token you get.",
++        )
++    return caller.person_id
++
++
++OwnPersonId = Annotated[str, Depends(own_person_id)]
+diff --git a/shiftbook/db.py b/shiftbook/db.py
+new file mode 100644
+index 0000000..dc0afe9
+--- /dev/null
++++ b/shiftbook/db.py
+@@ -0,0 +1,61 @@
++"""SQLite access. All state is in one file; every change is one serialised transaction."""
++
++import sqlite3
++from collections.abc import Iterator
++from contextlib import closing, contextmanager
++
++SCHEMA = """
++CREATE TABLE IF NOT EXISTS people (
++    id TEXT PRIMARY KEY,
++    name TEXT NOT NULL,
++    email TEXT NOT NULL,
++    email_key TEXT NOT NULL UNIQUE,
++    role TEXT NOT NULL CHECK (role IN ('volunteer', 'coordinator')),
++    active INTEGER NOT NULL DEFAULT 1,
++    token_hash TEXT NOT NULL UNIQUE
++);
++CREATE TABLE IF NOT EXISTS shifts (
++    id TEXT PRIMARY KEY,
++    title TEXT NOT NULL,
++    starts_at TEXT NOT NULL,
++    ends_at TEXT NOT NULL,
++    places INTEGER NOT NULL
++);
++-- A signup is confirmed when confirmed_seq is set and waiting otherwise.
++-- The two sequence numbers give queue order and the order places were obtained.
++CREATE TABLE IF NOT EXISTS signups (
++    id TEXT PRIMARY KEY,
++    shift_id TEXT NOT NULL REFERENCES shifts (id),
++    person_id TEXT NOT NULL REFERENCES people (id),
++    joined_seq INTEGER NOT NULL,
++    confirmed_seq INTEGER,
++    UNIQUE (shift_id, person_id)
++);
++"""
++
++
++class Database:
++    def __init__(self, path: str) -> None:
++        self.path = path
++        with self.connect() as conn:
++            conn.executescript(SCHEMA)
++
++    @contextmanager
++    def connect(self) -> Iterator[sqlite3.Connection]:
++        """A connection in autocommit mode, for reads."""
++        with closing(sqlite3.connect(self.path, timeout=30, isolation_level=None)) as conn:
++            conn.row_factory = sqlite3.Row
++            conn.execute("PRAGMA foreign_keys = ON")
++            yield conn
++
++    @contextmanager
++    def write(self) -> Iterator[sqlite3.Connection]:
++        """One transaction that holds the write lock from the start; rolled back on any error."""
++        with self.connect() as conn:
++            conn.execute("BEGIN IMMEDIATE")
++            try:
++                yield conn
++                conn.execute("COMMIT")
++            except BaseException:
++                conn.rollback()
++                raise
+diff --git a/shiftbook/errors.py b/shiftbook/errors.py
+new file mode 100644
+index 0000000..c3b607a
+--- /dev/null
++++ b/shiftbook/errors.py
+@@ -0,0 +1,59 @@
++"""One error shape for every response with status 400 or higher."""
++
++from fastapi import FastAPI, Request
++from fastapi.exceptions import RequestValidationError
++from fastapi.responses import JSONResponse
++from starlette.exceptions import HTTPException
++
++
++class ApiError(Exception):
++    def __init__(self, status: int, code: str, message: str) -> None:
++        super().__init__(message)
++        self.status = status
++        self.code = code
++        self.message = message
++
++
++def not_found(message: str) -> ApiError:
++    return ApiError(404, "not_found", message)
++
++
++def conflict(code: str, message: str) -> ApiError:
++    return ApiError(409, code, message)
++
++
++def _response(status: int, code: str, message: str) -> JSONResponse:
++    return JSONResponse({"error": {"code": code, "message": message}}, status_code=status)
++
++
++async def _api_error(_: Request, error: Exception) -> JSONResponse:
++    assert isinstance(error, ApiError)
++    return _response(error.status, error.code, error.message)
++
++
++async def _invalid(_: Request, error: Exception) -> JSONResponse:
++    assert isinstance(error, RequestValidationError)
++    # Name the fields and the reasons, never the values that were sent.
++    problems = "; ".join(
++        f"{'.'.join(str(part) for part in item['loc'])}: {item['msg']}" for item in error.errors()
++    )
++    return _response(422, "invalid", f"The request is invalid ({problems}).")
++
++
++async def _http_error(_: Request, error: Exception) -> JSONResponse:
++    assert isinstance(error, HTTPException)
++    if error.status_code in (404, 405):
++        return _response(404, "not_found", "There is nothing here; see /docs for what there is.")
++    # The only other one FastAPI raises itself is for a body it cannot read.
++    return _response(422, "invalid", "The request body could not be read; send JSON.")
++
++
++async def _internal(_: Request, __: Exception) -> JSONResponse:
++    return _response(500, "internal", "Something went wrong on the server; try again later.")
++
++
++def install(app: FastAPI) -> None:
++    app.add_exception_handler(ApiError, _api_error)
++    app.add_exception_handler(RequestValidationError, _invalid)
++    app.add_exception_handler(HTTPException, _http_error)
++    app.add_exception_handler(Exception, _internal)
+diff --git a/shiftbook/main.py b/shiftbook/main.py
+new file mode 100644
+index 0000000..e51516f
+--- /dev/null
++++ b/shiftbook/main.py
+@@ -0,0 +1,30 @@
++import os
++from collections.abc import AsyncIterator
++from contextlib import asynccontextmanager
++
++from fastapi import FastAPI
++
++from shiftbook import errors, people, shifts, signups
++from shiftbook.db import Database
++
++
++def _setting(name: str) -> str:
++    value = os.environ.get(name)
++    if not value:
++        raise RuntimeError(f"Set the environment variable {name}.")
++    return value
++
++
++@asynccontextmanager
++async def lifespan(app: FastAPI) -> AsyncIterator[None]:
++    path = _setting("SHIFTBOOK_DB")
++    app.state.token = _setting("SHIFTBOOK_TOKEN")
++    app.state.db = Database(path)
++    yield
++
++
++app = FastAPI(title="Shiftbook", lifespan=lifespan, redirect_slashes=False)
++errors.install(app)
++app.include_router(people.router)
++app.include_router(shifts.router)
++app.include_router(signups.router)
+diff --git a/shiftbook/people.py b/shiftbook/people.py
+new file mode 100644
+index 0000000..10a4e83
+--- /dev/null
++++ b/shiftbook/people.py
+@@ -0,0 +1,67 @@
++import secrets
++import uuid
++from typing import Annotated, Literal
++
++from fastapi import APIRouter, Depends
++from pydantic import AfterValidator, BaseModel
++
++from shiftbook.auth import Db, coordinator, hash_token
++from shiftbook.errors import conflict
++from shiftbook.wire import Body, Name
++
++router = APIRouter()
++
++Role = Literal["volunteer", "coordinator"]
++
++
++def _email(value: str) -> str:
++    value = value.strip()
++    parts = value.split("@")
++    if len(value) > 254 or len(parts) != 2 or not all(parts):
++        raise ValueError("must be an e-mail address of at most 254 characters")
++    value.encode()  # refuses lone surrogates, which cannot be stored
++    return value
++
++
++class NewPerson(Body):
++    name: Name
++    email: Annotated[str, AfterValidator(_email)]
++    role: Role
++
++
++class CreatedPerson(BaseModel):
++    id: str
++    name: str
++    email: str
++    role: Role
++    active: bool
++    token: str
++
++
++@router.post(
++    "/people",
++    status_code=201,
++    summary="Add a person and get their personal token, which is shown only this once.",
++    dependencies=[Depends(coordinator)],
++)
++def add_person(new: NewPerson, db: Db) -> CreatedPerson:
++    key = new.email.casefold()
++    with db.write() as conn:
++        if conn.execute("SELECT 1 FROM people WHERE email_key = ?", (key,)).fetchone():
++            raise conflict(
++                "email_taken", "Someone already has this e-mail address; use a different one."
++            )
++        person = CreatedPerson(
++            id=uuid.uuid4().hex,
++            name=new.name,
++            email=new.email,
++            role=new.role,
++            active=True,
++            token=secrets.token_urlsafe(32),
++        )
++        conn.execute(
++            "INSERT INTO people (id, name, email, email_key, role, token_hash) "
++            "VALUES (?, ?, ?, ?, ?, ?)",
++            (person.id, person.name, person.email, key, person.role, hash_token(person.token)),
++        )
++    return person
+diff --git a/shiftbook/shifts.py b/shiftbook/shifts.py
+new file mode 100644
+index 0000000..a615414
+--- /dev/null
++++ b/shiftbook/shifts.py
+@@ -0,0 +1,69 @@
++import sqlite3
++import uuid
++from datetime import timedelta
++from typing import Annotated, Self
++
++from fastapi import APIRouter, Depends
++from pydantic import BaseModel, Field, model_validator
++
++from shiftbook.auth import Db, coordinator
++from shiftbook.errors import not_found
++from shiftbook.wire import Body, Name, Time, format_time
++
++router = APIRouter()
++
++
++class NewShift(Body):
++    title: Name
++    starts_at: Time
++    ends_at: Time
++    places: Annotated[int, Field(ge=1, le=1000)]
++
++    @model_validator(mode="after")
++    def _duration(self) -> Self:
++        if not timedelta(0) < self.ends_at - self.starts_at <= timedelta(hours=12):
++            raise ValueError("ends_at must be after starts_at and at most 12 hours later")
++        return self
++
++
++class Shift(BaseModel):
++    id: str
++    title: str
++    starts_at: str
++    ends_at: str
++    places: int
++    taken: int
++    waiting: int
++
++
++def find(conn: sqlite3.Connection, shift_id: str) -> sqlite3.Row:
++    row: sqlite3.Row | None = conn.execute(
++        "SELECT * FROM shifts WHERE id = ?", (shift_id,)
++    ).fetchone()
++    if row is None:
++        raise not_found("There is no shift with this id.")
++    return row
++
++
++@router.post(
++    "/shifts",
++    status_code=201,
++    summary="Plan a new shift with a title, a start, an end and a number of places.",
++    dependencies=[Depends(coordinator)],
++)
++def plan_shift(new: NewShift, db: Db) -> Shift:
++    shift = Shift(
++        id=uuid.uuid4().hex,
++        title=new.title,
++        starts_at=format_time(new.starts_at),
++        ends_at=format_time(new.ends_at),
++        places=new.places,
++        taken=0,
++        waiting=0,
++    )
++    with db.write() as conn:
++        conn.execute(
++            "INSERT INTO shifts (id, title, starts_at, ends_at, places) VALUES (?, ?, ?, ?, ?)",
++            (shift.id, shift.title, shift.starts_at, shift.ends_at, shift.places),
++        )
++    return shift
+diff --git a/shiftbook/signups.py b/shiftbook/signups.py
+new file mode 100644
+index 0000000..15268a0
+--- /dev/null
++++ b/shiftbook/signups.py
+@@ -0,0 +1,213 @@
++"""Places, the waiting list and automatic promotion."""
++
++import sqlite3
++import uuid
++from collections.abc import Iterator
++from contextlib import contextmanager
++from datetime import timedelta
++from typing import Literal
++
++from fastapi import APIRouter, Depends
++from pydantic import BaseModel
++
++from shiftbook import clock, shifts
++from shiftbook.auth import Db, OwnPersonId, coordinator, signed_in
++from shiftbook.db import Database
++from shiftbook.errors import conflict, not_found
++from shiftbook.wire import Body, format_time, parse_time
++
++router = APIRouter()
++
++
++class NoFields(Body):
++    pass
++
++
++class Signup(BaseModel):
++    id: str
++    shift_id: str
++    person_id: str
++    status: Literal["confirmed", "waiting"]
++    position: int | None = None
++
++
++class Entry(BaseModel):
++    person_id: str
++    name: str
++
++
++class OnShift(BaseModel):
++    confirmed: list[Entry]
++    waiting: list[Entry]
++
++
++def _overlaps_confirmed(conn: sqlite3.Connection, person_id: str, shift: sqlite3.Row) -> bool:
++    row = conn.execute(
++        "SELECT 1 FROM signups JOIN shifts ON shifts.id = signups.shift_id "
++        "WHERE signups.person_id = ? AND signups.confirmed_seq IS NOT NULL "
++        "AND shifts.starts_at < ? AND ? < shifts.ends_at",
++        (person_id, shift["ends_at"], shift["starts_at"]),
++    ).fetchone()
++    return row is not None
++
++
++def _has_free_place(conn: sqlite3.Connection, shift: sqlite3.Row) -> bool:
++    taken: int = conn.execute(
++        "SELECT count(confirmed_seq) FROM signups WHERE shift_id = ?", (shift["id"],)
++    ).fetchone()[0]
++    return taken < int(shift["places"])
++
++
++def _next_seq(conn: sqlite3.Connection, column: Literal["joined_seq", "confirmed_seq"]) -> int:
++    value: int = conn.execute(f"SELECT coalesce(max({column}), 0) + 1 FROM signups").fetchone()[0]
++    return value
++
++
++def _promote(conn: sqlite3.Connection) -> None:
++    """Fill free places of shifts that have not started from their queues (POL-PROMOTE).
++
++    One pass is enough: a promotion only adds a confirmed place, so it never unblocks anyone.
++    """
++    upcoming = conn.execute(
++        "SELECT * FROM shifts WHERE starts_at > ? AND id IN "
++        "(SELECT shift_id FROM signups WHERE confirmed_seq IS NULL) ORDER BY starts_at, id",
++        (format_time(clock.now()),),
++    ).fetchall()
++    for shift in upcoming:
++        queue = conn.execute(
++            "SELECT id, person_id FROM signups WHERE shift_id = ? AND confirmed_seq IS NULL "
++            "ORDER BY joined_seq",
++            (shift["id"],),
++        ).fetchall()
++        for entry in queue:
++            if not _has_free_place(conn, shift):
++                break
++            if not _overlaps_confirmed(conn, entry["person_id"], shift):
++                conn.execute(
++                    "UPDATE signups SET confirmed_seq = ? WHERE id = ?",
++                    (_next_seq(conn, "confirmed_seq"), entry["id"]),
++                )
++
++
++@contextmanager
++def change(db: Database) -> Iterator[sqlite3.Connection]:
++    """A write transaction that ends with promotion.
++
++    Everything that can free a place or end an overlap must go through here.
++    """
++    with db.write() as conn:
++        yield conn
++        _promote(conn)
++
++
++def _find_signup(conn: sqlite3.Connection, shift_id: str, person_id: str) -> sqlite3.Row | None:
++    row: sqlite3.Row | None = conn.execute(
++        "SELECT * FROM signups WHERE shift_id = ? AND person_id = ?", (shift_id, person_id)
++    ).fetchone()
++    return row
++
++
++def _delete(conn: sqlite3.Connection, signup: sqlite3.Row) -> None:
++    conn.execute("DELETE FROM signups WHERE id = ?", (signup["id"],))
++
++
++@router.post(
++    "/shifts/{shift_id}/signup",
++    status_code=201,
++    summary="Take a place on a shift, or join its waiting list if it is full.",
++    response_model_exclude_none=True,
++)
++def take(shift_id: str, person_id: OwnPersonId, db: Db, body: NoFields | None = None) -> Signup:
++    with change(db) as conn:
++        shift = shifts.find(conn, shift_id)
++        if _find_signup(conn, shift_id, person_id):
++            raise conflict("already_signed_up", "You are already signed up for this shift.")
++        if parse_time(shift["starts_at"]) <= clock.now():
++            raise conflict("started", "This shift has already started; pick a later one.")
++        if _overlaps_confirmed(conn, person_id, shift):
++            raise conflict(
++                "overlap",
++                "You have a place on a shift at the same time; drop out of that one first.",
++            )
++        free = _has_free_place(conn, shift)
++        signup = Signup(
++            id=uuid.uuid4().hex,
++            shift_id=shift_id,
++            person_id=person_id,
++            status="confirmed" if free else "waiting",
++        )
++        conn.execute(
++            "INSERT INTO signups (id, shift_id, person_id, joined_seq, confirmed_seq) "
++            "VALUES (?, ?, ?, ?, ?)",
++            (
++                signup.id,
++                shift_id,
++                person_id,
++                _next_seq(conn, "joined_seq"),
++                _next_seq(conn, "confirmed_seq") if free else None,
++            ),
++        )
++        if not free:
++            signup.position = conn.execute(
++                "SELECT count(*) FROM signups WHERE shift_id = ? AND confirmed_seq IS NULL",
++                (shift_id,),
++            ).fetchone()[0]
++    return signup
++
++
++@router.delete(
++    "/shifts/{shift_id}/signup",
++    status_code=204,
++    summary="Give up your own place on a shift, or leave its waiting list.",
++)
++def drop(shift_id: str, person_id: OwnPersonId, db: Db) -> None:
++    with change(db) as conn:
++        shift = shifts.find(conn, shift_id)
++        signup = _find_signup(conn, shift_id, person_id)
++        if signup is None:
++            raise not_found("You are not signed up for this shift.")
++        if signup["confirmed_seq"] is not None:
++            until_start = parse_time(shift["starts_at"]) - clock.now()
++            if until_start <= timedelta(0):
++                raise conflict("started", "This shift has started; ask a coordinator for help.")
++            if until_start <= timedelta(hours=24):
++                raise conflict(
++                    "too_late",
++                    "The shift starts within 24 hours; ask a coordinator to take you off.",
++                )
++        _delete(conn, signup)
++
++
++@router.delete(
++    "/shifts/{shift_id}/signup/{person_id}",
++    status_code=204,
++    summary="Take someone off a shift or its waiting list, at any time.",
++    dependencies=[Depends(coordinator)],
++)
++def remove(shift_id: str, person_id: str, db: Db) -> None:
++    with change(db) as conn:
++        signup = _find_signup(conn, shift_id, person_id)
++        if signup is None:
++            raise not_found("This person is not signed up for this shift.")
++        _delete(conn, signup)
++
++
++@router.get(
++    "/shifts/{shift_id}/people",
++    summary="See who has a place on a shift and who is waiting, in order.",
++    dependencies=[Depends(signed_in)],
++)
++def who(shift_id: str, db: Db) -> OnShift:
++    with db.connect() as conn:
++        shifts.find(conn, shift_id)
++        rows = conn.execute(
++            "SELECT person_id, name, confirmed_seq FROM signups "
++            "JOIN people ON people.id = signups.person_id WHERE shift_id = ? "
++            "ORDER BY confirmed_seq, joined_seq",
++            (shift_id,),
++        ).fetchall()
++    result = OnShift(confirmed=[], waiting=[])
++    for row in rows:
++        group = result.waiting if row["confirmed_seq"] is None else result.confirmed
++        group.append(Entry(person_id=row["person_id"], name=row["name"]))
++    return result
+diff --git a/shiftbook/wire.py b/shiftbook/wire.py
+new file mode 100644
+index 0000000..7925321
+--- /dev/null
++++ b/shiftbook/wire.py
+@@ -0,0 +1,42 @@
++"""Wire format: times, trimmed text and strict request bodies."""
++
++import re
++import unicodedata
++from datetime import UTC, datetime
++from typing import Annotated
++
++from pydantic import AfterValidator, BaseModel, BeforeValidator, ConfigDict, PlainSerializer
++
++_TIME = re.compile(r"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(\.\d+)?Z", re.ASCII)
++
++
++class Body(BaseModel):
++    """A request body: unknown fields are refused and values are not coerced."""
++
++    model_config = ConfigDict(extra="forbid", strict=True)
++
++
++def format_time(value: datetime) -> str:
++    """`YYYY-MM-DDTHH:MM:SSZ`. Also the stored form, so text order is time order."""
++    return value.astimezone(UTC).replace(tzinfo=None).isoformat(timespec="seconds") + "Z"
++
++
++def parse_time(value: object) -> datetime:
++    match = _TIME.fullmatch(value) if isinstance(value, str) else None
++    if match is None:
++        raise ValueError("times look like 2030-01-31T18:00:00Z")
++    return datetime.fromisoformat(match[1]).replace(tzinfo=UTC)
++
++
++def _name(value: str) -> str:
++    value = value.strip()
++    if not 1 <= len(value) <= 200:
++        raise ValueError("must be 1 to 200 characters")
++    # Control characters, line and paragraph separators, and lone surrogates.
++    if any(unicodedata.category(char) in {"Cc", "Zl", "Zp", "Cs"} for char in value):
++        raise ValueError("must not contain line breaks or other control characters")
++    return value
++
++
++Time = Annotated[datetime, BeforeValidator(parse_time), PlainSerializer(format_time)]
++Name = Annotated[str, AfterValidator(_name)]
+diff --git a/specgraph/graph.json b/specgraph/graph.json
+new file mode 100644
+index 0000000..a1f058d
+--- /dev/null
++++ b/specgraph/graph.json
+@@ -0,0 +1,206 @@
++{
++  "$schema": "https://ursus.invalid/schemas/graph.schema.json",
++  "specgraphVersion": "1.0.0",
++  "nodes": [
++    {
++      "id": "PEOPLE",
++      "path": "nodes/features/PEOPLE.json",
++      "expectedType": "feature"
++    },
++    {
++      "id": "SHIFTS",
++      "path": "nodes/features/SHIFTS.json",
++      "expectedType": "feature"
++    },
++    {
++      "id": "SIGNUP",
++      "path": "nodes/features/SIGNUP.json",
++      "expectedType": "feature"
++    },
++    {
++      "id": "SWAPS",
++      "path": "nodes/features/SWAPS.json",
++      "expectedType": "feature"
++    },
++    {
++      "id": "HOURS",
++      "path": "nodes/features/HOURS.json",
++      "expectedType": "feature"
++    },
++    {
++      "id": "CALENDAR",
++      "path": "nodes/features/CALENDAR.json",
++      "expectedType": "feature"
++    },
++    {
++      "id": "DIGEST",
++      "path": "nodes/features/DIGEST.json",
++      "expectedType": "feature"
++    },
++    {
++      "id": "PLATFORM",
++      "path": "nodes/layers/PLATFORM.json",
++      "expectedType": "layer"
++    },
++    {
++      "id": "FND-APP",
++      "path": "nodes/foundations/FND-APP.json",
++      "expectedType": "foundation"
++    },
++    {
++      "id": "DEC-CLOCK",
++      "path": "nodes/decisions/DEC-CLOCK.json",
++      "expectedType": "decision"
++    },
++    {
++      "id": "DEC-STORE",
++      "path": "nodes/decisions/DEC-STORE.json",
++      "expectedType": "decision"
++    },
++    {
++      "id": "DEC-ERRORS",
++      "path": "nodes/decisions/DEC-ERRORS.json",
++      "expectedType": "decision"
++    },
++    {
++      "id": "DEC-API",
++      "path": "nodes/decisions/DEC-API.json",
++      "expectedType": "decision"
++    },
++    {
++      "id": "DEC-AUTH",
++      "path": "nodes/decisions/DEC-AUTH.json",
++      "expectedType": "decision"
++    },
++    {
++      "id": "DEC-NEWCOMERS",
++      "path": "nodes/decisions/DEC-NEWCOMERS.json",
++      "expectedType": "decision"
++    },
++    {
++      "id": "DOM-PERSON",
++      "path": "nodes/domains/DOM-PERSON.json",
++      "expectedType": "domain"
++    },
++    {
++      "id": "PEOPLE-ADD",
++      "path": "nodes/behaviors/PEOPLE-ADD.json",
++      "expectedType": "behavior"
++    },
++    {
++      "id": "PEOPLE-LIST",
++      "path": "nodes/behaviors/PEOPLE-LIST.json",
++      "expectedType": "behavior"
++    },
++    {
++      "id": "PEOPLE-DEACT",
++      "path": "nodes/behaviors/PEOPLE-DEACT.json",
++      "expectedType": "behavior"
++    },
++    {
++      "id": "DOM-SHIFT",
++      "path": "nodes/domains/DOM-SHIFT.json",
++      "expectedType": "domain"
++    },
++    {
++      "id": "SHIFTS-PLAN",
++      "path": "nodes/behaviors/SHIFTS-PLAN.json",
++      "expectedType": "behavior"
++    },
++    {
++      "id": "SHIFTS-LIST",
++      "path": "nodes/behaviors/SHIFTS-LIST.json",
++      "expectedType": "behavior"
++    },
++    {
++      "id": "SHIFTS-CHANGE",
++      "path": "nodes/behaviors/SHIFTS-CHANGE.json",
++      "expectedType": "behavior"
++    },
++    {
++      "id": "DOM-SIGNUP",
++      "path": "nodes/domains/DOM-SIGNUP.json",
++      "expectedType": "domain"
++    },
++    {
++      "id": "POL-PROMOTE",
++      "path": "nodes/policies/POL-PROMOTE.json",
++      "expectedType": "policy"
++    },
++    {
++      "id": "SIGNUP-TAKE",
++      "path": "nodes/behaviors/SIGNUP-TAKE.json",
++      "expectedType": "behavior"
++    },
++    {
++      "id": "SIGNUP-WHO",
++      "path": "nodes/behaviors/SIGNUP-WHO.json",
++      "expectedType": "behavior"
++    },
++    {
++      "id": "SIGNUP-DROP",
++      "path": "nodes/behaviors/SIGNUP-DROP.json",
++      "expectedType": "behavior"
++    },
++    {
++      "id": "SIGNUP-REMOVE",
++      "path": "nodes/behaviors/SIGNUP-REMOVE.json",
++      "expectedType": "behavior"
++    },
++    {
++      "id": "DEC-DROPOUT",
++      "path": "nodes/decisions/DEC-DROPOUT.json",
++      "expectedType": "decision"
++    },
++    {
++      "id": "DOM-SWAP",
++      "path": "nodes/domains/DOM-SWAP.json",
++      "expectedType": "domain"
++    },
++    {
++      "id": "SWAPS-PROPOSE",
++      "path": "nodes/behaviors/SWAPS-PROPOSE.json",
++      "expectedType": "behavior"
++    },
++    {
++      "id": "SWAPS-INBOX",
++      "path": "nodes/behaviors/SWAPS-INBOX.json",
++      "expectedType": "behavior"
++    },
++    {
++      "id": "SWAPS-ACCEPT",
++      "path": "nodes/behaviors/SWAPS-ACCEPT.json",
++      "expectedType": "behavior"
++    },
++    {
++      "id": "SWAPS-DECLINE",
++      "path": "nodes/behaviors/SWAPS-DECLINE.json",
++      "expectedType": "behavior"
++    },
++    {
++      "id": "HOURS-MONTH",
++      "path": "nodes/behaviors/HOURS-MONTH.json",
++      "expectedType": "behavior"
++    },
++    {
++      "id": "DEC-RELIABLE",
++      "path": "nodes/decisions/DEC-RELIABLE.json",
++      "expectedType": "decision"
++    },
++    {
++      "id": "CALENDAR-URL",
++      "path": "nodes/behaviors/CALENDAR-URL.json",
++      "expectedType": "behavior"
++    },
++    {
++      "id": "CALENDAR-FEED",
++      "path": "nodes/behaviors/CALENDAR-FEED.json",
++      "expectedType": "behavior"
++    },
++    {
++      "id": "DIGEST-WEEK",
++      "path": "nodes/behaviors/DIGEST-WEEK.json",
++      "expectedType": "behavior"
++    }
++  ]
++}
+diff --git a/specgraph/nodes/behaviors/CALENDAR-FEED.json b/specgraph/nodes/behaviors/CALENDAR-FEED.json
+new file mode 100644
+index 0000000..2f368bd
+--- /dev/null
++++ b/specgraph/nodes/behaviors/CALENDAR-FEED.json
+@@ -0,0 +1,30 @@
++{
++  "$schema": "https://ursus.invalid/schemas/node.schema.json",
++  "id": "CALENDAR-FEED",
++  "type": "behavior",
++  "title": "Serve the personal iCalendar feed",
++  "expectation": "When the url from GET /me/calendar is requested without any Authorization header, the answer is 200 text/calendar (charset utf-8): an iCalendar (RFC 5545) VCALENDAR with one VEVENT for each shift, past or future, in which the person is currently confirmed, and no other.",
++  "verification": [
++    {
++      "command": "uv run pytest tests/test_calendar_feed.py",
++      "asserts": [
++        "no token is needed",
++        "each event has UID, DTSTAMP, DTSTART and DTEND in UTC (YYYYMMDDTHHMMSSZ) and SUMMARY equal to the title; VCALENDAR has VERSION:2.0 and PRODID",
++        "the UID of a shift stays the same between requests",
++        "lines end in CRLF and are folded at 75 octets without splitting a character; backslash, semicolon and comma in the title are escaped",
++        "drop-out, promotion, swap and title change show in the next request",
++        "waiting entries are not in the feed",
++        "an altered or unknown address is 404 not_found",
++        "the address of a deactivated person is 404"
++      ]
++    }
++  ],
++  "constraints": [
++    "The feed is the one route that needs no token; its secret is not logged by the application."
++  ],
++  "links": {
++    "depends_on": [
++      "CALENDAR-URL"
++    ]
++  }
++}
+diff --git a/specgraph/nodes/behaviors/CALENDAR-URL.json b/specgraph/nodes/behaviors/CALENDAR-URL.json
+new file mode 100644
+index 0000000..20a54ce
+--- /dev/null
++++ b/specgraph/nodes/behaviors/CALENDAR-URL.json
+@@ -0,0 +1,24 @@
++{
++  "$schema": "https://ursus.invalid/schemas/node.schema.json",
++  "id": "CALENDAR-URL",
++  "type": "behavior",
++  "title": "Get my calendar address",
++  "expectation": "When a person requests GET /me/calendar, the answer is {url}: the path of their personal feed, the same on every call, containing a random secret of its own.",
++  "verification": [
++    {
++      "command": "uv run pytest tests/test_calendar_url.py",
++      "asserts": [
++        "url is a path starting with /, not a full URL",
++        "the same person gets the same url again, also after a restart",
++        "two people get different urls",
++        "the url contains at least 32 characters from a cryptographic random source and neither the person id nor the API token",
++        "the environment token is 403"
++      ]
++    }
++  ],
++  "links": {
++    "depends_on": [
++      "SIGNUP-TAKE"
++    ]
++  }
++}
+diff --git a/specgraph/nodes/behaviors/DIGEST-WEEK.json b/specgraph/nodes/behaviors/DIGEST-WEEK.json
+new file mode 100644
+index 0000000..c30be59
+--- /dev/null
++++ b/specgraph/nodes/behaviors/DIGEST-WEEK.json
+@@ -0,0 +1,24 @@
++{
++  "$schema": "https://ursus.invalid/schemas/node.schema.json",
++  "id": "DIGEST-WEEK",
++  "type": "behavior",
++  "title": "Hallway digest",
++  "expectation": "When a coordinator requests GET /digest, the answer is text/plain (charset utf-8) with one line, ended by a newline, per shift with free places whose start is after now and before now + 7 days (168 hours), earliest first, ties by title then id; the body is empty when there is none.",
++  "verification": [
++    {
++      "command": "uv run pytest tests/test_digest_week.py",
++      "asserts": [
++        "a line reads exactly like `Mon 05 Jan 18:00 Soup kitchen: 2 places free` (UTC, two-digit day and time, English names whatever the locale)",
++        "one free place reads `1 place free`",
++        "full, started and later-than-7-days shifts are left out; a shift exactly 7 days ahead is left out",
++        "ordered earliest first",
++        "a volunteer is 403"
++      ]
++    }
++  ],
++  "links": {
++    "depends_on": [
++      "SIGNUP-TAKE"
++    ]
++  }
++}
+diff --git a/specgraph/nodes/behaviors/HOURS-MONTH.json b/specgraph/nodes/behaviors/HOURS-MONTH.json
+new file mode 100644
+index 0000000..aa4bb65
+--- /dev/null
++++ b/specgraph/nodes/behaviors/HOURS-MONTH.json
+@@ -0,0 +1,26 @@
++{
++  "$schema": "https://ursus.invalid/schemas/node.schema.json",
++  "id": "HOURS-MONTH",
++  "type": "behavior",
++  "title": "Monthly worked hours",
++  "expectation": "When a signed-in person requests GET /hours?month=YYYY-MM, the answer is a list of {person_id, name, hours}: hours is the total duration of the shifts in which the person is confirmed, that started in that UTC month and are over, as a number of hours rounded to two decimals. Coordinators get every active person (also with 0) and every deactivated person with more than 0; a volunteer gets only their own entry, also with 0.",
++  "verification": [
++    {
++      "command": "uv run pytest tests/test_hours_month.py",
++      "asserts": [
++        "a 90-minute shift counts 1.5",
++        "a shift that started in the month and ends in the next counts in full in the start month",
++        "an unfinished shift and waiting entries do not count",
++        "a deactivated person with worked hours is listed, one without is not",
++        "a volunteer sees only themself",
++        "a missing or malformed month (e.g. 2026-13, 2026-1) is 422 invalid",
++        "a removed no-show no longer counts"
++      ]
++    }
++  ],
++  "links": {
++    "depends_on": [
++      "SIGNUP-TAKE"
++    ]
++  }
++}
+diff --git a/specgraph/nodes/behaviors/PEOPLE-ADD.json b/specgraph/nodes/behaviors/PEOPLE-ADD.json
+new file mode 100644
+index 0000000..a109b89
+--- /dev/null
++++ b/specgraph/nodes/behaviors/PEOPLE-ADD.json
+@@ -0,0 +1,28 @@
++{
++  "$schema": "https://ursus.invalid/schemas/node.schema.json",
++  "id": "PEOPLE-ADD",
++  "type": "behavior",
++  "title": "Add a person",
++  "expectation": "When a coordinator sends POST /people with name, email and role, the person is created active and answered 201 with the person plus `token`.",
++  "verification": [
++    {
++      "command": "uv run pytest tests/test_people_add.py",
++      "asserts": [
++        "201 with id, name, email, role, active true and token",
++        "the returned token authenticates with the given role",
++        "no later response contains the token",
++        "the same email in another capitalisation is 409 email_taken",
++        "an unknown role is 422 invalid",
++        "a volunteer is answered 403 forbidden"
++      ]
++    }
++  ],
++  "links": {
++    "implements": [
++      "DOM-PERSON"
++    ],
++    "depends_on": [
++      "FND-APP"
++    ]
++  }
++}
+diff --git a/specgraph/nodes/behaviors/PEOPLE-DEACT.json b/specgraph/nodes/behaviors/PEOPLE-DEACT.json
+new file mode 100644
+index 0000000..78efd8e
+--- /dev/null
++++ b/specgraph/nodes/behaviors/PEOPLE-DEACT.json
+@@ -0,0 +1,31 @@
++{
++  "$schema": "https://ursus.invalid/schemas/node.schema.json",
++  "id": "PEOPLE-DEACT",
++  "type": "behavior",
++  "title": "Deactivate a person who leaves",
++  "expectation": "When a coordinator sends POST /people/{id}/deactivate, the person becomes inactive, loses every confirmed place and waiting entry in shifts that have not started, and is answered 200 with the person.",
++  "verification": [
++    {
++      "command": "uv run pytest tests/test_people_deact.py",
++      "asserts": [
++        "their token is 401 afterwards",
++        "confirmed places and waiting entries in not-started shifts are gone, also less than 24 hours before the start",
++        "places in started or past shifts remain (still listed by GET /shifts/{id}/people)",
++        "a freed place goes to the first eligible waiting person",
++        "deactivating again answers 200 and changes nothing",
++        "an unknown id is 404 and a volunteer is 403"
++      ]
++    }
++  ],
++  "links": {
++    "implements": [
++      "DOM-PERSON"
++    ],
++    "depends_on": [
++      "SIGNUP-TAKE"
++    ]
++  },
++  "metadata": {
++    "notes": "Built with the signup unit, because it needs signups. Coordinators may deactivate anyone, themself included; the environment token keeps working regardless. There is no reactivation."
++  }
++}
+diff --git a/specgraph/nodes/behaviors/PEOPLE-LIST.json b/specgraph/nodes/behaviors/PEOPLE-LIST.json
+new file mode 100644
+index 0000000..1c4b7e7
+--- /dev/null
++++ b/specgraph/nodes/behaviors/PEOPLE-LIST.json
+@@ -0,0 +1,25 @@
++{
++  "$schema": "https://ursus.invalid/schemas/node.schema.json",
++  "id": "PEOPLE-LIST",
++  "type": "behavior",
++  "title": "List people",
++  "expectation": "When a coordinator requests GET /people, every person is listed, deactivated ones included, ordered by name (casefold) then id.",
++  "verification": [
++    {
++      "command": "uv run pytest tests/test_people_list.py",
++      "asserts": [
++        "lists all people with active flags and no tokens",
++        "ordered by name ignoring case",
++        "a volunteer is answered 403 forbidden"
++      ]
++    }
++  ],
++  "links": {
++    "implements": [
++      "DOM-PERSON"
++    ],
++    "depends_on": [
++      "PEOPLE-ADD"
++    ]
++  }
++}
+diff --git a/specgraph/nodes/behaviors/SHIFTS-CHANGE.json b/specgraph/nodes/behaviors/SHIFTS-CHANGE.json
+new file mode 100644
+index 0000000..24f580f
+--- /dev/null
++++ b/specgraph/nodes/behaviors/SHIFTS-CHANGE.json
+@@ -0,0 +1,31 @@
++{
++  "$schema": "https://ursus.invalid/schemas/node.schema.json",
++  "id": "SHIFTS-CHANGE",
++  "type": "behavior",
++  "title": "Change title or places",
++  "expectation": "When a coordinator sends PATCH /shifts/{id} with title and/or places, those values change and the shift is answered 200; an empty object changes nothing. Any other field, the times included, is 422 invalid.",
++  "verification": [
++    {
++      "command": "uv run pytest tests/test_shifts_change.py",
++      "asserts": [
++        "title and places can be changed separately",
++        "places below the number taken is 409 too_few_places and changes nothing",
++        "places equal to taken is accepted",
++        "raising places confirms waiting people in queue order (shift not started)",
++        "starts_at in the body is 422 invalid",
++        "unknown id is 404 and a volunteer is 403"
++      ]
++    }
++  ],
++  "links": {
++    "implements": [
++      "DOM-SHIFT"
++    ],
++    "depends_on": [
++      "SIGNUP-TAKE"
++    ]
++  },
++  "metadata": {
++    "notes": "Built with the signup unit, because taken and the waiting list are needed. Applies to past shifts too."
++  }
++}
+diff --git a/specgraph/nodes/behaviors/SHIFTS-LIST.json b/specgraph/nodes/behaviors/SHIFTS-LIST.json
+new file mode 100644
+index 0000000..85778dd
+--- /dev/null
++++ b/specgraph/nodes/behaviors/SHIFTS-LIST.json
+@@ -0,0 +1,27 @@
++{
++  "$schema": "https://ursus.invalid/schemas/node.schema.json",
++  "id": "SHIFTS-LIST",
++  "type": "behavior",
++  "title": "List shifts",
++  "expectation": "When anyone signed in requests GET /shifts, shifts (past ones too) are listed earliest starts_at first, ties by id; optional `from` keeps those with starts_at >= from and `to` those with starts_at < to.",
++  "verification": [
++    {
++      "command": "uv run pytest tests/test_shifts_list.py",
++      "asserts": [
++        "ordered by start",
++        "from is inclusive and to is exclusive, each usable alone",
++        "an unparseable from or to is 422 invalid",
++        "volunteers can list",
++        "no token is 401"
++      ]
++    }
++  ],
++  "links": {
++    "implements": [
++      "DOM-SHIFT"
++    ],
++    "depends_on": [
++      "SHIFTS-PLAN"
++    ]
++  }
++}
+diff --git a/specgraph/nodes/behaviors/SHIFTS-PLAN.json b/specgraph/nodes/behaviors/SHIFTS-PLAN.json
+new file mode 100644
+index 0000000..fca1170
+--- /dev/null
++++ b/specgraph/nodes/behaviors/SHIFTS-PLAN.json
+@@ -0,0 +1,26 @@
++{
++  "$schema": "https://ursus.invalid/schemas/node.schema.json",
++  "id": "SHIFTS-PLAN",
++  "type": "behavior",
++  "title": "Plan a shift",
++  "expectation": "When a coordinator sends POST /shifts with title, starts_at, ends_at and places, the shift is created and answered 201. A start in the past is accepted.",
++  "verification": [
++    {
++      "command": "uv run pytest tests/test_shifts_plan.py",
++      "asserts": [
++        "201 with id and taken 0, waiting 0",
++        "an invalid duration or places is 422 invalid",
++        "a past start is accepted",
++        "a volunteer is answered 403"
++      ]
++    }
++  ],
++  "links": {
++    "implements": [
++      "DOM-SHIFT"
++    ],
++    "depends_on": [
++      "FND-APP"
++    ]
++  }
++}
+diff --git a/specgraph/nodes/behaviors/SIGNUP-DROP.json b/specgraph/nodes/behaviors/SIGNUP-DROP.json
+new file mode 100644
+index 0000000..129428d
+--- /dev/null
++++ b/specgraph/nodes/behaviors/SIGNUP-DROP.json
+@@ -0,0 +1,25 @@
++{
++  "$schema": "https://ursus.invalid/schemas/node.schema.json",
++  "id": "SIGNUP-DROP",
++  "type": "behavior",
++  "title": "Drop out of a shift",
++  "expectation": "When a person sends DELETE /shifts/{id}/signup, their own place or waiting entry is removed and answered 204; a confirmed place can only be given up this way until 24 hours before the start.",
++  "verification": [
++    {
++      "command": "uv run pytest tests/test_signup_drop.py",
++      "asserts": [
++        "a confirmed place given up more than 24 hours before the start is 204 and gone",
++        "no signup on that shift is 404 not_found, an unknown shift too",
++        "the environment token is 403"
++      ]
++    }
++  ],
++  "links": {
++    "implements": [
++      "DOM-SIGNUP"
++    ],
++    "depends_on": [
++      "SIGNUP-TAKE"
++    ]
++  }
++}
+diff --git a/specgraph/nodes/behaviors/SIGNUP-REMOVE.json b/specgraph/nodes/behaviors/SIGNUP-REMOVE.json
+new file mode 100644
+index 0000000..65353d3
+--- /dev/null
++++ b/specgraph/nodes/behaviors/SIGNUP-REMOVE.json
+@@ -0,0 +1,29 @@
++{
++  "$schema": "https://ursus.invalid/schemas/node.schema.json",
++  "id": "SIGNUP-REMOVE",
++  "type": "behavior",
++  "title": "Coordinator takes someone off a shift",
++  "expectation": "When a coordinator sends DELETE /shifts/{id}/signup/{person_id}, that person's place or waiting entry is removed and answered 204, at any time, also after the shift has started or ended.",
++  "verification": [
++    {
++      "command": "uv run pytest tests/test_signup_remove.py",
++      "asserts": [
++        "works less than 24 hours before the start and after the start",
++        "a volunteer is 403, also for their own person_id",
++        "no signup of that person on the shift, or an unknown shift or person, is 404",
++        "the environment token can do it"
++      ]
++    }
++  ],
++  "links": {
++    "implements": [
++      "DOM-SIGNUP"
++    ],
++    "depends_on": [
++      "SIGNUP-TAKE"
++    ]
++  },
++  "metadata": {
++    "notes": "Decided by the spec author: removal after the start is how a no-show is corrected, so that GET /hours counts only people who were there."
++  }
++}
+diff --git a/specgraph/nodes/behaviors/SIGNUP-TAKE.json b/specgraph/nodes/behaviors/SIGNUP-TAKE.json
+new file mode 100644
+index 0000000..d5d9597
+--- /dev/null
++++ b/specgraph/nodes/behaviors/SIGNUP-TAKE.json
+@@ -0,0 +1,39 @@
++{
++  "$schema": "https://ursus.invalid/schemas/node.schema.json",
++  "id": "SIGNUP-TAKE",
++  "type": "behavior",
++  "title": "Sign up for a shift",
++  "expectation": "When a person sends POST /shifts/{id}/signup, they get a place if one is free (201, {id, shift_id, person_id, status: \"confirmed\"}) and otherwise join the end of the waiting list (201, the same with status \"waiting\" and position).",
++  "verification": [
++    {
++      "command": "uv run pytest tests/test_signup_take.py",
++      "asserts": [
++        "free place: 201 confirmed without a position key",
++        "full shift: 201 waiting with position 1, then 2",
++        "a second signup while confirmed or waiting is 409 already_signed_up",
++        "a started shift (starts_at <= now) is 409 started",
++        "overlapping one of the person's confirmed shifts is 409 overlap, also when the shift is full",
++        "waiting entries do not count as overlap: one can wait for overlapping shifts, or take a place overlapping a shift one only waits for",
++        "unknown shift is 404 and the environment token is 403",
++        "concurrent signups for the last place give exactly one confirmed",
++        "a body with a field is 422 invalid, `{}` is accepted"
++      ]
++    }
++  ],
++  "links": {
++    "implements": [
++      "DOM-SIGNUP"
++    ],
++    "depends_on": [
++      "SHIFTS-PLAN",
++      "PEOPLE-ADD"
++    ]
++  },
++  "constraints": [
++    "When several refusals apply, the first of already_signed_up, started, overlap is answered.",
++    "The route takes no body; no body and `{}` are accepted, a body with any field is 422 invalid."
++  ],
++  "metadata": {
++    "notes": "Decided by the spec author: only confirmed places block a signup by overlap; the request's 'passed over' rule presupposes that a waiting person can take an overlapping shift."
++  }
++}
+diff --git a/specgraph/nodes/behaviors/SIGNUP-WHO.json b/specgraph/nodes/behaviors/SIGNUP-WHO.json
+new file mode 100644
+index 0000000..cb38ce6
+--- /dev/null
++++ b/specgraph/nodes/behaviors/SIGNUP-WHO.json
+@@ -0,0 +1,26 @@
++{
++  "$schema": "https://ursus.invalid/schemas/node.schema.json",
++  "id": "SIGNUP-WHO",
++  "type": "behavior",
++  "title": "See who is on a shift",
++  "expectation": "When anyone signed in requests GET /shifts/{id}/people, the answer is {confirmed: [{person_id, name}], waiting: [{person_id, name}]}, each in order.",
++  "verification": [
++    {
++      "command": "uv run pytest tests/test_signup_who.py",
++      "asserts": [
++        "confirmed in the order places were obtained, waiting in queue order",
++        "entries carry only person_id and name",
++        "volunteers can read it",
++        "unknown shift is 404"
++      ]
++    }
++  ],
++  "links": {
++    "implements": [
++      "DOM-SIGNUP"
++    ],
++    "depends_on": [
++      "SIGNUP-TAKE"
++    ]
++  }
++}
+diff --git a/specgraph/nodes/behaviors/SWAPS-ACCEPT.json b/specgraph/nodes/behaviors/SWAPS-ACCEPT.json
+new file mode 100644
+index 0000000..e69e451
+--- /dev/null
++++ b/specgraph/nodes/behaviors/SWAPS-ACCEPT.json
+@@ -0,0 +1,34 @@
++{
++  "$schema": "https://ursus.invalid/schemas/node.schema.json",
++  "id": "SWAPS-ACCEPT",
++  "type": "behavior",
++  "title": "Accept a swap",
++  "expectation": "When the addressee sends POST /swaps/{id}/accept, the two confirmed places change hands in one step and the proposal is answered 200 with status accepted.",
++  "verification": [
++    {
++      "command": "uv run pytest tests/test_swaps_accept.py",
++      "asserts": [
++        "each of the two is confirmed in the other's shift and no longer in their own; taken counts are unchanged",
++        "a waiting entry of either on the shift they receive is removed",
++        "nobody else in either queue is promoted into the exchanged places",
++        "a passed-over waiting person whose overlap the swap ended is promoted into a free place",
++        "a void or already answered proposal is 409 swap_void",
++        "a started shift is 409 started",
++        "an overlap or double signup that arose since the proposal is 409 overlap or already_signed_up and changes nothing",
++        "anyone but the addressee, coordinators and the proposer included, is 403; an unknown id is 404"
++      ]
++    }
++  ],
++  "links": {
++    "implements": [
++      "DOM-SWAP",
++      "DOM-SIGNUP"
++    ],
++    "depends_on": [
++      "SWAPS-PROPOSE"
++    ]
++  },
++  "constraints": [
++    "When several refusals apply, the first of swap_void, started, already_signed_up, overlap is answered."
++  ]
++}
+diff --git a/specgraph/nodes/behaviors/SWAPS-DECLINE.json b/specgraph/nodes/behaviors/SWAPS-DECLINE.json
+new file mode 100644
+index 0000000..fb1beb7
+--- /dev/null
++++ b/specgraph/nodes/behaviors/SWAPS-DECLINE.json
+@@ -0,0 +1,25 @@
++{
++  "$schema": "https://ursus.invalid/schemas/node.schema.json",
++  "id": "SWAPS-DECLINE",
++  "type": "behavior",
++  "title": "Decline a swap",
++  "expectation": "When the addressee sends POST /swaps/{id}/decline on an open, non-void proposal, it is answered 200 with status declined and no places change.",
++  "verification": [
++    {
++      "command": "uv run pytest tests/test_swaps_decline.py",
++      "asserts": [
++        "places unchanged and the proposal leaves GET /swaps",
++        "a void or already answered proposal is 409 swap_void",
++        "anyone but the addressee is 403, an unknown id is 404"
++      ]
++    }
++  ],
++  "links": {
++    "implements": [
++      "DOM-SWAP"
++    ],
++    "depends_on": [
++      "SWAPS-PROPOSE"
++    ]
++  }
++}
+diff --git a/specgraph/nodes/behaviors/SWAPS-INBOX.json b/specgraph/nodes/behaviors/SWAPS-INBOX.json
+new file mode 100644
+index 0000000..031b9c0
+--- /dev/null
++++ b/specgraph/nodes/behaviors/SWAPS-INBOX.json
+@@ -0,0 +1,25 @@
++{
++  "$schema": "https://ursus.invalid/schemas/node.schema.json",
++  "id": "SWAPS-INBOX",
++  "type": "behavior",
++  "title": "See proposals made to me",
++  "expectation": "When a person requests GET /swaps, the open proposals addressed to them that are not void and whose two shifts have not started are listed, oldest first.",
++  "verification": [
++    {
++      "command": "uv run pytest tests/test_swaps_inbox.py",
++      "asserts": [
++        "the addressee sees the proposal, the proposer and third parties do not",
++        "accepted, declined, void and started proposals are not listed",
++        "the environment token is 403"
++      ]
++    }
++  ],
++  "links": {
++    "implements": [
++      "DOM-SWAP"
++    ],
++    "depends_on": [
++      "SWAPS-PROPOSE"
++    ]
++  }
++}
+diff --git a/specgraph/nodes/behaviors/SWAPS-PROPOSE.json b/specgraph/nodes/behaviors/SWAPS-PROPOSE.json
+new file mode 100644
+index 0000000..52613da
+--- /dev/null
++++ b/specgraph/nodes/behaviors/SWAPS-PROPOSE.json
+@@ -0,0 +1,34 @@
++{
++  "$schema": "https://ursus.invalid/schemas/node.schema.json",
++  "id": "SWAPS-PROPOSE",
++  "type": "behavior",
++  "title": "Propose a swap",
++  "expectation": "When a person sends POST /swaps with shift_id (their own), person_id and their_shift_id, an open proposal is created and answered 201, changing no places.",
++  "verification": [
++    {
++      "command": "uv run pytest tests/test_swaps_propose.py",
++      "asserts": [
++        "201 with id, proposer_id the caller and status open; places unchanged",
++        "the same shift twice or oneself as person_id is 422 invalid",
++        "an unknown shift or person is 404",
++        "either of the two lacking a confirmed place (waiting does not count) is 409 swap_void",
++        "a started shift is 409 started",
++        "a swap that would put one of them into a shift twice is 409 already_signed_up",
++        "a swap that would leave either with overlapping shifts is 409 overlap",
++        "shifts that overlap only each other can be swapped",
++        "the environment token is 403"
++      ]
++    }
++  ],
++  "links": {
++    "implements": [
++      "DOM-SWAP"
++    ],
++    "depends_on": [
++      "SIGNUP-TAKE"
++    ]
++  },
++  "constraints": [
++    "When several refusals apply, the first of swap_void, started, already_signed_up, overlap is answered."
++  ]
++}
+diff --git a/specgraph/nodes/decisions/DEC-API.json b/specgraph/nodes/decisions/DEC-API.json
+new file mode 100644
+index 0000000..ba87f6a
+--- /dev/null
++++ b/specgraph/nodes/decisions/DEC-API.json
+@@ -0,0 +1,23 @@
++{
++  "$schema": "https://ursus.invalid/schemas/node.schema.json",
++  "id": "DEC-API",
++  "type": "decision",
++  "title": "Wire format conventions",
++  "statement": "Ids are opaque non-empty strings. Request and success bodies are JSON with snake_case keys (except the calendar feed and the digest, which are text). Unknown fields in a request body are invalid; values are not coerced (\"3\" is not a number). Lists are answered as a bare JSON array. Creating answers 201 with the object including `id`; reading and changing answer 200; removing a signup answers 204 without a body. Times are sent as `YYYY-MM-DDTHH:MM:SSZ`; input must end in `Z` (offsets and zone-less times are invalid) and may carry fractional seconds, which are dropped. Person names and shift titles are trimmed, 1 to 200 characters, without control characters (so no line breaks). U+2028 and U+2029 count as line breaks. A lone surrogate code point in a name, title or email is invalid.",
++  "category": "interface",
++  "verification": [
++    {
++      "command": "uv run pytest tests/test_dec_api.py",
++      "asserts": [
++        "a time with an offset or without a zone is 422 invalid, a time with fractional seconds is accepted and returned without them",
++        "a number sent as a string is 422 invalid",
++        "ids in responses are strings",
++        "a name or title that is blank or contains a line break is 422 invalid",
++        "U+2028 and a lone surrogate in a name or title are 422 invalid"
++      ]
++    }
++  ],
++  "metadata": {
++    "rationale": "Units are built by different developers and must produce the same shapes. String ids make any unknown id a 404 instead of a type error."
++  }
++}
+diff --git a/specgraph/nodes/decisions/DEC-AUTH.json b/specgraph/nodes/decisions/DEC-AUTH.json
+new file mode 100644
+index 0000000..ebbd0fb
+--- /dev/null
++++ b/specgraph/nodes/decisions/DEC-AUTH.json
+@@ -0,0 +1,28 @@
++{
++  "$schema": "https://ursus.invalid/schemas/node.schema.json",
++  "id": "DEC-AUTH",
++  "type": "decision",
++  "title": "Tokens and who the environment token is",
++  "statement": "Every route except the calendar feed (and the API documentation pages) requires `Authorization: Bearer <token>`; a missing, malformed, unknown or deactivated token is 401. Person tokens are random (secrets.token_urlsafe(32)) and only their SHA-256 hash is stored. The token in SHIFTBOOK_TOKEN is compared in constant time, always works and has the coordinator role, but is not a person: it has no id, is not stored, does not appear in GET /people or /hours, and gets 403 forbidden on everything that needs one's own person (signing up, dropping one's own signup, swaps, /me/calendar). A coordinator who wants to take shifts adds themself with POST /people.",
++  "category": "architecture",
++  "verification": [
++    {
++      "command": "uv run pytest tests/test_dec_auth.py",
++      "asserts": [
++        "no token, a wrong token and a non-Bearer header are 401 unauthorized",
++        "the environment token works as coordinator on a fresh database",
++        "the plain token is not stored in the database file",
++        "GET /people on a fresh database is an empty list"
++      ]
++    }
++  ],
++  "metadata": {
++    "rationale": "The request gives the token no name or email, so it cannot be a person without inventing data that would also occupy an email address.",
++    "rejected_alternatives": [
++      {
++        "title": "Seed a person row for the environment token",
++        "reason": "Needs an invented name and email and could be deactivated although the token must always work."
++      }
++    ]
++  }
++}
+diff --git a/specgraph/nodes/decisions/DEC-CLOCK.json b/specgraph/nodes/decisions/DEC-CLOCK.json
+new file mode 100644
+index 0000000..e3415b8
+--- /dev/null
++++ b/specgraph/nodes/decisions/DEC-CLOCK.json
+@@ -0,0 +1,20 @@
++{
++  "$schema": "https://ursus.invalid/schemas/node.schema.json",
++  "id": "DEC-CLOCK",
++  "type": "decision",
++  "title": "One replaceable clock",
++  "statement": "Every use of the current time goes through `shiftbook.clock.now()`, which returns a timezone-aware UTC datetime; code calls it as `clock.now()` through the module (and SQL never uses its own 'now'), so tests replace it with monkeypatch. Boundaries used everywhere: a shift has started when starts_at <= now, and is over when ends_at <= now.",
++  "category": "pattern",
++  "verification": [
++    {
++      "command": "uv run pytest tests/test_dec_clock.py",
++      "asserts": [
++        "replacing shiftbook.clock.now changes what the service regards as now",
++        "the function returns an aware UTC datetime by default"
++      ]
++    }
++  ],
++  "metadata": {
++    "rationale": "Start, 24-hour, hours and digest rules are only testable with a controllable time, and all units must agree on the boundary instants."
++  }
++}
+diff --git a/specgraph/nodes/decisions/DEC-DROPOUT.json b/specgraph/nodes/decisions/DEC-DROPOUT.json
+new file mode 100644
+index 0000000..a960c3a
+--- /dev/null
++++ b/specgraph/nodes/decisions/DEC-DROPOUT.json
+@@ -0,0 +1,39 @@
++{
++  "$schema": "https://ursus.invalid/schemas/node.schema.json",
++  "id": "DEC-DROPOUT",
++  "type": "decision",
++  "title": "'Can always drop out' versus the last 24 hours",
++  "statement": "For DELETE /shifts/{id}/signup: a waiting entry can be left at any time, even after the start. A confirmed place: when now < starts_at - 24h it is removed; when starts_at - 24h <= now < starts_at the answer is 409 too_late; when the shift has started it is 409 started. This is the same for coordinators on their own signup (they can use DELETE /shifts/{id}/signup/{person_id} with their own id). Someone promoted from the waiting list inside the last 24 hours is bound the same way. The too_late message says that a coordinator can take them off.",
++  "category": "pattern",
++  "verification": [
++    {
++      "command": "uv run pytest tests/test_dec_dropout.py",
++      "asserts": [
++        "exactly 24 hours before the start is 409 too_late, one second earlier succeeds",
++        "a started shift gives 409 started for a confirmed place",
++        "a waiting entry can be left inside 24 hours and after the start",
++        "a coordinator's own DELETE .../signup inside 24 hours is 409 too_late",
++        "a person promoted inside 24 hours cannot drop the place themself",
++        "the too_late message mentions a coordinator"
++      ]
++    }
++  ],
++  "metadata": {
++    "rationale": "The request says people can always drop out and also that only a coordinator may take someone off in the last 24 hours. Reading: nobody is ever held to volunteering (a coordinator releases them on request), while self-service ends where the kitchen must rely on the shift. A waiting entry is relied on by nobody.",
++    "rejected_alternatives": [
++      {
++        "title": "Allow self drop-out at any time",
++        "reason": "Makes the 24-hour rule meaningless."
++      },
++      {
++        "title": "Also lock the waiting list for 24 hours",
++        "reason": "Keeps people in a queue against their will and protects nothing."
++      }
++    ]
++  },
++  "links": {
++    "constrains": [
++      "SIGNUP-DROP"
++    ]
++  }
++}
+diff --git a/specgraph/nodes/decisions/DEC-ERRORS.json b/specgraph/nodes/decisions/DEC-ERRORS.json
+new file mode 100644
+index 0000000..bd01d89
+--- /dev/null
++++ b/specgraph/nodes/decisions/DEC-ERRORS.json
+@@ -0,0 +1,23 @@
++{
++  "$schema": "https://ursus.invalid/schemas/node.schema.json",
++  "id": "DEC-ERRORS",
++  "type": "decision",
++  "title": "One error shape for every failure",
++  "statement": "Every response with status 400 or higher has the JSON body {\"error\": {\"code\": \"...\", \"message\": \"...\"}} and nothing else. Codes and statuses: unauthorized 401, forbidden 403, not_found 404, invalid 422; with status 409: email_taken, already_signed_up, overlap, started, too_late, too_few_places, swap_void. Request validation failures of any kind (malformed JSON, missing or unknown field, wrong type, bad query parameter) are 422 invalid. An unknown path, an unknown id and a method a path does not support are all 404 not_found (never 405). An unexpected server error is 500 with code `internal` and reveals no internals. The message is an English sentence saying what was wrong and never contains a token. Checks happen in this order: authentication (401), role (403), request validity (422), existence (404), state conflicts (409); only a body that is not parseable JSON may be answered 422 before authentication.",
++  "category": "interface",
++  "verification": [
++    {
++      "command": "uv run pytest tests/test_dec_errors.py",
++      "asserts": [
++        "malformed JSON, a missing field and an unknown field give 422 invalid in the common shape",
++        "an unknown path and an unsupported method give 404 not_found in the common shape",
++        "an unhandled exception gives 500 with code internal in the common shape",
++        "a missing token is 401 unauthorized, not 403",
++        "a volunteer sending an invalid body to a coordinator route gets 403"
++      ]
++    }
++  ],
++  "metadata": {
++    "rationale": "The request demands one shape for every error; FastAPI's defaults (detail lists, 403 for a missing bearer token, 405, plain-text 500) all break it. `internal` and the 405 mapping are additions because the request lists no code for them."
++  }
++}
+diff --git a/specgraph/nodes/decisions/DEC-NEWCOMERS.json b/specgraph/nodes/decisions/DEC-NEWCOMERS.json
+new file mode 100644
+index 0000000..5daa7b2
+--- /dev/null
++++ b/specgraph/nodes/decisions/DEC-NEWCOMERS.json
+@@ -0,0 +1,26 @@
++{
++  "$schema": "https://ursus.invalid/schemas/node.schema.json",
++  "id": "DEC-NEWCOMERS",
++  "type": "decision",
++  "title": "What 'new people shouldn't feel lost' means",
++  "statement": "No onboarding feature is built. The requirement is met by FastAPI's interactive documentation staying reachable without a token at /docs (with /openapi.json), every route there having a one-sentence plain-English summary, and by error messages that say what to do about the problem where something can be done (e.g. that a coordinator must remove them in the last 24 hours).",
++  "category": "interface",
++  "verification": [
++    {
++      "command": "uv run pytest tests/test_dec_newcomers.py",
++      "asserts": [
++        "/docs and /openapi.json answer 200 without a token",
++        "every route in /openapi.json has a non-empty summary that is not the default derived from the function name"
++      ]
++    }
++  ],
++  "metadata": {
++    "rationale": "The sentence names no observable behaviour and nobody can be asked; this is the smallest reading that helps a newcomer without inventing endpoints.",
++    "rejected_alternatives": [
++      {
++        "title": "Welcome endpoint or welcome e-mail",
++        "reason": "Invents an interface or mail delivery the request never mentions."
++      }
++    ]
++  }
++}
+diff --git a/specgraph/nodes/decisions/DEC-RELIABLE.json b/specgraph/nodes/decisions/DEC-RELIABLE.json
+new file mode 100644
+index 0000000..7528c37
+--- /dev/null
++++ b/specgraph/nodes/decisions/DEC-RELIABLE.json
+@@ -0,0 +1,34 @@
++{
++  "$schema": "https://ursus.invalid/schemas/node.schema.json",
++  "id": "DEC-RELIABLE",
++  "type": "decision",
++  "title": "Seeing whom the kitchen can count on",
++  "statement": "The request's wish to see whom the kitchen can count on is met by the hours report: GET /hours is ordered by hours, most first, then name ignoring case, then id. No score, attendance marking or drop-out statistics are built.",
++  "category": "interface",
++  "verification": [
++    {
++      "command": "uv run pytest tests/test_dec_reliable.py",
++      "asserts": [
++        "the person with most hours is first, ties by name ignoring case"
++      ]
++    }
++  ],
++  "metadata": {
++    "rationale": "The wish names no measure; worked hours are the one measure the request defines, and ordering by them makes the reliable people the top of the list without judging anyone by invented data.",
++    "rejected_alternatives": [
++      {
++        "title": "Reliability score from late drop-outs",
++        "reason": "Only coordinators can cause late removals, often for good reasons, so the score would mislead."
++      },
++      {
++        "title": "Attendance confirmation",
++        "reason": "Adds routes and duties the request never mentions."
++      }
++    ]
++  },
++  "links": {
++    "constrains": [
++      "HOURS-MONTH"
++    ]
++  }
++}
+diff --git a/specgraph/nodes/decisions/DEC-STORE.json b/specgraph/nodes/decisions/DEC-STORE.json
+new file mode 100644
+index 0000000..f5f8237
+--- /dev/null
++++ b/specgraph/nodes/decisions/DEC-STORE.json
+@@ -0,0 +1,27 @@
++{
++  "$schema": "https://ursus.invalid/schemas/node.schema.json",
++  "id": "DEC-STORE",
++  "type": "decision",
++  "title": "SQLite access with serialised writes",
++  "statement": "All state is in the one SQLite file; nothing that must survive a restart is kept in memory. Every request that changes data runs in one transaction opened with BEGIN IMMEDIATE, so the checks (free places, overlap, unique email) and the writes are atomic, including any waiting-list promotion the change causes. A request that fails changes nothing. Concurrent requests wait for the lock (busy timeout of at least 5 seconds) instead of failing.",
++  "category": "architecture",
++  "verification": [
++    {
++      "command": "uv run pytest tests/test_dec_store.py",
++      "asserts": [
++        "concurrent creation of the same email yields exactly one 201 and otherwise 409 email_taken, never a 500",
++        "a request answered with an error leaves the data unchanged"
++      ]
++    }
++  ],
++  "metadata": {
++    "rationale": "Two people signing up for the last place at once must not both get it.",
++    "rejected_alternatives": [
++      {
++        "title": "Check, then insert in separate transactions",
++        "reason": "Allows overbooking under concurrent requests."
++      }
++    ],
++    "notes": "The last-place race is proven by the signup behavior's own test, once signups exist."
++  }
++}
+diff --git a/specgraph/nodes/domains/DOM-PERSON.json b/specgraph/nodes/domains/DOM-PERSON.json
+new file mode 100644
+index 0000000..de2a8ab
+--- /dev/null
++++ b/specgraph/nodes/domains/DOM-PERSON.json
+@@ -0,0 +1,23 @@
++{
++  "$schema": "https://ursus.invalid/schemas/node.schema.json",
++  "id": "DOM-PERSON",
++  "type": "domain",
++  "title": "Person",
++  "statement": "A person has id, name, email, role (`volunteer` or `coordinator`) and active (boolean). The API shows a person as {id, name, email, role, active}; the token appears only in the answer that creates the person. Email is trimmed, at most 254 characters, with exactly one `@` that has text on both sides; it is stored as given (trimmed) and unique by its Unicode casefold among all people, deactivated ones included. People are never deleted. Coordinators can do everything a volunteer can (sign up, swap, calendar) plus the coordinator routes.",
++  "verification": [
++    {
++      "command": "uv run pytest tests/test_dom_person.py",
++      "asserts": [
++        "a person is shown with exactly id, name, email, role, active",
++        "emails differing only in case, including non-ASCII letters, collide",
++        "an email without exactly one @ with text on both sides is 422 invalid",
++        "a coordinator person passes routes a volunteer may use"
++      ]
++    }
++  ],
++  "links": {
++    "constrains": [
++      "HOURS-MONTH"
++    ]
++  }
++}
+diff --git a/specgraph/nodes/domains/DOM-SHIFT.json b/specgraph/nodes/domains/DOM-SHIFT.json
+new file mode 100644
+index 0000000..78ca6da
+--- /dev/null
++++ b/specgraph/nodes/domains/DOM-SHIFT.json
+@@ -0,0 +1,26 @@
++{
++  "$schema": "https://ursus.invalid/schemas/node.schema.json",
++  "id": "DOM-SHIFT",
++  "type": "domain",
++  "title": "Shift",
++  "statement": "A shift has id, title, starts_at, ends_at and places. ends_at is after starts_at and at most 12 hours later (exactly 12 hours is allowed); places is an integer from 1 to 1000. The API shows a shift as {id, title, starts_at, ends_at, places, taken, waiting}: `taken` is the number of confirmed places, `waiting` the number of people on its waiting list. taken never exceeds places. Shifts cannot be deleted and their times never change.",
++  "verification": [
++    {
++      "command": "uv run pytest tests/test_dom_shift.py",
++      "asserts": [
++        "a shift is shown with exactly these fields",
++        "exactly 12 hours is accepted, a second more is 422 invalid",
++        "ends_at not after starts_at is 422 invalid",
++        "places 0 and above 1000 are 422 invalid"
++      ]
++    }
++  ],
++  "links": {
++    "constrains": [
++      "SIGNUP",
++      "DIGEST-WEEK",
++      "HOURS-MONTH",
++      "CALENDAR-FEED"
++    ]
++  }
++}
+diff --git a/specgraph/nodes/domains/DOM-SIGNUP.json b/specgraph/nodes/domains/DOM-SIGNUP.json
+new file mode 100644
+index 0000000..8de71f5
+--- /dev/null
++++ b/specgraph/nodes/domains/DOM-SIGNUP.json
+@@ -0,0 +1,26 @@
++{
++  "$schema": "https://ursus.invalid/schemas/node.schema.json",
++  "id": "DOM-SIGNUP",
++  "type": "domain",
++  "title": "Signup: place or waiting entry",
++  "statement": "A signup links one person and one shift and is either `confirmed` (holds a place) or `waiting` (in the shift's queue); a person has at most one signup per shift. The queue is ordered by the time of joining; a waiting person's `position` is 1 plus the number of waiting entries ahead of them, so positions close up when someone leaves. Confirmed people are ordered by the time they got the place. Two shifts overlap when each starts before the other ends; back to back (one ends exactly when the next starts) is not an overlap. Every signup has an identity of its own: when it is removed and the person signs up again, it is a new signup.",
++  "verification": [
++    {
++      "command": "uv run pytest tests/test_dom_signup.py",
++      "asserts": [
++        "back-to-back shifts can both be confirmed",
++        "shifts sharing even one second overlap",
++        "positions close up after someone ahead leaves the queue"
++      ]
++    }
++  ],
++  "links": {
++    "constrains": [
++      "PEOPLE-DEACT",
++      "SHIFTS-CHANGE",
++      "HOURS-MONTH",
++      "CALENDAR-FEED",
++      "DIGEST-WEEK"
++    ]
++  }
++}
+diff --git a/specgraph/nodes/domains/DOM-SWAP.json b/specgraph/nodes/domains/DOM-SWAP.json
+new file mode 100644
+index 0000000..146f255
+--- /dev/null
++++ b/specgraph/nodes/domains/DOM-SWAP.json
+@@ -0,0 +1,20 @@
++{
++  "$schema": "https://ursus.invalid/schemas/node.schema.json",
++  "id": "DOM-SWAP",
++  "type": "domain",
++  "title": "Swap proposal",
++  "statement": "A swap proposal exchanges the proposer's confirmed place in `shift_id` for the confirmed place of `person_id` in `their_shift_id`. It is shown as {id, proposer_id, shift_id, person_id, their_shift_id, status} with status `open`, `accepted` or `declined`. It is bound to the two signups it was made for: once either is removed for any reason (drop-out, removal, deactivation, another swap) the proposal is void for good, even if the person signs up again. A proposal can be carried out only while open, not void, with both shifts not started, and if afterwards neither of the two has overlapping confirmed shifts or already holds a confirmed place in the shift they receive (a waiting entry there does not count; it is removed by the swap). Proposals reserve nothing: any number may be open for the same place. Swaps are allowed in the last 24 hours before a start, since both places stay filled.",
++  "verification": [
++    {
++      "command": "uv run pytest tests/test_dom_swap.py",
++      "asserts": [
++        "a proposal stays void after the lost place is taken again",
++        "a swap is possible less than 24 hours before the start",
++        "two open proposals for one place: accepting one voids the other"
++      ]
++    }
++  ],
++  "metadata": {
++    "notes": "Decided by the spec author: the 24-hour rule does not apply to swaps; void is permanent."
++  }
++}
+diff --git a/specgraph/nodes/features/CALENDAR.json b/specgraph/nodes/features/CALENDAR.json
+new file mode 100644
+index 0000000..f3eed04
+--- /dev/null
++++ b/specgraph/nodes/features/CALENDAR.json
+@@ -0,0 +1,16 @@
++{
++  "$schema": "https://ursus.invalid/schemas/node.schema.json",
++  "id": "CALENDAR",
++  "type": "feature",
++  "title": "Calendar feed",
++  "description": "Personal iCalendar subscription of one's confirmed shifts.",
++  "links": {
++    "depends_on": [
++      "PLATFORM"
++    ],
++    "contains": [
++      "CALENDAR-URL",
++      "CALENDAR-FEED"
++    ]
++  }
++}
+diff --git a/specgraph/nodes/features/DIGEST.json b/specgraph/nodes/features/DIGEST.json
+new file mode 100644
+index 0000000..2178f99
+--- /dev/null
++++ b/specgraph/nodes/features/DIGEST.json
+@@ -0,0 +1,15 @@
++{
++  "$schema": "https://ursus.invalid/schemas/node.schema.json",
++  "id": "DIGEST",
++  "type": "feature",
++  "title": "Hallway digest",
++  "description": "Plain-text list of shifts in the coming week that still need people.",
++  "links": {
++    "depends_on": [
++      "PLATFORM"
++    ],
++    "contains": [
++      "DIGEST-WEEK"
++    ]
++  }
++}
+diff --git a/specgraph/nodes/features/HOURS.json b/specgraph/nodes/features/HOURS.json
+new file mode 100644
+index 0000000..8c55ca9
+--- /dev/null
++++ b/specgraph/nodes/features/HOURS.json
+@@ -0,0 +1,15 @@
++{
++  "$schema": "https://ursus.invalid/schemas/node.schema.json",
++  "id": "HOURS",
++  "type": "feature",
++  "title": "Worked hours",
++  "description": "Monthly report of hours worked.",
++  "links": {
++    "depends_on": [
++      "PLATFORM"
++    ],
++    "contains": [
++      "HOURS-MONTH"
++    ]
++  }
++}
+diff --git a/specgraph/nodes/features/PEOPLE.json b/specgraph/nodes/features/PEOPLE.json
+new file mode 100644
+index 0000000..b2fab74
+--- /dev/null
++++ b/specgraph/nodes/features/PEOPLE.json
+@@ -0,0 +1,18 @@
++{
++  "$schema": "https://ursus.invalid/schemas/node.schema.json",
++  "id": "PEOPLE",
++  "type": "feature",
++  "title": "People and access",
++  "description": "Personal tokens, roles, adding, listing and deactivating people.",
++  "links": {
++    "depends_on": [
++      "PLATFORM"
++    ],
++    "contains": [
++      "DOM-PERSON",
++      "PEOPLE-ADD",
++      "PEOPLE-LIST",
++      "PEOPLE-DEACT"
++    ]
++  }
++}
+diff --git a/specgraph/nodes/features/SHIFTS.json b/specgraph/nodes/features/SHIFTS.json
+new file mode 100644
+index 0000000..abcdae8
+--- /dev/null
++++ b/specgraph/nodes/features/SHIFTS.json
+@@ -0,0 +1,18 @@
++{
++  "$schema": "https://ursus.invalid/schemas/node.schema.json",
++  "id": "SHIFTS",
++  "type": "feature",
++  "title": "Shifts",
++  "description": "Coordinators plan shifts; everyone signed in sees them.",
++  "links": {
++    "depends_on": [
++      "PLATFORM"
++    ],
++    "contains": [
++      "DOM-SHIFT",
++      "SHIFTS-PLAN",
++      "SHIFTS-LIST",
++      "SHIFTS-CHANGE"
++    ]
++  }
++}
+diff --git a/specgraph/nodes/features/SIGNUP.json b/specgraph/nodes/features/SIGNUP.json
+new file mode 100644
+index 0000000..02e5b8a
+--- /dev/null
++++ b/specgraph/nodes/features/SIGNUP.json
+@@ -0,0 +1,20 @@
++{
++  "$schema": "https://ursus.invalid/schemas/node.schema.json",
++  "id": "SIGNUP",
++  "type": "feature",
++  "title": "Signing up and waiting list",
++  "description": "Taking and giving up places, the waiting list and automatic promotion.",
++  "links": {
++    "depends_on": [
++      "PLATFORM"
++    ],
++    "contains": [
++      "DOM-SIGNUP",
++      "POL-PROMOTE",
++      "SIGNUP-TAKE",
++      "SIGNUP-WHO",
++      "SIGNUP-DROP",
++      "SIGNUP-REMOVE"
++    ]
++  }
++}
+diff --git a/specgraph/nodes/features/SWAPS.json b/specgraph/nodes/features/SWAPS.json
+new file mode 100644
+index 0000000..2dead3f
+--- /dev/null
++++ b/specgraph/nodes/features/SWAPS.json
+@@ -0,0 +1,19 @@
++{
++  "$schema": "https://ursus.invalid/schemas/node.schema.json",
++  "id": "SWAPS",
++  "type": "feature",
++  "title": "Swapping shifts",
++  "description": "Two people exchange confirmed places by proposal and answer.",
++  "links": {
++    "depends_on": [
++      "PLATFORM"
++    ],
++    "contains": [
++      "DOM-SWAP",
++      "SWAPS-PROPOSE",
++      "SWAPS-INBOX",
++      "SWAPS-ACCEPT",
++      "SWAPS-DECLINE"
++    ]
++  }
++}
+diff --git a/specgraph/nodes/foundations/FND-APP.json b/specgraph/nodes/foundations/FND-APP.json
+new file mode 100644
+index 0000000..65d9014
+--- /dev/null
++++ b/specgraph/nodes/foundations/FND-APP.json
+@@ -0,0 +1,18 @@
++{
++  "$schema": "https://ursus.invalid/schemas/node.schema.json",
++  "id": "FND-APP",
++  "type": "foundation",
++  "title": "Project scaffolding and test harness",
++  "statement": "The repository is a uv project (pyproject.toml, uv.lock committed) for Python with FastAPI; uvicorn is the server it is run with; pytest, httpx, ruff (lint and format) and mypy (strict type check) are development dependencies. The package `shiftbook` lives at the repository root and `shiftbook.main:app` is the FastAPI application. On startup (FastAPI lifespan, never at import time) the app reads SHIFTBOOK_DB (path of the single SQLite file) and SHIFTBOOK_TOKEN (the first coordinator's token) and creates any missing tables in that file; starting on an existing file keeps its data. Startup fails with an error when either variable is unset or empty. tests/conftest.py provides fixtures for: a started app on a fresh temporary database (`with TestClient(app)`), the coordinator headers for the environment token, a way to create a person and get their headers, and a fake clock that sets the current time.",
++  "verification": [
++    {
++      "command": "uv run pytest tests/test_fnd_app.py",
++      "asserts": [
++        "`shiftbook.main:app` can be imported with neither environment variable set",
++        "startup creates the database file at SHIFTBOOK_DB with the variables as they are at startup, not at import",
++        "a second startup on the same file keeps the stored data",
++        "startup fails when SHIFTBOOK_DB or SHIFTBOOK_TOKEN is unset or empty"
++      ]
++    }
++  ]
++}
+diff --git a/specgraph/nodes/layers/PLATFORM.json b/specgraph/nodes/layers/PLATFORM.json
+new file mode 100644
+index 0000000..aa2c522
+--- /dev/null
++++ b/specgraph/nodes/layers/PLATFORM.json
+@@ -0,0 +1,18 @@
++{
++  "$schema": "https://ursus.invalid/schemas/node.schema.json",
++  "id": "PLATFORM",
++  "type": "layer",
++  "title": "Service platform",
++  "description": "Scaffolding and conventions shared by every feature: app, storage, clock, errors, authentication, wire format.",
++  "links": {
++    "contains": [
++      "FND-APP",
++      "DEC-CLOCK",
++      "DEC-STORE",
++      "DEC-ERRORS",
++      "DEC-API",
++      "DEC-AUTH",
++      "DEC-NEWCOMERS"
++    ]
++  }
++}
+diff --git a/specgraph/nodes/policies/POL-PROMOTE.json b/specgraph/nodes/policies/POL-PROMOTE.json
+new file mode 100644
+index 0000000..9a13301
+--- /dev/null
++++ b/specgraph/nodes/policies/POL-PROMOTE.json
+@@ -0,0 +1,32 @@
++{
++  "$schema": "https://ursus.invalid/schemas/node.schema.json",
++  "id": "POL-PROMOTE",
++  "type": "policy",
++  "title": "Free places go to the waiting list at once",
++  "statement": "After every change (a drop-out, a removal, a deactivation, raising places, an accepted swap, or any change that ends a waiting person's overlap), no shift that has not started has a free place while its queue holds someone whose confirmed shifts do not overlap it. The first such person in queue order becomes confirmed, in the same request and transaction. Someone with an overlapping confirmed shift is passed over and keeps their place in the queue. Shifts are filled in order of starts_at then id, so a person waiting for two overlapping shifts gets the earlier one. Once a shift has started nobody is promoted, although its queue stays listed. Promotion also happens in the last 24 hours before the start.",
++  "severity": "hard",
++  "verification": [
++    {
++      "command": "uv run pytest tests/test_pol_promote.py",
++      "asserts": [
++        "a drop-out, a coordinator removal, a deactivation and raising places each promote the first waiting person without further action",
++        "a waiting person with an overlapping confirmed shift is passed over and keeps their position",
++        "when the overlapping confirmed place is given up, the passed-over person is promoted into a still free place",
++        "with two free waited shifts that overlap, the earlier one is taken",
++        "removing someone from a started shift promotes nobody",
++        "promotion happens less than 24 hours before the start"
++      ]
++    }
++  ],
++  "metadata": {
++    "notes": "Decided by the spec author: the request says a place freed 'for whatever reason' is filled, but nobody can sign up for a started shift, and promoting then would credit hours nobody worked. Also decided: a place left free because everyone waiting was blocked is filled as soon as one of them is no longer blocked."
++  },
++  "links": {
++    "constrains": [
++      "SIGNUP",
++      "PEOPLE-DEACT",
++      "SHIFTS-CHANGE",
++      "SWAPS-ACCEPT"
++    ]
++  }
++}
+diff --git a/tests/__init__.py b/tests/__init__.py
+new file mode 100644
+index 0000000..e69de29
+diff --git a/tests/conftest.py b/tests/conftest.py
+new file mode 100644
+index 0000000..0a517af
+--- /dev/null
++++ b/tests/conftest.py
+@@ -0,0 +1,67 @@
++from collections.abc import Iterator
++from datetime import UTC, datetime, timedelta
++from pathlib import Path
++
++import pytest
++from fastapi.testclient import TestClient
++
++from shiftbook import clock
++from shiftbook.main import app
++from shiftbook.wire import format_time
++from tests.support import ENV_TOKEN, NOW, FakeClock, Person, World
++
++
++@pytest.fixture
++def db_path(tmp_path: Path) -> Path:
++    return tmp_path / "shiftbook.db"
++
++
++@pytest.fixture
++def client(db_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[TestClient]:
++    monkeypatch.setenv("SHIFTBOOK_DB", str(db_path))
++    monkeypatch.setenv("SHIFTBOOK_TOKEN", ENV_TOKEN)
++    with TestClient(app) as started:
++        yield started
++
++
++@pytest.fixture
++def coordinator_headers() -> dict[str, str]:
++    return {"Authorization": f"Bearer {ENV_TOKEN}"}
++
++
++@pytest.fixture
++def fake_clock(monkeypatch: pytest.MonkeyPatch) -> FakeClock:
++    fake = FakeClock(NOW)
++    monkeypatch.setattr(clock, "now", fake)
++    return fake
++
++
++@pytest.fixture
++def world(client: TestClient, coordinator_headers: dict[str, str], fake_clock: FakeClock) -> World:
++    def make_person(name: str = "Ada", role: str = "volunteer") -> Person:
++        response = client.post(
++            "/people",
++            json={"name": name, "email": f"{name}@example.org", "role": role},
++            headers=coordinator_headers,
++        )
++        assert response.status_code == 201, response.text
++        body = response.json()
++        return Person(body["id"], name, {"Authorization": f"Bearer {body['token']}"})
++
++    def make_shift(start: float = 48, hours: float = 2, places: int = 1) -> str:
++        """A shift starting `start` hours after NOW."""
++        starts_at: datetime = NOW.astimezone(UTC) + timedelta(hours=start)
++        response = client.post(
++            "/shifts",
++            json={
++                "title": "Soup",
++                "starts_at": format_time(starts_at),
++                "ends_at": format_time(starts_at + timedelta(hours=hours)),
++                "places": places,
++            },
++            headers=coordinator_headers,
++        )
++        assert response.status_code == 201, response.text
++        return str(response.json()["id"])
++
++    return World(client, coordinator_headers, fake_clock, make_person, make_shift)
+diff --git a/tests/support.py b/tests/support.py
+new file mode 100644
+index 0000000..fa1dbbf
+--- /dev/null
++++ b/tests/support.py
+@@ -0,0 +1,76 @@
++"""Helpers shared by the tests."""
++
++from collections.abc import Callable
++from dataclasses import dataclass
++from datetime import UTC, datetime
++from typing import Any, cast
++
++import httpx
++from fastapi.testclient import TestClient
++
++ENV_TOKEN = "env-token-for-tests"
++NOW = datetime(2030, 1, 10, 12, 0, 0, tzinfo=UTC)
++
++
++class FakeClock:
++    def __init__(self, time: datetime) -> None:
++        self.time = time
++
++    def __call__(self) -> datetime:
++        return self.time
++
++
++@dataclass
++class Person:
++    id: str
++    name: str
++    headers: dict[str, str]
++
++
++@dataclass
++class World:
++    client: TestClient
++    admin: dict[str, str]
++    clock: FakeClock
++    person: Callable[..., Person]
++    shift: Callable[..., str]
++
++    def take(self, shift: str, who: Person) -> httpx.Response:
++        return cast(
++            httpx.Response, self.client.post(f"/shifts/{shift}/signup", headers=who.headers)
++        )
++
++    def drop(self, shift: str, who: Person) -> httpx.Response:
++        return cast(
++            httpx.Response, self.client.delete(f"/shifts/{shift}/signup", headers=who.headers)
++        )
++
++    def remove(self, shift: str, person_id: str) -> httpx.Response:
++        return cast(
++            httpx.Response,
++            self.client.delete(f"/shifts/{shift}/signup/{person_id}", headers=self.admin),
++        )
++
++    def on(self, shift: str) -> tuple[list[str], list[str]]:
++        """Names of the confirmed and of the waiting."""
++        response = self.client.get(f"/shifts/{shift}/people", headers=self.admin)
++        assert response.status_code == 200, response.text
++        body = response.json()
++        return (
++            [entry["name"] for entry in body["confirmed"]],
++            [entry["name"] for entry in body["waiting"]],
++        )
++
++
++def assert_error(response: httpx.Response, status: int, code: str) -> str:
++    """The common error shape; returns the message."""
++    body: dict[str, Any] = response.json()
++    assert (response.status_code, set(body), set(body["error"])) == (
++        status,
++        {"error"},
++        {"code", "message"},
++    ), response.text
++    assert body["error"]["code"] == code, response.text
++    message = body["error"]["message"]
++    assert isinstance(message, str) and message
++    return message
+diff --git a/tests/test_dec_api.py b/tests/test_dec_api.py
+new file mode 100644
+index 0000000..8785941
+--- /dev/null
++++ b/tests/test_dec_api.py
+@@ -0,0 +1,86 @@
++from typing import Any
++
++import pytest
++from fastapi.testclient import TestClient
++
++from tests.support import World, assert_error
++
++SHIFT = {
++    "title": "Soup",
++    "starts_at": "2030-01-20T10:00:00Z",
++    "ends_at": "2030-01-20T12:00:00Z",
++    "places": 2,
++}
++
++
++def post(client: TestClient, headers: dict[str, str], **changes: Any) -> Any:
++    return client.post("/shifts", json=SHIFT | changes, headers=headers)
++
++
++@pytest.mark.parametrize(
++    "value",
++    [
++        "2030-01-20T10:00:00+00:00",
++        "2030-01-20T10:00:00",
++        "2030-01-20T10:00:00z",
++        "2030-01-20 10:00:00Z",
++        "2030-02-30T10:00:00Z",
++        1900000000,
++    ],
++)
++def test_bad_time(client: TestClient, coordinator_headers: dict[str, str], value: object) -> None:
++    assert_error(post(client, coordinator_headers, starts_at=value), 422, "invalid")
++
++
++def test_fraction_is_dropped(client: TestClient, coordinator_headers: dict[str, str]) -> None:
++    response = post(client, coordinator_headers, starts_at="2030-01-20T10:00:00.987Z")
++    assert response.json()["starts_at"] == "2030-01-20T10:00:00Z"
++
++
++def test_early_years_keep_four_digits(
++    client: TestClient, coordinator_headers: dict[str, str]
++) -> None:
++    response = post(
++        client,
++        coordinator_headers,
++        starts_at="0999-01-01T10:00:00Z",
++        ends_at="0999-01-01T11:00:00Z",
++    )
++    assert response.json()["starts_at"] == "0999-01-01T10:00:00Z"
++
++
++@pytest.mark.parametrize("places", ["3", 3.0, True])
++def test_no_coercion(
++    client: TestClient, coordinator_headers: dict[str, str], places: object
++) -> None:
++    assert_error(post(client, coordinator_headers, places=places), 422, "invalid")
++
++
++def test_ids_are_strings(world: World) -> None:
++    shift, ada = world.shift(), world.person()
++    body = world.take(shift, ada).json()
++    for value in (shift, ada.id, body["id"], body["shift_id"], body["person_id"]):
++        assert isinstance(value, str) and value
++
++
++@pytest.mark.parametrize("text", ["", "   ", "a\nb", "a\u2028b", "a\x00b", "x" * 201, "a\ud800b"])
++def test_bad_name_or_title(
++    client: TestClient, coordinator_headers: dict[str, str], text: str
++) -> None:
++    import json
++
++    headers = coordinator_headers | {"Content-Type": "application/json"}
++    person = {"name": text, "email": "a@example.org", "role": "volunteer"}
++    for path, body in [("/people", person), ("/shifts", SHIFT | {"title": text})]:
++        # json.dumps escapes the surrogate, which the client's own encoder cannot send.
++        response = client.post(path, content=json.dumps(body), headers=headers)
++        assert_error(response, 422, "invalid")
++
++
++def test_name_and_title_are_trimmed(
++    client: TestClient, coordinator_headers: dict[str, str]
++) -> None:
++    assert post(client, coordinator_headers, title="  Soup \n").json()["title"] == "Soup"
++    person = {"name": " " + "x" * 200 + " ", "email": "a@example.org", "role": "volunteer"}
++    response = client.post("/people", json=person, headers=coordinator_headers)
++    assert response.json()["name"] == "x" * 200
+diff --git a/tests/test_dec_auth.py b/tests/test_dec_auth.py
+new file mode 100644
+index 0000000..a41a2d4
+--- /dev/null
++++ b/tests/test_dec_auth.py
+@@ -0,0 +1,40 @@
++import sqlite3
++from contextlib import closing
++from pathlib import Path
++
++import pytest
++from fastapi.testclient import TestClient
++
++from tests.support import ENV_TOKEN, World, assert_error
++
++
++@pytest.mark.parametrize(
++    "header", [None, "Bearer wrong", f"Basic {ENV_TOKEN}", ENV_TOKEN, "Bearer"]
++)
++def test_unauthorized(client: TestClient, header: str | None) -> None:
++    headers = {} if header is None else {"Authorization": header}
++    assert_error(client.get("/shifts/x/people", headers=headers), 401, "unauthorized")
++
++
++def test_environment_token_is_coordinator_on_a_fresh_database(
++    client: TestClient, coordinator_headers: dict[str, str], db_path: Path
++) -> None:
++    person = {"name": "Ada", "email": "ada@example.org", "role": "volunteer"}
++    with closing(sqlite3.connect(db_path)) as conn:
++        assert conn.execute("SELECT count(*) FROM people").fetchone() == (0,)
++    assert client.post("/people", json=person, headers=coordinator_headers).status_code == 201
++
++
++def test_deactivated_person_is_unauthorized(world: World, db_path: Path) -> None:
++    shift, ada = world.shift(), world.person()
++    with closing(sqlite3.connect(db_path)) as conn, conn:
++        conn.execute("UPDATE people SET active = 0")
++    assert_error(world.take(shift, ada), 401, "unauthorized")
++
++
++def test_plain_token_is_not_stored(world: World, db_path: Path) -> None:
++    token = world.person().headers["Authorization"].removeprefix("Bearer ")
++    assert len(token) >= 43
++    stored = db_path.read_bytes()
++    assert token.encode() not in stored
++    assert ENV_TOKEN.encode() not in stored
+diff --git a/tests/test_dec_dropout.py b/tests/test_dec_dropout.py
+new file mode 100644
+index 0000000..af94c79
+--- /dev/null
++++ b/tests/test_dec_dropout.py
+@@ -0,0 +1,55 @@
++from datetime import timedelta
++
++from tests.support import NOW, Person, World, assert_error
++
++
++def held(world: World, start: float = 48, role: str = "volunteer") -> tuple[str, Person]:
++    shift, ada = world.shift(start=start), world.person(role=role)
++    assert world.take(shift, ada).status_code == 201
++    return shift, ada
++
++
++def test_24_hour_boundary(world: World) -> None:
++    shift, ada = held(world)
++    world.clock.time = NOW + timedelta(hours=24)
++    message = assert_error(world.drop(shift, ada), 409, "too_late")
++    assert "coordinator" in message
++    assert world.on(shift) == (["Ada"], [])
++    world.clock.time -= timedelta(seconds=1)
++    assert world.drop(shift, ada).status_code == 204
++
++
++def test_started(world: World) -> None:
++    shift, ada = held(world)
++    world.clock.time = NOW + timedelta(hours=48) - timedelta(seconds=1)
++    assert_error(world.drop(shift, ada), 409, "too_late")
++    for hours in (48, 100):
++        world.clock.time = NOW + timedelta(hours=hours)
++        assert_error(world.drop(shift, ada), 409, "started")
++
++
++def test_waiting_entry_can_always_be_left(world: World) -> None:
++    for hours in (47, 49):
++        world.clock.time = NOW
++        shift = world.shift()
++        world.take(shift, world.person(f"Holder{hours}"))
++        waiter = world.person(f"Waiter{hours}")
++        world.take(shift, waiter)
++        world.clock.time = NOW + timedelta(hours=hours)
++        assert world.drop(shift, waiter).status_code == 204
++
++
++def test_coordinator_is_bound_but_can_remove_themself(world: World) -> None:
++    shift, carol = held(world, start=12, role="coordinator")
++    assert_error(world.drop(shift, carol), 409, "too_late")
++    url = f"/shifts/{shift}/signup/{carol.id}"
++    assert world.client.delete(url, headers=carol.headers).status_code == 204
++
++
++def test_promoted_inside_24_hours_is_bound(world: World) -> None:
++    shift, ada = held(world, start=12)
++    bob = world.person("Bob")
++    world.take(shift, bob)
++    world.remove(shift, ada.id)
++    assert world.on(shift) == (["Bob"], [])
++    assert_error(world.drop(shift, bob), 409, "too_late")
+diff --git a/tests/test_dec_errors.py b/tests/test_dec_errors.py
+new file mode 100644
+index 0000000..0b0f812
+--- /dev/null
++++ b/tests/test_dec_errors.py
+@@ -0,0 +1,63 @@
++import pytest
++from fastapi.testclient import TestClient
++
++from shiftbook import shifts
++from shiftbook.main import app
++from tests.support import World, assert_error
++
++PERSON = {"name": "Ada", "email": "ada@example.org", "role": "volunteer"}
++
++
++@pytest.mark.parametrize(
++    "content",
++    [b"{", b'{"name": "Ada"}', b"\xff\xfe\x00", b"[" * 100_000],
++)
++def test_unreadable_or_incomplete_body(
++    client: TestClient, coordinator_headers: dict[str, str], content: bytes
++) -> None:
++    headers = coordinator_headers | {"Content-Type": "application/json"}
++    assert_error(client.post("/people", content=content, headers=headers), 422, "invalid")
++
++
++def test_unknown_field(client: TestClient, coordinator_headers: dict[str, str]) -> None:
++    response = client.post("/people", json=PERSON | {"x": 1}, headers=coordinator_headers)
++    assert_error(response, 422, "invalid")
++
++
++def test_unknown_path_and_method(client: TestClient, coordinator_headers: dict[str, str]) -> None:
++    for method, path in [("GET", "/nothing"), ("PUT", "/people"), ("POST", "/people/")]:
++        response = client.request(method, path, headers=coordinator_headers)
++        assert_error(response, 404, "not_found")
++
++
++def test_unexpected_exception(
++    client: TestClient, coordinator_headers: dict[str, str], monkeypatch: pytest.MonkeyPatch
++) -> None:
++    def fail(*_: object) -> None:
++        raise RuntimeError("secret detail")
++
++    monkeypatch.setattr(shifts, "find", fail)
++    quiet = TestClient(app, raise_server_exceptions=False)
++    response = quiet.get("/shifts/1/people", headers=coordinator_headers)
++    assert_error(response, 500, "internal")
++    assert "secret" not in response.text
++
++
++def test_missing_token_is_401(client: TestClient) -> None:
++    assert_error(client.post("/people", json=PERSON), 401, "unauthorized")
++
++
++def test_role_before_validity_and_existence(world: World) -> None:
++    ada = world.person()
++    assert_error(world.client.post("/people", json={}, headers=ada.headers), 403, "forbidden")
++    response = world.client.delete("/shifts/no/signup/one", headers=ada.headers)
++    assert_error(response, 403, "forbidden")
++
++
++def test_authentication_before_validity(client: TestClient) -> None:
++    assert_error(client.post("/people", json={}), 401, "unauthorized")
++
++
++def test_validity_before_existence(world: World) -> None:
++    response = world.client.post("/shifts/no/signup", json={"x": 1}, headers=world.person().headers)
++    assert_error(response, 422, "invalid")
+diff --git a/tests/test_dec_newcomers.py b/tests/test_dec_newcomers.py
+new file mode 100644
+index 0000000..c81a5d8
+--- /dev/null
++++ b/tests/test_dec_newcomers.py
+@@ -0,0 +1,27 @@
++from fastapi.routing import APIRoute
++from fastapi.testclient import TestClient
++
++from shiftbook import people, shifts, signups
++
++
++def test_docs_need_no_token(client: TestClient) -> None:
++    assert client.get("/docs").status_code == 200
++    assert client.get("/openapi.json").status_code == 200
++
++
++def test_every_route_has_its_own_summary(client: TestClient) -> None:
++    routes = [
++        route
++        for router in (people.router, shifts.router, signups.router)
++        for route in router.routes
++        if isinstance(route, APIRoute)
++    ]
++    derived = {route.name.replace("_", " ").title() for route in routes}
++    summaries = [
++        operation.get("summary")
++        for path in client.get("/openapi.json").json()["paths"].values()
++        for operation in path.values()
++    ]
++    assert len(summaries) == len(routes) > 0
++    for summary in summaries:
++        assert summary and summary not in derived and summary.endswith(".")
+diff --git a/tests/test_dec_store.py b/tests/test_dec_store.py
+new file mode 100644
+index 0000000..ab9803f
+--- /dev/null
++++ b/tests/test_dec_store.py
+@@ -0,0 +1,58 @@
++import secrets
++import time
++from concurrent.futures import ThreadPoolExecutor
++
++import pytest
++from fastapi.testclient import TestClient
++
++from shiftbook import signups
++from tests.support import World, assert_error
++
++
++def test_concurrent_creation_of_one_email(
++    client: TestClient,
++    coordinator_headers: dict[str, str],
++    monkeypatch: pytest.MonkeyPatch,
++) -> None:
++    real = secrets.token_urlsafe
++
++    def slow(size: int) -> str:
++        time.sleep(0.05)  # between the check and the insert
++        return real(size)
++
++    monkeypatch.setattr(secrets, "token_urlsafe", slow)
++    body = {"name": "Ada", "email": "ada@example.org", "role": "volunteer"}
++    with ThreadPoolExecutor(8) as pool:
++        responses = list(
++            pool.map(
++                lambda _: client.post("/people", json=body, headers=coordinator_headers),
++                range(8),
++            )
++        )
++    assert sorted(r.status_code for r in responses) == [201] + [409] * 7
++    for response in responses:
++        if response.status_code == 409:
++            assert_error(response, 409, "email_taken")
++
++
++def test_refused_request_changes_nothing(world: World) -> None:
++    first, second = world.shift(places=1), world.shift(places=1)
++    ada, bob = world.person("Ada"), world.person("Bob")
++    world.take(first, ada)
++    world.take(first, bob)
++    before = world.on(first), world.on(second)
++    assert_error(world.take(second, ada), 409, "overlap")
++    assert_error(world.take(first, bob), 409, "already_signed_up")
++    assert (world.on(first), world.on(second)) == before
++
++
++def test_failure_after_writing_rolls_back(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
++    shift, ada = world.shift(), world.person()
++
++    def fail(_: object) -> None:
++        raise RuntimeError("boom")
++
++    monkeypatch.setattr(signups, "_promote", fail)
++    with pytest.raises(RuntimeError):
++        world.take(shift, ada)
++    assert world.on(shift) == ([], [])
+diff --git a/tests/test_dom_person.py b/tests/test_dom_person.py
+new file mode 100644
+index 0000000..5d38afd
+--- /dev/null
++++ b/tests/test_dom_person.py
+@@ -0,0 +1,45 @@
++import pytest
++from fastapi.testclient import TestClient
++
++from tests.support import World, assert_error
++
++
++def add(client: TestClient, headers: dict[str, str], email: str) -> int:
++    body = {"name": "Ada", "email": email, "role": "volunteer"}
++    return int(client.post("/people", json=body, headers=headers).status_code)
++
++
++def test_shown_fields(client: TestClient, coordinator_headers: dict[str, str]) -> None:
++    body = {"name": "Ada", "email": " Ada@Example.org ", "role": "volunteer"}
++    person = client.post("/people", json=body, headers=coordinator_headers).json()
++    assert set(person) == {"id", "name", "email", "role", "active", "token"}
++    assert person["email"] == "Ada@Example.org"
++
++
++@pytest.mark.parametrize(
++    ("first", "second"),
++    [("ada@x.org", "ADA@X.ORG"), ("élise@x.org", "ÉLISE@x.org"), ("straße@x.org", "STRASSE@x.org")],
++)
++def test_case_collisions(
++    client: TestClient, coordinator_headers: dict[str, str], first: str, second: str
++) -> None:
++    assert add(client, coordinator_headers, first) == 201
++    assert add(client, coordinator_headers, second) == 409
++
++
++@pytest.mark.parametrize("email", ["ada", "@x.org", "ada@", "a@b@c", "   ", "a" * 249 + "@x.org"])
++def test_bad_email(client: TestClient, coordinator_headers: dict[str, str], email: str) -> None:
++    body = {"name": "Ada", "email": email, "role": "volunteer"}
++    response = client.post("/people", json=body, headers=coordinator_headers)
++    assert_error(response, 422, "invalid")
++
++
++def test_longest_email(client: TestClient, coordinator_headers: dict[str, str]) -> None:
++    assert add(client, coordinator_headers, "a" * 248 + "@x.org") == 201
++
++
++def test_coordinator_person_may_use_volunteer_routes(world: World) -> None:
++    shift, carol = world.shift(), world.person("Carol", role="coordinator")
++    assert world.take(shift, carol).status_code == 201
++    assert world.client.get(f"/shifts/{shift}/people", headers=carol.headers).status_code == 200
++    assert world.drop(shift, carol).status_code == 204
+diff --git a/tests/test_dom_shift.py b/tests/test_dom_shift.py
+new file mode 100644
+index 0000000..805a695
+--- /dev/null
++++ b/tests/test_dom_shift.py
+@@ -0,0 +1,55 @@
++from typing import Any
++
++import pytest
++from fastapi.testclient import TestClient
++
++from tests.support import assert_error
++
++
++def plan(client: TestClient, headers: dict[str, str], **changes: Any) -> Any:
++    body = {
++        "title": "Soup",
++        "starts_at": "2030-01-20T10:00:00Z",
++        "ends_at": "2030-01-20T12:00:00Z",
++        "places": 2,
++    } | changes
++    return client.post("/shifts", json=body, headers=headers)
++
++
++def test_shown_fields(client: TestClient, coordinator_headers: dict[str, str]) -> None:
++    assert set(plan(client, coordinator_headers).json()) == {
++        "id",
++        "title",
++        "starts_at",
++        "ends_at",
++        "places",
++        "taken",
++        "waiting",
++    }
++
++
++def test_twelve_hours_is_the_limit(client: TestClient, coordinator_headers: dict[str, str]) -> None:
++    exact = plan(client, coordinator_headers, ends_at="2030-01-20T22:00:00Z")
++    assert exact.status_code == 201
++    over = plan(client, coordinator_headers, ends_at="2030-01-20T22:00:01Z")
++    assert_error(over, 422, "invalid")
++
++
++@pytest.mark.parametrize(
++    "changes",
++    [
++        {"ends_at": "2030-01-20T10:00:00Z"},
++        {"ends_at": "2030-01-20T09:00:00Z"},
++        {"places": 0},
++        {"places": 1001},
++    ],
++)
++def test_refused(
++    client: TestClient, coordinator_headers: dict[str, str], changes: dict[str, Any]
++) -> None:
++    assert_error(plan(client, coordinator_headers, **changes), 422, "invalid")
++
++
++def test_places_bounds_accepted(client: TestClient, coordinator_headers: dict[str, str]) -> None:
++    for places in (1, 1000):
++        assert plan(client, coordinator_headers, places=places).status_code == 201
+diff --git a/tests/test_dom_signup.py b/tests/test_dom_signup.py
+new file mode 100644
+index 0000000..5a608ad
+--- /dev/null
++++ b/tests/test_dom_signup.py
+@@ -0,0 +1,38 @@
++from tests.support import World, assert_error
++
++
++def test_back_to_back_is_not_overlap(world: World) -> None:
++    ada = world.person()
++    for start in (48, 50, 46):
++        response = world.take(world.shift(start=start, hours=2), ada)
++        assert response.json()["status"] == "confirmed"
++
++
++def test_one_shared_second_overlaps(world: World) -> None:
++    ada = world.person()
++    world.take(world.shift(start=48, hours=2), ada)
++    second = 1 / 3600
++    for start in (50 - second, 46 + second):
++        assert_error(world.take(world.shift(start=start, hours=2), ada), 409, "overlap")
++
++
++def test_positions_close_up(world: World) -> None:
++    shift = world.shift(places=1)
++    holder, bob, cyd, dee = (world.person(n) for n in ("Ada", "Bob", "Cyd", "Dee"))
++    for person in (holder, bob, cyd):
++        world.take(shift, person)
++    assert world.drop(shift, bob).status_code == 204
++    assert world.take(shift, dee).json()["position"] == 2
++
++
++def test_signing_up_again_is_a_new_signup_at_the_end(world: World) -> None:
++    shift = world.shift(places=1)
++    ada, bob, cyd = (world.person(n) for n in ("Ada", "Bob", "Cyd"))
++    world.take(shift, ada)
++    first = world.take(shift, bob).json()
++    world.take(shift, cyd)
++    world.drop(shift, bob)
++    again = world.take(shift, bob).json()
++    assert again["id"] != first["id"]
++    assert again["position"] == 2
++    assert world.on(shift) == (["Ada"], ["Cyd", "Bob"])
+diff --git a/tests/test_fnd_app.py b/tests/test_fnd_app.py
+new file mode 100644
+index 0000000..e3e3062
+--- /dev/null
++++ b/tests/test_fnd_app.py
+@@ -0,0 +1,50 @@
++import subprocess
++import sys
++from pathlib import Path
++
++import pytest
++from fastapi.testclient import TestClient
++
++from shiftbook.main import app
++from tests.support import ENV_TOKEN
++
++ADMIN = {"Authorization": f"Bearer {ENV_TOKEN}"}
++
++
++def test_import_needs_no_environment() -> None:
++    subprocess.run(
++        [sys.executable, "-c", "from shiftbook.main import app"],
++        check=True,
++        env={},
++        cwd=Path(__file__).parent.parent,
++    )
++
++
++def test_startup_uses_current_variables_and_keeps_data(
++    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    path = tmp_path / "late.db"
++    monkeypatch.setenv("SHIFTBOOK_DB", str(path))
++    monkeypatch.setenv("SHIFTBOOK_TOKEN", ENV_TOKEN)
++    person = {"name": "Ada", "email": "ada@example.org", "role": "volunteer"}
++    assert not path.exists()
++    with TestClient(app) as client:
++        assert path.exists()
++        assert client.post("/people", json=person, headers=ADMIN).status_code == 201
++    with TestClient(app) as client:
++        assert client.post("/people", json=person, headers=ADMIN).status_code == 409
++
++
++@pytest.mark.parametrize("name", ["SHIFTBOOK_DB", "SHIFTBOOK_TOKEN"])
++@pytest.mark.parametrize("value", [None, ""])
++def test_startup_fails_without_variable(
++    name: str, value: str | None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    monkeypatch.setenv("SHIFTBOOK_DB", str(tmp_path / "x.db"))
++    monkeypatch.setenv("SHIFTBOOK_TOKEN", ENV_TOKEN)
++    if value is None:
++        monkeypatch.delenv(name)
++    else:
++        monkeypatch.setenv(name, value)
++    with pytest.raises(RuntimeError, match=name), TestClient(app):
++        pass
+diff --git a/tests/test_people_add.py b/tests/test_people_add.py
+new file mode 100644
+index 0000000..15afd4b
+--- /dev/null
++++ b/tests/test_people_add.py
+@@ -0,0 +1,47 @@
++import httpx
++from fastapi.testclient import TestClient
++
++from tests.support import World, assert_error
++
++PERSON = {"name": "Ada", "email": "ada@example.org", "role": "coordinator"}
++
++
++def test_created_and_token_works_with_role(
++    client: TestClient, coordinator_headers: dict[str, str]
++) -> None:
++    response = client.post("/people", json=PERSON, headers=coordinator_headers)
++    body = response.json()
++    assert response.status_code == 201
++    assert body["id"] and body["token"] and body["active"] is True
++    assert {key: body[key] for key in PERSON} == PERSON
++    headers = {"Authorization": f"Bearer {body['token']}"}
++    other = PERSON | {"email": "bob@example.org"}
++    assert client.post("/people", json=other, headers=headers).status_code == 201
++
++
++def test_no_later_response_contains_the_token(world: World) -> None:
++    shift, ada = world.shift(), world.person()
++    token = ada.headers["Authorization"].removeprefix("Bearer ")
++    responses: list[httpx.Response] = [
++        world.take(shift, ada),
++        world.client.get(f"/shifts/{shift}/people", headers=ada.headers),
++        world.take(shift, ada),
++    ]
++    assert all(token not in response.text for response in responses)
++
++
++def test_email_taken(client: TestClient, coordinator_headers: dict[str, str]) -> None:
++    client.post("/people", json=PERSON, headers=coordinator_headers)
++    again = PERSON | {"email": "ADA@Example.ORG"}
++    response = client.post("/people", json=again, headers=coordinator_headers)
++    assert_error(response, 409, "email_taken")
++
++
++def test_unknown_role(client: TestClient, coordinator_headers: dict[str, str]) -> None:
++    body = PERSON | {"role": "boss"}
++    assert_error(client.post("/people", json=body, headers=coordinator_headers), 422, "invalid")
++
++
++def test_volunteer_forbidden(world: World) -> None:
++    response = world.client.post("/people", json=PERSON, headers=world.person("Vi").headers)
++    assert_error(response, 403, "forbidden")
+diff --git a/tests/test_pol_promote.py b/tests/test_pol_promote.py
+new file mode 100644
+index 0000000..f6e393f
+--- /dev/null
++++ b/tests/test_pol_promote.py
+@@ -0,0 +1,100 @@
++from datetime import timedelta
++from pathlib import Path
++
++from shiftbook import signups
++from shiftbook.db import Database
++from tests.support import NOW, Person, World
++
++
++def queue(world: World, shift: str, *names: str) -> list[Person]:
++    people = [world.person(name) for name in names]
++    for person in people:
++        assert world.take(shift, person).status_code == 201
++    return people
++
++
++def test_drop_out_promotes_the_first_waiting(world: World) -> None:
++    shift = world.shift()
++    ada, _, _ = queue(world, shift, "Ada", "Bob", "Cyd")
++    world.drop(shift, ada)
++    assert world.on(shift) == (["Bob"], ["Cyd"])
++
++
++def test_removal_promotes(world: World) -> None:
++    shift = world.shift()
++    ada, _ = queue(world, shift, "Ada", "Bob")
++    world.remove(shift, ada.id)
++    assert world.on(shift) == (["Bob"], [])
++
++
++# Deactivating and raising places have no route yet. These two make the data change those
++# routes will make, inside the transaction every change goes through.
++
++
++def test_deactivation_promotes(world: World, db_path: Path) -> None:
++    shift = world.shift()
++    ada, _ = queue(world, shift, "Ada", "Bob")
++    with signups.change(Database(str(db_path))) as conn:
++        conn.execute("UPDATE people SET active = 0 WHERE id = ?", (ada.id,))
++        conn.execute("DELETE FROM signups WHERE person_id = ?", (ada.id,))
++    assert world.on(shift) == (["Bob"], [])
++
++
++def test_raising_places_promotes(world: World, db_path: Path) -> None:
++    shift = world.shift()
++    queue(world, shift, "Ada", "Bob", "Cyd", "Dee")
++    with signups.change(Database(str(db_path))) as conn:
++        conn.execute("UPDATE shifts SET places = 3")
++    assert world.on(shift) == (["Ada", "Bob", "Cyd"], ["Dee"])
++
++
++def test_blocked_person_is_passed_over_and_promoted_once_free(world: World) -> None:
++    shift, other = world.shift(), world.shift(start=49)
++    ada, bob, cyd, dee = queue(world, shift, "Ada", "Bob", "Cyd", "Dee")
++    world.take(other, bob)
++    world.drop(shift, ada)
++    assert world.on(shift) == (["Cyd"], ["Bob", "Dee"])
++
++    # Everyone waiting is blocked: the place stays free until one of them is not.
++    world.take(other_full := world.shift(start=47, places=2), dee)
++    world.drop(shift, cyd)
++    assert world.on(shift) == ([], ["Bob", "Dee"])
++    world.drop(other, bob)
++    assert world.on(shift) == (["Bob"], ["Dee"])
++    assert world.on(other_full) == (["Dee"], [])
++
++
++def test_earlier_of_two_overlapping_shifts_wins(world: World) -> None:
++    # Planned in the opposite order to their starts, so that creation order cannot decide.
++    later, earlier = world.shift(start=49), world.shift(start=48)
++    blocker = world.shift(start=48, hours=3)
++    bob = world.person("Bob")
++    queue(world, later, "Ada")
++    queue(world, earlier, "Cyd")
++    assert world.take(later, bob).json()["status"] == "waiting"
++    assert world.take(earlier, bob).json()["status"] == "waiting"
++    assert world.take(blocker, bob).json()["status"] == "confirmed"
++    for shift in (later, earlier):
++        holder = world.client.get(f"/shifts/{shift}/people", headers=world.admin).json()
++        world.remove(shift, holder["confirmed"][0]["person_id"])
++    world.drop(blocker, bob)
++    assert world.on(earlier) == (["Bob"], [])
++    assert world.on(later) == ([], ["Bob"])
++
++
++def test_started_shift_promotes_nobody(world: World) -> None:
++    for hours in (48, 60):
++        world.clock.time = NOW
++        shift = world.shift()
++        ada, _ = queue(world, shift, f"Ada{hours}", f"Bob{hours}")
++        world.clock.time = NOW + timedelta(hours=hours)
++        world.remove(shift, ada.id)
++        assert world.on(shift) == ([], [f"Bob{hours}"])
++
++
++def test_promotion_inside_24_hours(world: World) -> None:
++    shift = world.shift()
++    ada, _ = queue(world, shift, "Ada", "Bob")
++    world.clock.time = NOW + timedelta(hours=48, seconds=-1)
++    world.remove(shift, ada.id)
++    assert world.on(shift) == (["Bob"], [])
+diff --git a/tests/test_shifts_plan.py b/tests/test_shifts_plan.py
+new file mode 100644
+index 0000000..61fc60e
+--- /dev/null
++++ b/tests/test_shifts_plan.py
+@@ -0,0 +1,25 @@
++from tests.support import World, assert_error
++
++SHIFT = {
++    "title": "Soup",
++    "starts_at": "2000-01-01T10:00:00Z",
++    "ends_at": "2000-01-01T12:00:00Z",
++    "places": 2,
++}
++
++
++def test_created_even_in_the_past(world: World) -> None:
++    response = world.client.post("/shifts", json=SHIFT, headers=world.admin)
++    body = response.json()
++    assert response.status_code == 201
++    assert body["id"] and (body["taken"], body["waiting"]) == (0, 0)
++
++
++def test_invalid(world: World) -> None:
++    body = SHIFT | {"places": 0}
++    assert_error(world.client.post("/shifts", json=body, headers=world.admin), 422, "invalid")
++
++
++def test_volunteer_forbidden(world: World) -> None:
++    response = world.client.post("/shifts", json=SHIFT, headers=world.person().headers)
++    assert_error(response, 403, "forbidden")
+diff --git a/tests/test_signup_drop.py b/tests/test_signup_drop.py
+new file mode 100644
+index 0000000..3f654cd
+--- /dev/null
++++ b/tests/test_signup_drop.py
+@@ -0,0 +1,29 @@
++from tests.support import World, assert_error
++
++
++def test_confirmed_place_given_up_early(world: World) -> None:
++    shift, ada = world.shift(start=25), world.person()
++    world.take(shift, ada)
++    response = world.drop(shift, ada)
++    assert (response.status_code, response.content) == (204, b"")
++    assert world.on(shift) == ([], [])
++
++
++def test_only_the_own_signup_goes(world: World) -> None:
++    shift, ada, bob = world.shift(places=2), world.person("Ada"), world.person("Bob")
++    world.take(shift, ada)
++    world.take(shift, bob)
++    world.drop(shift, ada)
++    assert world.on(shift) == (["Bob"], [])
++
++
++def test_not_found(world: World) -> None:
++    ada = world.person()
++    assert_error(world.drop(world.shift(), ada), 404, "not_found")
++    assert_error(world.drop("nothing", ada), 404, "not_found")
++
++
++def test_environment_token(world: World) -> None:
++    for shift in (world.shift(), "nothing"):
++        response = world.client.delete(f"/shifts/{shift}/signup", headers=world.admin)
++        assert_error(response, 403, "forbidden")
+diff --git a/tests/test_signup_remove.py b/tests/test_signup_remove.py
+new file mode 100644
+index 0000000..eb11d44
+--- /dev/null
++++ b/tests/test_signup_remove.py
+@@ -0,0 +1,43 @@
++from datetime import timedelta
++
++from tests.support import NOW, World, assert_error
++
++
++def test_at_any_time(world: World) -> None:
++    for hours in (47, 49, 500):
++        world.clock.time = NOW
++        shift, person = world.shift(), world.person(f"P{hours}")
++        world.take(shift, person)
++        world.clock.time = NOW + timedelta(hours=hours)
++        response = world.remove(shift, person.id)
++        assert (response.status_code, response.content) == (204, b"")
++        assert world.on(shift) == ([], [])
++
++
++def test_waiting_entry(world: World) -> None:
++    shift, ada, bob = world.shift(), world.person("Ada"), world.person("Bob")
++    world.take(shift, ada)
++    world.take(shift, bob)
++    assert world.remove(shift, bob.id).status_code == 204
++    assert world.on(shift) == (["Ada"], [])
++
++
++def test_volunteer_forbidden(world: World) -> None:
++    shift, ada = world.shift(), world.person()
++    world.take(shift, ada)
++    response = world.client.delete(f"/shifts/{shift}/signup/{ada.id}", headers=ada.headers)
++    assert_error(response, 403, "forbidden")
++    assert world.on(shift) == (["Ada"], [])
++
++
++def test_not_found(world: World) -> None:
++    shift, ada = world.shift(), world.person()
++    assert_error(world.remove(shift, ada.id), 404, "not_found")
++    assert_error(world.remove(shift, "nobody"), 404, "not_found")
++    assert_error(world.remove("nothing", ada.id), 404, "not_found")
++
++
++def test_environment_token(world: World) -> None:
++    shift, ada = world.shift(), world.person()
++    world.take(shift, ada)
++    assert world.remove(shift, ada.id).status_code == 204
+diff --git a/tests/test_signup_take.py b/tests/test_signup_take.py
+new file mode 100644
+index 0000000..31b5b83
+--- /dev/null
++++ b/tests/test_signup_take.py
+@@ -0,0 +1,115 @@
++import time
++from concurrent.futures import ThreadPoolExecutor
++from datetime import datetime, timedelta
++
++import pytest
++
++from shiftbook import clock
++from tests.support import NOW, World, assert_error
++
++
++def test_free_place(world: World) -> None:
++    shift, ada = world.shift(), world.person()
++    response = world.take(shift, ada)
++    body = response.json()
++    assert response.status_code == 201
++    assert body == {
++        "id": body["id"],
++        "shift_id": shift,
++        "person_id": ada.id,
++        "status": "confirmed",
++    }
++
++
++def test_full_shift_queues(world: World) -> None:
++    shift = world.shift(places=1)
++    world.take(shift, world.person("Ada"))
++    for position, name in enumerate(("Bob", "Cyd"), start=1):
++        person = world.person(name)
++        response = world.take(shift, person)
++        body = response.json()
++        assert response.status_code == 201
++        assert body == {
++            "id": body["id"],
++            "shift_id": shift,
++            "person_id": person.id,
++            "status": "waiting",
++            "position": position,
++        }
++
++
++def test_second_signup(world: World) -> None:
++    shift, ada, bob = world.shift(), world.person("Ada"), world.person("Bob")
++    for person in (ada, bob):
++        world.take(shift, person)
++        assert_error(world.take(shift, person), 409, "already_signed_up")
++
++
++def test_started(world: World) -> None:
++    ada = world.person()
++    for start in (0, -1):
++        assert_error(world.take(world.shift(start=start), ada), 409, "started")
++
++
++@pytest.mark.parametrize("full", [False, True])
++def test_overlap(world: World, full: bool) -> None:
++    ada = world.person("Ada")
++    world.take(world.shift(), ada)
++    other = world.shift(start=49)
++    if full:
++        world.take(other, world.person("Bob"))
++    assert_error(world.take(other, ada), 409, "overlap")
++
++
++def test_waiting_is_not_overlap(world: World) -> None:
++    ada, bob = world.person("Ada"), world.person("Bob")
++    full_one, full_two, free = world.shift(), world.shift(), world.shift()
++    world.take(full_one, bob)
++    cyd = world.person("Cyd")
++    world.take(full_two, cyd)
++    assert world.take(full_one, ada).json()["status"] == "waiting"
++    assert world.take(full_two, ada).json()["status"] == "waiting"
++    assert world.take(free, ada).json()["status"] == "confirmed"
++
++
++def test_order_of_refusals(world: World) -> None:
++    ada = world.person()
++    held, other = world.shift(), world.shift()
++    world.take(held, ada)
++    world.clock.time = NOW + timedelta(hours=49)
++    assert_error(world.take(held, ada), 409, "already_signed_up")  # also started and overlap
++    assert_error(world.take(other, ada), 409, "started")  # also overlap
++
++
++def test_unknown_shift_and_environment_token(world: World) -> None:
++    assert_error(world.take("nothing", world.person()), 404, "not_found")
++    for shift in (world.shift(), "nothing"):
++        response = world.client.post(f"/shifts/{shift}/signup", headers=world.admin)
++        assert_error(response, 403, "forbidden")
++
++
++def test_body(world: World) -> None:
++    shift, ada = world.shift(), world.person()
++    url = f"/shifts/{shift}/signup"
++    response = world.client.post(url, json={"person_id": "x"}, headers=ada.headers)
++    assert_error(response, 422, "invalid")
++    assert world.client.post(url, json={}, headers=ada.headers).status_code == 201
++
++
++def test_concurrent_signups_for_the_last_place(
++    world: World, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    shift = world.shift(places=1)
++    people = [world.person(f"P{n}") for n in range(8)]
++
++    def slow() -> datetime:
++        time.sleep(0.02)  # read inside the transaction, before the free-place check
++        return NOW
++
++    monkeypatch.setattr(clock, "now", slow)
++    with ThreadPoolExecutor(8) as pool:
++        responses = list(pool.map(lambda person: world.take(shift, person), people))
++    assert [r.status_code for r in responses] == [201] * 8
++    statuses = sorted(r.json()["status"] for r in responses)
++    assert statuses == ["confirmed"] + ["waiting"] * 7
++    assert sorted(r.json().get("position", 0) for r in responses) == list(range(8))
+diff --git a/tests/test_signup_who.py b/tests/test_signup_who.py
+new file mode 100644
+index 0000000..ad18592
+--- /dev/null
++++ b/tests/test_signup_who.py
+@@ -0,0 +1,56 @@
++from tests.support import World, assert_error
++
++
++def test_order_of_places_and_of_queue(world: World) -> None:
++    first, second = world.shift(start=48), world.shift(start=48)
++    ada, bob, cyd, dee = (world.person(n) for n in ("Ada", "Bob", "Cyd", "Dee"))
++    world.take(first, ada)
++    world.take(second, bob)
++    world.take(second, cyd)  # joins before Dee, but is blocked later
++    world.take(second, dee)
++    assert world.on(second) == (["Bob"], ["Cyd", "Dee"])
++
++    two = world.shift(start=96, places=2)
++    queued, early, late = (world.person(n) for n in ("Queued", "Early", "Late"))
++    block = world.shift(start=96)
++    world.take(block, queued)
++    world.take(two, early)
++    world.take(two, late)  # both places held
++    eve = world.person("Eve")
++    world.take(two, eve)
++    world.drop(two, early)  # Eve gets the place after Late did
++    assert world.on(two) == (["Late", "Eve"], [])
++
++
++def test_place_obtained_later_is_listed_later_although_joined_earlier(world: World) -> None:
++    shift, blocker = world.shift(places=2), world.shift(places=1)
++    ada, bob, cyd = (world.person(n) for n in ("Ada", "Bob", "Cyd"))
++    filler = world.person("Fil")
++    world.take(shift, filler)
++    world.take(shift, bob)
++    world.take(shift, ada)  # waiting, joined before Cyd gets a place
++    world.take(blocker, ada)  # Ada is now blocked
++    world.drop(shift, filler)  # nobody eligible: the place stays free
++    world.take(shift, cyd)
++    assert world.on(shift) == (["Bob", "Cyd"], ["Ada"])
++    world.drop(shift, bob)
++    assert world.on(shift) == (["Cyd"], ["Ada"])
++    world.drop(blocker, ada)
++    assert world.on(shift) == (["Cyd", "Ada"], [])
++
++
++def test_fields_and_volunteers(world: World) -> None:
++    shift, ada, bob = world.shift(), world.person("Ada"), world.person("Bob")
++    world.take(shift, ada)
++    world.take(shift, bob)
++    response = world.client.get(f"/shifts/{shift}/people", headers=bob.headers)
++    assert response.status_code == 200
++    assert response.json() == {
++        "confirmed": [{"person_id": ada.id, "name": "Ada"}],
++        "waiting": [{"person_id": bob.id, "name": "Bob"}],
++    }
++
++
++def test_unknown_shift(world: World) -> None:
++    response = world.client.get("/shifts/nothing/people", headers=world.admin)
++    assert_error(response, 404, "not_found")

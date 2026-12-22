@@ -1,0 +1,7 @@
+# Work log
+
+- **Schema export generator** (major). Tried: `uv run --frozen python dev/code-generation/main.py` (the `mise run dev:generate` task). Happened: it reordered nine `mealie/schema/*/__init__.py` files, and `import mealie.schema.user` then appeared to fail (my check also lacked `PRODUCTION`, so I did not confirm the cause). Wanted: a change to the meal plan exports only. Did: restored the files from git and added the new exports to `meal_plan/__init__.py` by hand.
+- **TypeScript generation** (minor). Tried: the same generator. Happened: `json2ts` was not installed, and the `pnpm lint --fix` step failed because `frontend/.nuxt` did not exist. Wanted: generated and linted types. Did: installed `json-schema-to-typescript@16.0.0` in a temporary folder in the repository (removed after), ran `nuxt prepare`, ran eslint on the generated file. Reverted a header-only change that the unlinted output made to `analytics.ts`. pnpm is 11, the project asks for 12.30.
+- **`PRODUCTION` not set** (minor). Without the `mise.toml` environment, direct commands fail with a settings validation error. Set `PRODUCTION=false`.
+- **semgrep** (minor). Not installed. Ran the pinned version with `uvx`. It only scans files that git tracks, so I ran it again after the commit.
+- **Guess: what "changed since the copy" means** (minor). Date, week/day, meal type, title, text, recipe or scale differ. A new position in the same day does not count, because other edits move positions too.

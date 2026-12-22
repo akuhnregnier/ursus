@@ -1,0 +1,1601 @@
+diff --git a/backend/app/alembic/versions/4b888e548e19_add_invitation_columns_to_itemshare.py b/backend/app/alembic/versions/4b888e548e19_add_invitation_columns_to_itemshare.py
+new file mode 100644
+index 0000000..760c32a
+--- /dev/null
++++ b/backend/app/alembic/versions/4b888e548e19_add_invitation_columns_to_itemshare.py
+@@ -0,0 +1,33 @@
++"""Add invitation columns to itemshare
++
++Revision ID: 4b888e548e19
++Revises: c7da77eb8a43
++Create Date: 2026-12-22 17:00:13.281798
++
++"""
++from alembic import op
++import sqlalchemy as sa
++
++
++# revision identifiers, used by Alembic.
++revision = '4b888e548e19'
++down_revision = 'c7da77eb8a43'
++branch_labels = None
++depends_on = None
++
++
++def upgrade():
++    # Existing shares get no expiry, which makes them accepted
++    op.add_column('itemshare', sa.Column('invited_by_id', sa.Uuid(), nullable=True))
++    op.add_column('itemshare', sa.Column('expires_at', sa.DateTime(timezone=True), nullable=True))
++    op.create_index(op.f('ix_itemshare_invited_by_id'), 'itemshare', ['invited_by_id'], unique=False)
++    op.create_foreign_key('itemshare_invited_by_id_fkey', 'itemshare', 'user', ['invited_by_id'], ['id'], ondelete='SET NULL')
++
++
++def downgrade():
++    # Without expires_at every row grants access: drop what was never accepted
++    op.execute('DELETE FROM itemshare WHERE expires_at IS NOT NULL')
++    op.drop_constraint('itemshare_invited_by_id_fkey', 'itemshare', type_='foreignkey')
++    op.drop_index(op.f('ix_itemshare_invited_by_id'), table_name='itemshare')
++    op.drop_column('itemshare', 'expires_at')
++    op.drop_column('itemshare', 'invited_by_id')
+diff --git a/backend/app/api/main.py b/backend/app/api/main.py
+index 79b468f..868cb83 100644
+--- a/backend/app/api/main.py
++++ b/backend/app/api/main.py
+@@ -1,6 +1,14 @@
+ from fastapi import APIRouter
+ 
+-from app.api.routes import item_shares, items, login, private, users, utils
++from app.api.routes import (
++    invitations,
++    item_shares,
++    items,
++    login,
++    private,
++    users,
++    utils,
++)
+ from app.core.config import settings
+ 
+ api_router = APIRouter()
+@@ -9,6 +17,7 @@ api_router.include_router(users.router)
+ api_router.include_router(utils.router)
+ api_router.include_router(items.router)
+ api_router.include_router(item_shares.router)
++api_router.include_router(invitations.router)
+ 
+ 
+ if settings.FASTAPI_ENV == "development":
+diff --git a/backend/app/api/routes/invitations.py b/backend/app/api/routes/invitations.py
+new file mode 100644
+index 0000000..a6ae39e
+--- /dev/null
++++ b/backend/app/api/routes/invitations.py
+@@ -0,0 +1,90 @@
++import uuid
++from typing import Any
++
++from fastapi import APIRouter, HTTPException
++from sqlalchemy.orm import aliased
++from sqlmodel import col, func, select
++
++from app import crud
++from app.api.deps import CurrentUser, SessionDep
++from app.models import (
++    InvitationPublic,
++    InvitationsPublic,
++    Item,
++    ItemShare,
++    Message,
++    User,
++    get_datetime_utc,
++)
++
++router = APIRouter(prefix="/invitations", tags=["invitations"])
++
++
++@router.get("/", response_model=InvitationsPublic)
++def read_invitations(
++    session: SessionDep,
++    current_user: CurrentUser,
++    skip: int = 0,
++    limit: int = 100,
++) -> Any:
++    """
++    Retrieve your open invitations.
++    """
++    filters = (
++        col(ItemShare.user_id) == current_user.id,
++        crud.is_open_invitation(get_datetime_utc()),
++    )
++    count_statement = select(func.count()).select_from(ItemShare).where(*filters)
++    count = session.exec(count_statement).one()
++    inviter = aliased(User)
++    owner = aliased(User)
++    statement = (
++        select(
++            ItemShare,
++            col(Item.title),
++            # The owner stands in for an inviter whose account is gone
++            func.coalesce(col(inviter.email), col(owner.email)),
++        )
++        .join(Item, col(Item.id) == col(ItemShare.item_id))
++        .join(owner, col(owner.id) == col(Item.owner_id))
++        .outerjoin(inviter, col(inviter.id) == col(ItemShare.invited_by_id))
++        .where(*filters)
++        .order_by(col(ItemShare.created_at).desc(), col(ItemShare.item_id))
++        .offset(skip)
++        .limit(limit)
++    )
++    invitations = [
++        InvitationPublic.model_validate(
++            share, update={"item_title": title, "invited_by": invited_by}
++        )
++        for share, title, invited_by in session.exec(statement).all()
++    ]
++    return InvitationsPublic(data=invitations, count=count)
++
++
++@router.post("/{item_id}/accept")
++def accept_invitation(
++    session: SessionDep, current_user: CurrentUser, item_id: uuid.UUID
++) -> Message:
++    """
++    Accept an open invitation.
++    """
++    if not crud.accept_invitation(
++        session=session, item_id=item_id, user_id=current_user.id
++    ):
++        raise HTTPException(status_code=404, detail="Invitation not found")
++    return Message(message="Invitation accepted successfully")
++
++
++@router.post("/{item_id}/decline")
++def decline_invitation(
++    session: SessionDep, current_user: CurrentUser, item_id: uuid.UUID
++) -> Message:
++    """
++    Decline an open invitation.
++    """
++    if not crud.decline_invitation(
++        session=session, item_id=item_id, user_id=current_user.id
++    ):
++        raise HTTPException(status_code=404, detail="Invitation not found")
++    return Message(message="Invitation declined successfully")
+diff --git a/backend/app/api/routes/item_shares.py b/backend/app/api/routes/item_shares.py
+index e5b81fe..3a32ec8 100644
+--- a/backend/app/api/routes/item_shares.py
++++ b/backend/app/api/routes/item_shares.py
+@@ -1,5 +1,6 @@
+ import logging
+ import uuid
++from datetime import datetime
+ from typing import Any
+ 
+ from fastapi import APIRouter, BackgroundTasks, HTTPException
+@@ -16,7 +17,9 @@ from app.models import (
+     ItemSharePublic,
+     ItemSharesPublic,
+     Message,
++    ShareStatus,
+     User,
++    get_datetime_utc,
+ )
+ from app.utils import generate_item_shared_email, send_email
+ 
+@@ -35,13 +38,22 @@ def get_item_and_access(
+     return item, access
+ 
+ 
+-def send_item_shared_email(*, email_to: str, item_title: str, shared_by: str) -> None:
++def share_status(expires_at: datetime | None) -> ShareStatus:
++    return ShareStatus.accepted if expires_at is None else ShareStatus.pending
++
++
++def send_item_shared_email(
++    *, email_to: str, item_title: str, shared_by: str, expires_at: datetime
++) -> None:
+     """
+-    Send the share notification. Runs in the background and never raises.
++    Send the invitation email. Runs in the background and never raises.
+     """
+     try:
+         email_data = generate_item_shared_email(
+-            email_to=email_to, item_title=item_title, shared_by=shared_by
++            email_to=email_to,
++            item_title=item_title,
++            shared_by=shared_by,
++            expires_at=expires_at,
+         )
+         send_email(
+             email_to=email_to,
+@@ -62,7 +74,9 @@ def create_item_share(
+     background_tasks: BackgroundTasks,
+ ) -> Any:
+     """
+-    Share an item with a user, or change the permission of an existing share.
++    Invite a user to an item, or change the permission of an existing share.
++
++    The share takes effect once the invited user accepts it.
+     """
+     item, access = get_item_and_access(session, current_user, id)
+     if access != ItemAccess.owner:
+@@ -76,31 +90,36 @@ def create_item_share(
+         )
+ 
+     # Read before the commit expires the objects
+-    share_public = ItemSharePublic(
+-        item_id=item.id,
+-        user_id=recipient.id,
+-        email=recipient.email,
+-        permission=share_in.permission,
+-    )
++    item_id, user_id, email = item.id, recipient.id, recipient.email
++    invited_by_id = current_user.id
+     item_title = item.title
+     shared_by = current_user.email
+     if current_user.full_name:
+         shared_by = f"{current_user.full_name} ({current_user.email})"
+ 
+-    is_new = crud.set_item_share(
++    is_new, expires_at = crud.set_item_share(
+         session=session,
+-        item_id=share_public.item_id,
+-        user_id=share_public.user_id,
+-        permission=share_public.permission,
++        item_id=item_id,
++        user_id=user_id,
++        permission=share_in.permission,
++        invited_by_id=invited_by_id,
+     )
+-    if is_new and settings.emails_enabled:
++    if is_new and expires_at and settings.emails_enabled:
+         background_tasks.add_task(
+             send_item_shared_email,
+-            email_to=share_public.email,
++            email_to=email,
+             item_title=item_title,
+             shared_by=shared_by,
++            expires_at=expires_at,
+         )
+-    return share_public
++    return ItemSharePublic(
++        item_id=item_id,
++        user_id=user_id,
++        email=email,
++        permission=share_in.permission,
++        status=share_status(expires_at),
++        expires_at=expires_at,
++    )
+ 
+ 
+ @router.get("/{id}/shares", response_model=ItemSharesPublic)
+@@ -112,25 +131,30 @@ def read_item_shares(
+     limit: int = 100,
+ ) -> Any:
+     """
+-    Retrieve the shares of an item.
++    Retrieve the shares of an item, including open invitations.
+     """
+     _, access = get_item_and_access(session, current_user, id)
+     if access != ItemAccess.owner:
+         raise HTTPException(status_code=403, detail="Not enough permissions")
+-    count_statement = (
+-        select(func.count()).select_from(ItemShare).where(ItemShare.item_id == id)
++    filters = (
++        col(ItemShare.item_id) == id,
++        crud.is_current_share(get_datetime_utc()),
+     )
++    count_statement = select(func.count()).select_from(ItemShare).where(*filters)
+     count = session.exec(count_statement).one()
+     statement = (
+         select(ItemShare, col(User.email))
+         .join(User, col(User.id) == col(ItemShare.user_id))
+-        .where(ItemShare.item_id == id)
++        .where(*filters)
+         .order_by(col(ItemShare.created_at).desc(), col(ItemShare.user_id))
+         .offset(skip)
+         .limit(limit)
+     )
+     shares = [
+-        ItemSharePublic.model_validate(share, update={"email": email})
++        ItemSharePublic.model_validate(
++            share,
++            update={"email": email, "status": share_status(share.expires_at)},
++        )
+         for share, email in session.exec(statement).all()
+     ]
+     return ItemSharesPublic(data=shares, count=count)
+@@ -144,7 +168,8 @@ def delete_item_share(
+     user_id: uuid.UUID,
+ ) -> Message:
+     """
+-    Remove a share. Recipients may remove their own.
++    Remove a share or withdraw an invitation. Recipients may remove their own
++    accepted share; open invitations they decline instead.
+     """
+     _, access = get_item_and_access(session, current_user, id)
+     # Without ownership, only one's own existing share (some access) may go
+@@ -152,7 +177,7 @@ def delete_item_share(
+     if access != ItemAccess.owner and not is_own_share:
+         raise HTTPException(status_code=403, detail="Not enough permissions")
+     share = session.get(ItemShare, (id, user_id))
+-    if not share:
++    if not share or crud.is_lapsed(share):
+         raise HTTPException(status_code=404, detail="Share not found")
+     session.delete(share)
+     session.commit()
+diff --git a/backend/app/api/routes/items.py b/backend/app/api/routes/items.py
+index 916abf2..ea9d439 100644
+--- a/backend/app/api/routes/items.py
++++ b/backend/app/api/routes/items.py
+@@ -44,6 +44,7 @@ def read_items(
+     is_shared_with_me = exists().where(
+         col(ItemShare.item_id) == col(Item.id),
+         col(ItemShare.user_id) == current_user.id,
++        crud.is_accepted_share(),
+     )
+     filters: list[ColumnElement[bool]] = []
+     if scope == "shared":
+diff --git a/backend/app/crud.py b/backend/app/crud.py
+index 5d603f3..e7991ad 100644
+--- a/backend/app/crud.py
++++ b/backend/app/crud.py
+@@ -1,9 +1,11 @@
+ import uuid
+ from collections.abc import Sequence
++from datetime import datetime, timedelta
+ from typing import Any
+ 
++from sqlalchemy import ColumnElement
+ from sqlalchemy.dialects.postgresql import insert
+-from sqlmodel import Session, col, select, update
++from sqlmodel import Session, col, delete, or_, select, update
+ 
+ from app.core.security import get_password_hash, verify_password
+ from app.models import (
+@@ -80,6 +82,26 @@ def create_item(*, session: Session, item_in: ItemCreate, owner_id: uuid.UUID) -
+     return db_item
+ 
+ 
++INVITATION_LIFETIME = timedelta(days=14)
++
++
++def is_accepted_share() -> ColumnElement[bool]:
++    return col(ItemShare.expires_at).is_(None)
++
++
++def is_open_invitation(now: datetime) -> ColumnElement[bool]:
++    return col(ItemShare.expires_at) > now
++
++
++def is_current_share(now: datetime) -> ColumnElement[bool]:
++    """Accepted or still open: a lapsed invitation counts as never sent."""
++    return or_(is_accepted_share(), is_open_invitation(now))
++
++
++def is_lapsed(share: ItemShare) -> bool:
++    return share.expires_at is not None and share.expires_at <= get_datetime_utc()
++
++
+ def _item_access(
+     user: User, item: Item, permission: SharePermission | None
+ ) -> ItemAccess | None:
+@@ -92,20 +114,22 @@ def _item_access(
+ 
+ def get_item_access(*, session: Session, user: User, item: Item) -> ItemAccess | None:
+     share = session.get(ItemShare, (item.id, user.id))
+-    return _item_access(user, item, share.permission if share else None)
++    accepted = share is not None and share.expires_at is None
++    return _item_access(user, item, share.permission if share and accepted else None)
+ 
+ 
+ def get_item_accesses(
+     *, session: Session, user: User, items: Sequence[Item]
+ ) -> dict[uuid.UUID, ItemAccess]:
+     """
+-    Access per item id, loading the user's shares in one query.
++    Access per item id, loading the user's accepted shares in one query.
+ 
+     Items the user has no access to are left out.
+     """
+     statement = select(ItemShare).where(
+         ItemShare.user_id == user.id,
+         col(ItemShare.item_id).in_([item.id for item in items]),
++        is_accepted_share(),
+     )
+     permissions = {
+         share.item_id: share.permission for share in session.exec(statement).all()
+@@ -124,33 +148,94 @@ def set_item_share(
+     item_id: uuid.UUID,
+     user_id: uuid.UUID,
+     permission: SharePermission,
+-) -> bool:
++    invited_by_id: uuid.UUID,
++) -> tuple[bool, datetime | None]:
++    """
++    Invite the user to the item, or change the permission of a current share.
++
++    A lapsed invitation is replaced by a new one. Changing the permission keeps
++    the status, expiry and inviter.
++
++    Return whether this call created an invitation, and the share's expiry
++    (None if accepted). Safe against concurrent calls: the primary key decides
++    which one invites.
+     """
+-    Create the user's share on the item, or change its permission.
++    while True:
++        now = get_datetime_utc()
++        invitation: dict[str, Any] = {
++            "permission": permission,
++            "created_at": now,
++            "invited_by_id": invited_by_id,
++            "expires_at": now + INVITATION_LIFETIME,
++        }
++        invite_statement = (
++            insert(ItemShare)
++            .values(item_id=item_id, user_id=user_id, **invitation)
++            .on_conflict_do_update(
++                index_elements=["item_id", "user_id"],
++                set_=invitation,
++                # Only a lapsed invitation may be overwritten
++                where=col(ItemShare.expires_at) <= now,
++            )
++            .returning(col(ItemShare.expires_at))
++        )
++        invited = session.exec(invite_statement).first()
++        if invited is not None:
++            session.commit()
++            return True, invited[0]
++        update_statement = (
++            update(ItemShare)
++            .where(
++                col(ItemShare.item_id) == item_id,
++                col(ItemShare.user_id) == user_id,
++                is_current_share(now),
++            )
++            .values(permission=permission)
++            .returning(col(ItemShare.expires_at))
++        )
++        updated = session.exec(update_statement).first()
++        # Nothing to update means the share was removed in between: invite again
++        if updated is not None:
++            session.commit()
++            return False, updated[0]
++
+ 
+-    Return True only if this call inserted the share. Safe against concurrent
+-    calls: the primary key decides which one inserts.
++def accept_invitation(
++    *, session: Session, item_id: uuid.UUID, user_id: uuid.UUID
++) -> bool:
++    """
++    Turn the user's open invitation into a share. False if there is none.
+     """
+-    insert_statement = (
+-        insert(ItemShare)
+-        .values(
+-            item_id=item_id,
+-            user_id=user_id,
+-            permission=permission,
+-            created_at=get_datetime_utc(),
++    statement = (
++        update(ItemShare)
++        .where(
++            col(ItemShare.item_id) == item_id,
++            col(ItemShare.user_id) == user_id,
++            is_open_invitation(get_datetime_utc()),
+         )
+-        .on_conflict_do_nothing(index_elements=["item_id", "user_id"])
++        .values(expires_at=None)
+         .returning(col(ItemShare.user_id))
+     )
+-    update_statement = (
+-        update(ItemShare)
+-        .where(col(ItemShare.item_id) == item_id, col(ItemShare.user_id) == user_id)
+-        .values(permission=permission)
++    accepted = session.exec(statement).first() is not None
++    session.commit()
++    return accepted
++
++
++def decline_invitation(
++    *, session: Session, item_id: uuid.UUID, user_id: uuid.UUID
++) -> bool:
++    """
++    Remove the user's open invitation. False if there is none.
++    """
++    statement = (
++        delete(ItemShare)
++        .where(
++            col(ItemShare.item_id) == item_id,
++            col(ItemShare.user_id) == user_id,
++            is_open_invitation(get_datetime_utc()),
++        )
+         .returning(col(ItemShare.user_id))
+     )
+-    while True:
+-        inserted = session.exec(insert_statement).first() is not None
+-        # Nothing to update means the share was removed in between: insert again
+-        if inserted or session.exec(update_statement).first() is not None:
+-            session.commit()
+-            return inserted
++    declined = session.exec(statement).first() is not None
++    session.commit()
++    return declined
+diff --git a/backend/app/email-templates/item_shared.html b/backend/app/email-templates/item_shared.html
+index a011788..2a12580 100644
+--- a/backend/app/email-templates/item_shared.html
++++ b/backend/app/email-templates/item_shared.html
+@@ -1 +1 @@
+-<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd"><html dir="ltr" lang="en"><head><meta name="viewport" content="width=device-width, initial-scale=1.0"/><meta content="text/html; charset=UTF-8" http-equiv="Content-Type"/><meta name="x-apple-disable-message-reformatting"/><title>{{ project_name }} - Item shared with you</title></head><body style="background-color:#f4f7f6;margin:0;padding:0"><!--$--><!--html--><!--head--><div style="display:none;overflow:hidden;line-height:1px;opacity:0;max-height:0;max-width:0" data-skip-in-text="true">An item was shared with you on {{ project_name }}<div> ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿</div></div><!--body--><table border="0" width="100%" cellPadding="0" cellSpacing="0" role="presentation" align="center"><tbody><tr><td style="background-color:#f4f7f6;color:#1e293b;font-family:-apple-system, BlinkMacSystemFont, &quot;Segoe UI&quot;, Helvetica, Arial, sans-serif;margin:0;padding:32px 12px"><table align="center" width="100%" border="0" cellPadding="0" cellSpacing="0" role="presentation" style="max-width:560px;background-color:#ffffff;border:1px solid #dce7e5;border-radius:8px;box-sizing:border-box;margin:0 auto;width:100%"><tbody><tr style="width:100%"><td><table align="center" width="100%" border="0" cellPadding="0" cellSpacing="0" role="presentation"><tbody style="width:100%"><tr style="width:100%"><td data-id="__react-email-column" style="padding:40px 36px 32px"><table align="center" width="100%" border="0" cellPadding="0" cellSpacing="0" role="presentation"><tbody><tr><td><hr style="width:32px;border:0;border-top:3px solid #00897b;margin:0 0 16px"/><p style="font-size:13px;line-height:20px;color:#334155;font-weight:700;letter-spacing:1px;margin:0 0 32px;text-transform:uppercase;margin-top:0;margin-right:0;margin-bottom:32px;margin-left:0">{{ project_name }}</p></td></tr></tbody></table><table align="center" width="100%" border="0" cellPadding="0" cellSpacing="0" role="presentation"><tbody><tr><td><h1 style="color:#17212b;font-size:26px;font-weight:700;letter-spacing:-0.3px;line-height:34px;margin:0 0 20px">An item was shared with you</h1><p style="font-size:15px;line-height:26px;color:#334155;margin:0 0 18px;margin-top:0;margin-right:0;margin-bottom:18px;margin-left:0">Hi,</p><p style="font-size:15px;line-height:26px;color:#334155;margin:0 0 18px;margin-top:0;margin-right:0;margin-bottom:18px;margin-left:0">You have been given access to an item on <!-- -->{{ project_name }}<!-- -->:</p><table align="center" width="100%" border="0" cellPadding="0" cellSpacing="0" role="presentation" style="background-color:#f2f8f7;border-left:3px solid #00897b;margin:24px 0 28px;padding:6px 18px"><tbody><tr><td><p style="font-size:14px;line-height:24px;margin:12px 0;margin-top:12px;margin-right:0;margin-bottom:12px;margin-left:0"><span style="color:#64748b;font-size:11px;font-weight:700;letter-spacing:1px;line-height:16px;text-transform:uppercase">Item</span><br/><span style="color:#1e293b;font-family:Consolas, &quot;Courier New&quot;, monospace;font-size:14px;font-weight:700;line-height:22px;word-break:break-all">{{ item_title }}</span></p><p style="font-size:14px;line-height:24px;margin:12px 0;margin-top:12px;margin-right:0;margin-bottom:12px;margin-left:0"><span style="color:#64748b;font-size:11px;font-weight:700;letter-spacing:1px;line-height:16px;text-transform:uppercase">Shared by</span><br/><span style="color:#1e293b;font-family:Consolas, &quot;Courier New&quot;, monospace;font-size:14px;font-weight:700;line-height:22px;word-break:break-all">{{ shared_by }}</span></p></td></tr></tbody></table><p style="font-size:15px;line-height:26px;color:#334155;margin:0 0 18px;margin-top:0;margin-right:0;margin-bottom:18px;margin-left:0">Sign in to your dashboard to see it:</p><a href="{{ link }}" style="line-height:20px;text-decoration:none;display:inline-block;max-width:100%;mso-padding-alt:0px;background-color:#00796b;border-radius:6px;color:#ffffff;font-size:14px;font-weight:700;margin:8px 0 28px;padding:13px 28px;text-align:center;padding-top:13px;padding-right:28px;padding-bottom:13px;padding-left:28px" target="_blank"><span><!--[if mso]><i style="mso-font-width:466.6666666666667%;mso-text-raise:19.5" hidden>&#8202;&#8202;&#8202;</i><![endif]--></span><span style="max-width:100%;display:inline-block;line-height:120%;mso-padding-alt:0px;mso-text-raise:9.75px">Go to Dashboard</span><span><!--[if mso]><i style="mso-font-width:466.6666666666667%" hidden>&#8202;&#8202;&#8202;&#8203;</i><![endif]--></span></a><p style="font-size:14px;line-height:23px;color:#64748b;margin:0 0 16px;margin-top:0;margin-right:0;margin-bottom:16px;margin-left:0">Or copy and paste this link into your browser:<br/><a href="{{ link }}" style="color:#00695c;text-decoration-line:none;text-decoration:underline;word-break:break-all" target="_blank">{{ link }}</a></p></td></tr></tbody></table><hr style="width:100%;border:0;border-top:1px solid #dce7e5;margin:36px 0 18px"/><table align="center" width="100%" border="0" cellPadding="0" cellSpacing="0" role="presentation"><tbody><tr><td><p style="font-size:12px;line-height:20px;color:#64748b;margin:0;margin-top:0;margin-bottom:0;margin-left:0;margin-right:0">© <!-- -->2026<!-- --> <!-- -->{{ project_name }}<!-- -->. All rights reserved.</p></td></tr></tbody></table></td></tr></tbody></table></td></tr></tbody></table></td></tr></tbody></table><!--/$--></body></html>
+\ No newline at end of file
++<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd"><html dir="ltr" lang="en"><head><meta name="viewport" content="width=device-width, initial-scale=1.0"/><meta content="text/html; charset=UTF-8" http-equiv="Content-Type"/><meta name="x-apple-disable-message-reformatting"/><title>{{ project_name }} - Invitation to an item</title></head><body style="background-color:#f4f7f6;margin:0;padding:0"><!--$--><!--html--><!--head--><div style="display:none;overflow:hidden;line-height:1px;opacity:0;max-height:0;max-width:0" data-skip-in-text="true">You are invited to an item on {{ project_name }}<div> ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿</div></div><!--body--><table border="0" width="100%" cellPadding="0" cellSpacing="0" role="presentation" align="center"><tbody><tr><td style="background-color:#f4f7f6;color:#1e293b;font-family:-apple-system, BlinkMacSystemFont, &quot;Segoe UI&quot;, Helvetica, Arial, sans-serif;margin:0;padding:32px 12px"><table align="center" width="100%" border="0" cellPadding="0" cellSpacing="0" role="presentation" style="max-width:560px;background-color:#ffffff;border:1px solid #dce7e5;border-radius:8px;box-sizing:border-box;margin:0 auto;width:100%"><tbody><tr style="width:100%"><td><table align="center" width="100%" border="0" cellPadding="0" cellSpacing="0" role="presentation"><tbody style="width:100%"><tr style="width:100%"><td data-id="__react-email-column" style="padding:40px 36px 32px"><table align="center" width="100%" border="0" cellPadding="0" cellSpacing="0" role="presentation"><tbody><tr><td><hr style="width:32px;border:0;border-top:3px solid #00897b;margin:0 0 16px"/><p style="font-size:13px;line-height:20px;color:#334155;font-weight:700;letter-spacing:1px;margin:0 0 32px;text-transform:uppercase;margin-top:0;margin-right:0;margin-bottom:32px;margin-left:0">{{ project_name }}</p></td></tr></tbody></table><table align="center" width="100%" border="0" cellPadding="0" cellSpacing="0" role="presentation"><tbody><tr><td><h1 style="color:#17212b;font-size:26px;font-weight:700;letter-spacing:-0.3px;line-height:34px;margin:0 0 20px">You are invited to an item</h1><p style="font-size:15px;line-height:26px;color:#334155;margin:0 0 18px;margin-top:0;margin-right:0;margin-bottom:18px;margin-left:0">Hi,</p><p style="font-size:15px;line-height:26px;color:#334155;margin:0 0 18px;margin-top:0;margin-right:0;margin-bottom:18px;margin-left:0">You have been invited to an item on <!-- -->{{ project_name }}<!-- -->:</p><table align="center" width="100%" border="0" cellPadding="0" cellSpacing="0" role="presentation" style="background-color:#f2f8f7;border-left:3px solid #00897b;margin:24px 0 28px;padding:6px 18px"><tbody><tr><td><p style="font-size:14px;line-height:24px;margin:12px 0;margin-top:12px;margin-right:0;margin-bottom:12px;margin-left:0"><span style="color:#64748b;font-size:11px;font-weight:700;letter-spacing:1px;line-height:16px;text-transform:uppercase">Item</span><br/><span style="color:#1e293b;font-family:Consolas, &quot;Courier New&quot;, monospace;font-size:14px;font-weight:700;line-height:22px;word-break:break-all">{{ item_title }}</span></p><p style="font-size:14px;line-height:24px;margin:12px 0;margin-top:12px;margin-right:0;margin-bottom:12px;margin-left:0"><span style="color:#64748b;font-size:11px;font-weight:700;letter-spacing:1px;line-height:16px;text-transform:uppercase">Invited by</span><br/><span style="color:#1e293b;font-family:Consolas, &quot;Courier New&quot;, monospace;font-size:14px;font-weight:700;line-height:22px;word-break:break-all">{{ shared_by }}</span></p><p style="font-size:14px;line-height:24px;margin:12px 0;margin-top:12px;margin-right:0;margin-bottom:12px;margin-left:0"><span style="color:#64748b;font-size:11px;font-weight:700;letter-spacing:1px;line-height:16px;text-transform:uppercase">Accept until</span><br/><span style="color:#1e293b;font-family:Consolas, &quot;Courier New&quot;, monospace;font-size:14px;font-weight:700;line-height:22px;word-break:break-all">{{ expires_at }}</span></p></td></tr></tbody></table><p style="font-size:15px;line-height:26px;color:#334155;margin:0 0 18px;margin-top:0;margin-right:0;margin-bottom:18px;margin-left:0">You get access only once you accept. Sign in to respond to the invitation:</p><a href="{{ link }}" style="line-height:20px;text-decoration:none;display:inline-block;max-width:100%;mso-padding-alt:0px;background-color:#00796b;border-radius:6px;color:#ffffff;font-size:14px;font-weight:700;margin:8px 0 28px;padding:13px 28px;text-align:center;padding-top:13px;padding-right:28px;padding-bottom:13px;padding-left:28px" target="_blank"><span><!--[if mso]><i style="mso-font-width:466.6666666666667%;mso-text-raise:19.5" hidden>&#8202;&#8202;&#8202;</i><![endif]--></span><span style="max-width:100%;display:inline-block;line-height:120%;mso-padding-alt:0px;mso-text-raise:9.75px">Go to Dashboard</span><span><!--[if mso]><i style="mso-font-width:466.6666666666667%" hidden>&#8202;&#8202;&#8202;&#8203;</i><![endif]--></span></a><p style="font-size:14px;line-height:23px;color:#64748b;margin:0 0 16px;margin-top:0;margin-right:0;margin-bottom:16px;margin-left:0">Or copy and paste this link into your browser:<br/><a href="{{ link }}" style="color:#00695c;text-decoration-line:none;text-decoration:underline;word-break:break-all" target="_blank">{{ link }}</a></p></td></tr></tbody></table><hr style="width:100%;border:0;border-top:1px solid #dce7e5;margin:36px 0 18px"/><table align="center" width="100%" border="0" cellPadding="0" cellSpacing="0" role="presentation"><tbody><tr><td><p style="font-size:12px;line-height:20px;color:#64748b;margin:0;margin-top:0;margin-bottom:0;margin-left:0;margin-right:0">© <!-- -->2026<!-- --> <!-- -->{{ project_name }}<!-- -->. All rights reserved.</p></td></tr></tbody></table></td></tr></tbody></table></td></tr></tbody></table></td></tr></tbody></table><!--/$--></body></html>
+\ No newline at end of file
+diff --git a/backend/app/models.py b/backend/app/models.py
+index 4922858..fc396a8 100644
+--- a/backend/app/models.py
++++ b/backend/app/models.py
+@@ -106,6 +106,11 @@ class ItemAccess(StrEnum):
+     view = "view"
+ 
+ 
++class ShareStatus(StrEnum):
++    pending = "pending"
++    accepted = "accepted"
++
++
+ # Database model, no ORM relationships: rows are removed by database cascades
+ class ItemShare(SQLModel, table=True):
+     item_id: uuid.UUID = Field(
+@@ -116,6 +121,13 @@ class ItemShare(SQLModel, table=True):
+     )
+     permission: SharePermission = Field(sa_type=String(4))
+     created_at: datetime = Field(default_factory=get_datetime_utc)
++    # Who sent the invitation, unknown for shares older than invitations
++    invited_by_id: uuid.UUID | None = Field(
++        default=None, foreign_key="user.id", index=True, ondelete="SET NULL"
++    )
++    # None: accepted. Otherwise a pending invitation, lapsed once in the past.
++    # Only an accepted share grants access.
++    expires_at: datetime | None = None
+ 
+ 
+ # Properties to receive when sharing an item
+@@ -130,6 +142,8 @@ class ItemSharePublic(SQLModel):
+     user_id: uuid.UUID
+     email: EmailStr
+     permission: SharePermission
++    status: ShareStatus
++    expires_at: datetime | None
+ 
+ 
+ class ItemSharesPublic(SQLModel):
+@@ -137,6 +151,20 @@ class ItemSharesPublic(SQLModel):
+     count: int
+ 
+ 
++# An open invitation, as shown to the invited user
++class InvitationPublic(SQLModel):
++    item_id: uuid.UUID
++    item_title: str
++    permission: SharePermission
++    invited_by: EmailStr
++    expires_at: datetime
++
++
++class InvitationsPublic(SQLModel):
++    data: list[InvitationPublic]
++    count: int
++
++
+ # Properties to return via API, id is always required
+ class ItemPublic(ItemBase):
+     id: uuid.UUID
+diff --git a/backend/app/utils.py b/backend/app/utils.py
+index 4aa1310..452f76c 100644
+--- a/backend/app/utils.py
++++ b/backend/app/utils.py
+@@ -104,10 +104,11 @@ def generate_new_account_email(
+ 
+ 
+ def generate_item_shared_email(
+-    *, email_to: str, item_title: str, shared_by: str
++    *, email_to: str, item_title: str, shared_by: str, expires_at: datetime
+ ) -> EmailData:
+     project_name = settings.PROJECT_NAME
+-    subject = f'{project_name} - {shared_by} shared "{item_title}" with you'
++    subject = f'{project_name} - {shared_by} invited you to "{item_title}"'
++    expires = expires_at.astimezone(UTC)
+     # The template is not autoescaped, and title and name are user input
+     html_content = render_email_template(
+         template_name="item_shared.html",
+@@ -115,6 +116,7 @@ def generate_item_shared_email(
+             "project_name": settings.PROJECT_NAME,
+             "item_title": html.escape(item_title),
+             "shared_by": html.escape(shared_by),
++            "expires_at": f"{expires.day} {expires:%B %Y at %H:%M} UTC",
+             "email": email_to,
+             "link": settings.FRONTEND_HOST,
+         },
+diff --git a/backend/tests/api/routes/test_invitations.py b/backend/tests/api/routes/test_invitations.py
+new file mode 100644
+index 0000000..efc883c
+--- /dev/null
++++ b/backend/tests/api/routes/test_invitations.py
+@@ -0,0 +1,333 @@
++import uuid
++from collections.abc import Generator
++from datetime import datetime, timedelta
++from typing import Any
++from unittest.mock import MagicMock, patch
++
++import pytest
++from fastapi.testclient import TestClient
++from sqlmodel import Session
++
++from app.core.config import settings
++from app.models import Item, ItemShare, SharePermission, User, get_datetime_utc
++from tests.utils.item import create_random_item
++from tests.utils.user import authentication_token_from_email, create_random_user
++
++ITEMS = f"{settings.API_V1_STR}/items"
++INVITATIONS = f"{settings.API_V1_STR}/invitations"
++NOT_FOUND = {"detail": "Invitation not found"}
++
++
++@pytest.fixture(autouse=True)
++def send_email() -> Generator[MagicMock]:
++    """No test may reach SMTP; emails count as enabled."""
++    with (
++        patch("app.api.routes.item_shares.send_email") as mock,
++        patch("app.core.config.settings.SMTP_HOST", "smtp.example.com"),
++        patch("app.core.config.settings.EMAILS_FROM_EMAIL", "info@example.com"),
++    ):
++        yield mock
++
++
++def headers_for(client: TestClient, db: Session, user: User) -> dict[str, str]:
++    return authentication_token_from_email(client=client, email=user.email, db=db)
++
++
++class Setup:
++    def __init__(self, client: TestClient, db: Session) -> None:
++        self.client = client
++        self.db = db
++        self.item = create_random_item(db)
++        self.owner = db.get_one(User, self.item.owner_id)
++        self.user = create_random_user(db)
++        self.owner_headers = headers_for(client, db, self.owner)
++        self.headers = headers_for(client, db, self.user)
++        self.item_id = self.item.id
++        self.user_id = self.user.id
++        self.shares_url = f"{ITEMS}/{self.item_id}/shares"
++
++    def invite(self, permission: str = "view") -> dict[str, Any]:
++        response = self.client.post(
++            self.shares_url,
++            headers=self.owner_headers,
++            json={"email": self.user.email, "permission": permission},
++        )
++        assert response.status_code == 200
++        content: dict[str, Any] = response.json()
++        return content
++
++    def answer(self, action: str, headers: dict[str, str] | None = None) -> Any:
++        url = f"{INVITATIONS}/{self.item_id}/{action}"
++        return self.client.post(url, headers=headers or self.headers)
++
++    def invitations(self) -> dict[str, Any]:
++        response = self.client.get(f"{INVITATIONS}/", headers=self.headers)
++        assert response.status_code == 200
++        content: dict[str, Any] = response.json()
++        return content
++
++    def shares(self) -> dict[str, Any]:
++        response = self.client.get(self.shares_url, headers=self.owner_headers)
++        assert response.status_code == 200
++        content: dict[str, Any] = response.json()
++        return content
++
++    def lapse(self) -> None:
++        self.db.expire_all()
++        share = self.db.get_one(ItemShare, (self.item_id, self.user_id))
++        share.expires_at = get_datetime_utc() - timedelta(seconds=1)
++        self.db.add(share)
++        self.db.commit()
++
++    def assert_no_access(self) -> None:
++        url = f"{ITEMS}/{self.item_id}"
++        for response in (
++            self.client.get(url, headers=self.headers),
++            self.client.put(url, headers=self.headers, json={"title": "x"}),
++            self.client.delete(url, headers=self.headers),
++            self.client.get(f"{url}/shares", headers=self.headers),
++            self.client.delete(f"{url}/shares/{self.user_id}", headers=self.headers),
++        ):
++            assert response.status_code == 403
++        for params in ({}, {"scope": "shared"}, {"scope": "all"}):
++            response = self.client.get(f"{ITEMS}/", headers=self.headers, params=params)
++            assert response.json() == {"data": [], "count": 0}
++
++
++@pytest.mark.parametrize("permission", list(SharePermission))
++def test_pending_invitation_grants_nothing(
++    client: TestClient, db: Session, permission: SharePermission
++) -> None:
++    setup = Setup(client, db)
++    setup.invite(permission)
++    setup.assert_no_access()
++
++
++def test_read_invitations(client: TestClient, db: Session) -> None:
++    setup = Setup(client, db)
++    assert setup.invitations() == {"data": [], "count": 0}
++    invited = setup.invite("edit")
++
++    assert setup.invitations() == {
++        "data": [
++            {
++                "item_id": str(setup.item_id),
++                "item_title": setup.item.title,
++                "permission": "edit",
++                "invited_by": setup.owner.email,
++                "expires_at": invited["expires_at"],
++            }
++        ],
++        "count": 1,
++    }
++    # Only the invited user sees it
++    response = client.get(f"{INVITATIONS}/", headers=setup.owner_headers)
++    assert response.json() == {"data": [], "count": 0}
++
++
++def test_read_invitations_newest_first_and_paged(
++    client: TestClient, db: Session
++) -> None:
++    user = create_random_user(db)
++    now = get_datetime_utc()
++    items: list[Item] = []
++    for age in range(3):
++        item = create_random_item(db)
++        db.add(
++            ItemShare(
++                item_id=item.id,
++                user_id=user.id,
++                permission=SharePermission.view,
++                created_at=now - timedelta(days=age),
++                expires_at=now + timedelta(days=1),
++            )
++        )
++        items.append(item)
++    db.commit()
++    headers = headers_for(client, db, user)
++
++    for skip, item in enumerate(items):
++        response = client.get(
++            f"{INVITATIONS}/", headers=headers, params={"skip": skip, "limit": 1}
++        )
++        assert response.json()["count"] == 3
++        assert [i["item_id"] for i in response.json()["data"]] == [str(item.id)]
++
++
++@pytest.mark.parametrize("delete_inviter", [False, True])
++def test_invited_by_superuser(
++    client: TestClient,
++    db: Session,
++    superuser_token_headers: dict[str, str],
++    delete_inviter: bool,
++) -> None:
++    setup = Setup(client, db)
++    inviter = create_random_user(db)
++    inviter.is_superuser = True
++    db.add(inviter)
++    db.commit()
++    inviter_email, inviter_id = inviter.email, inviter.id
++    response = client.post(
++        setup.shares_url,
++        headers=headers_for(client, db, inviter),
++        json={"email": setup.user.email, "permission": "view"},
++    )
++    assert response.status_code == 200
++
++    if delete_inviter:
++        response = client.delete(
++            f"{settings.API_V1_STR}/users/{inviter_id}",
++            headers=superuser_token_headers,
++        )
++        assert response.status_code == 200
++
++    # The invitation outlives the inviter; the owner is then named
++    expected = setup.owner.email if delete_inviter else inviter_email
++    assert [i["invited_by"] for i in setup.invitations()["data"]] == [expected]
++
++
++@pytest.mark.parametrize("permission", list(SharePermission))
++def test_accept(client: TestClient, db: Session, permission: SharePermission) -> None:
++    setup = Setup(client, db)
++    setup.invite(permission)
++
++    response = setup.answer("accept")
++
++    assert response.status_code == 200
++    assert response.json() == {"message": "Invitation accepted successfully"}
++    assert setup.invitations() == {"data": [], "count": 0}
++    read = client.get(f"{ITEMS}/{setup.item_id}", headers=setup.headers)
++    assert read.json()["access"] == permission
++    listed = client.get(f"{ITEMS}/", headers=setup.headers, params={"scope": "shared"})
++    assert listed.json()["count"] == 1
++    [share] = setup.shares()["data"]
++    assert (share["status"], share["expires_at"]) == ("accepted", None)
++    # An accepted invitation is no longer open
++    for action in ("accept", "decline"):
++        response = setup.answer(action)
++        assert response.status_code == 404
++        assert response.json() == NOT_FOUND
++    assert setup.shares()["count"] == 1
++
++
++def test_decline_then_invite_again(
++    client: TestClient, db: Session, send_email: MagicMock
++) -> None:
++    setup = Setup(client, db)
++    setup.invite()
++
++    response = setup.answer("decline")
++
++    assert response.status_code == 200
++    assert response.json() == {"message": "Invitation declined successfully"}
++    assert setup.invitations() == {"data": [], "count": 0}
++    assert setup.shares() == {"data": [], "count": 0}
++    assert setup.answer("accept").status_code == 404
++    setup.assert_no_access()
++
++    assert setup.invite()["status"] == "pending"
++    assert setup.invitations()["count"] == 1
++    assert send_email.call_count == 2
++
++
++@pytest.mark.parametrize("action", ["accept", "decline"])
++def test_answer_without_invitation(
++    client: TestClient, db: Session, action: str
++) -> None:
++    setup = Setup(client, db)
++    setup.invite()
++    other = headers_for(client, db, create_random_user(db))
++
++    # Someone else's invitation, the owner, and an unknown item
++    for headers in (other, setup.owner_headers):
++        response = setup.answer(action, headers)
++        assert response.status_code == 404
++        assert response.json() == NOT_FOUND
++    response = client.post(
++        f"{INVITATIONS}/{uuid.uuid4()}/{action}", headers=setup.headers
++    )
++    assert response.status_code == 404
++    assert setup.invitations()["count"] == 1
++
++
++def test_lapsed_invitation_is_as_never_sent(
++    client: TestClient, db: Session, send_email: MagicMock
++) -> None:
++    setup = Setup(client, db)
++    setup.invite("edit")
++    setup.lapse()
++
++    assert setup.invitations() == {"data": [], "count": 0}
++    assert setup.shares() == {"data": [], "count": 0}
++    for action in ("accept", "decline"):
++        response = setup.answer(action)
++        assert response.status_code == 404
++        assert response.json() == NOT_FOUND
++    response = client.delete(
++        f"{setup.shares_url}/{setup.user_id}", headers=setup.owner_headers
++    )
++    assert response.status_code == 404
++    assert response.json() == {"detail": "Share not found"}
++    setup.assert_no_access()
++
++    invited = setup.invite("view")
++
++    lifetime = datetime.fromisoformat(invited["expires_at"]) - get_datetime_utc()
++    assert timedelta(days=14, minutes=-1) < lifetime <= timedelta(days=14)
++    assert invited["status"] == "pending"
++    assert send_email.call_count == 2
++    assert setup.answer("accept").status_code == 200
++
++
++def test_owner_withdraws_invitation(client: TestClient, db: Session) -> None:
++    setup = Setup(client, db)
++    setup.invite()
++
++    response = client.delete(
++        f"{setup.shares_url}/{setup.user_id}", headers=setup.owner_headers
++    )
++
++    assert response.status_code == 200
++    assert setup.invitations() == {"data": [], "count": 0}
++    assert setup.answer("accept").status_code == 404
++    setup.assert_no_access()
++
++
++def test_change_permission_while_pending(
++    client: TestClient, db: Session, send_email: MagicMock
++) -> None:
++    setup = Setup(client, db)
++    first = setup.invite("view")
++
++    second = setup.invite("edit")
++
++    assert second == {**first, "permission": "edit"}
++    send_email.assert_called_once()
++    assert setup.invitations()["data"][0]["permission"] == "edit"
++    setup.assert_no_access()
++
++
++def test_change_permission_once_accepted(
++    client: TestClient, db: Session, send_email: MagicMock
++) -> None:
++    setup = Setup(client, db)
++    setup.invite("view")
++    assert setup.answer("accept").status_code == 200
++
++    changed = setup.invite("edit")
++
++    assert (changed["status"], changed["expires_at"]) == ("accepted", None)
++    send_email.assert_called_once()
++    assert setup.invitations() == {"data": [], "count": 0}
++    read = client.get(f"{ITEMS}/{setup.item_id}", headers=setup.headers)
++    assert read.json()["access"] == "edit"
++
++
++def test_invitations_require_authentication(client: TestClient) -> None:
++    url = f"{INVITATIONS}/{uuid.uuid4()}"
++    for response in (
++        client.get(f"{INVITATIONS}/"),
++        client.post(f"{url}/accept"),
++        client.post(f"{url}/decline"),
++    ):
++        assert response.status_code == 401
+diff --git a/backend/tests/api/routes/test_item_shares.py b/backend/tests/api/routes/test_item_shares.py
+index 0bd50d8..ad18687 100644
+--- a/backend/tests/api/routes/test_item_shares.py
++++ b/backend/tests/api/routes/test_item_shares.py
+@@ -1,7 +1,7 @@
+ import uuid
+ from collections.abc import Generator
+ from concurrent.futures import ThreadPoolExecutor
+-from datetime import timedelta
++from datetime import UTC, datetime, timedelta
+ from threading import Barrier
+ from unittest.mock import MagicMock, patch
+ 
+@@ -25,6 +25,7 @@ from tests.utils.user import authentication_token_from_email, create_random_user
+ from tests.utils.utils import random_email, random_lower_string
+ 
+ ITEMS = f"{settings.API_V1_STR}/items"
++INVITATIONS = f"{settings.API_V1_STR}/invitations"
+ 
+ 
+ @pytest.fixture(autouse=True)
+@@ -97,15 +98,23 @@ def test_create_share(client: TestClient, db: Session) -> None:
+         json=share_body(recipient, "edit"),
+     )
+     assert response.status_code == 200
+-    assert response.json() == {
++    content = response.json()
++    expires_at = datetime.fromisoformat(content.pop("expires_at"))
++    lifetime = expires_at - get_datetime_utc()
++    assert timedelta(days=14, minutes=-1) < lifetime <= timedelta(days=14)
++    assert content == {
+         "item_id": str(item.id),
+         "user_id": str(recipient.id),
+         "email": recipient.email,
+         "permission": "edit",
++        "status": "pending",
+     }
+     assert shares_of(db, item) == {recipient.id: "edit"}
+ 
+-    read = client.get(f"{ITEMS}/{item.id}", headers=headers_for(client, db, recipient))
++    headers = headers_for(client, db, recipient)
++    url = f"{INVITATIONS}/{item.id}/accept"
++    assert client.post(url, headers=headers).status_code == 200
++    read = client.get(f"{ITEMS}/{item.id}", headers=headers)
+     assert read.status_code == 200
+     assert read.json()["access"] == "edit"
+ 
+@@ -171,9 +180,9 @@ def test_create_share_again_updates_permission(client: TestClient, db: Session)
+ 
+ 
+ def test_concurrent_first_shares_insert_once(db: Session) -> None:
+-    item, _ = make_item(db)
++    item, owner = make_item(db)
+     recipient = make_user(db)
+-    item_id, user_id = item.id, recipient.id
++    item_id, user_id, owner_id = item.id, recipient.id, owner.id
+     workers = 8
+     barrier = Barrier(workers)
+ 
+@@ -185,7 +194,8 @@ def test_concurrent_first_shares_insert_once(db: Session) -> None:
+                 item_id=item_id,
+                 user_id=user_id,
+                 permission=SharePermission.edit,
+-            )
++                invited_by_id=owner_id,
++            )[0]
+ 
+     with ThreadPoolExecutor(max_workers=workers) as pool:
+         results = list(pool.map(share, range(workers)))
+@@ -271,6 +281,8 @@ def test_read_shares(
+             "user_id": str(user.id),
+             "email": user.email,
+             "permission": permission,
++            "status": "accepted",
++            "expires_at": None,
+         }
+         for user, permission in ((inactive, "edit"), (viewer, "view"))
+     ]
+@@ -411,7 +423,7 @@ def test_manage_shares_item_not_found(
+ 
+ 
+ @pytest.mark.parametrize("full_name", ["Ada Lovelace", None])
+-def test_share_email_sent_on_first_share_only(
++def test_share_email_sent_once_per_invitation(
+     client: TestClient, db: Session, send_email: MagicMock, full_name: str | None
+ ) -> None:
+     item, _ = make_item(db)
+@@ -434,9 +446,20 @@ def test_share_email_sent_on_first_share_only(
+     kwargs = send_email.call_args.kwargs
+     assert kwargs["email_to"] == recipient.email
+     assert kwargs["subject"] == (
+-        f'{settings.PROJECT_NAME} - {shared_by} shared "{item.title}" with you'
++        f'{settings.PROJECT_NAME} - {shared_by} invited you to "{item.title}"'
+     )
+-    for text in (item.title, shared_by, f'href="{settings.FRONTEND_HOST}"'):
++    db.expire_all()
++    share_row = db.get_one(ItemShare, (item.id, recipient.id))
++    assert share_row.expires_at
++    until = share_row.expires_at.astimezone(UTC)
++    until_text = f"{until.day} {until:%B %Y at %H:%M} UTC"
++    for text in (
++        "invited",
++        until_text,
++        item.title,
++        shared_by,
++        f'href="{settings.FRONTEND_HOST}"',
++    ):
+         assert text in kwargs["html_content"]
+     assert "{{" not in kwargs["html_content"]
+ 
+@@ -467,7 +490,7 @@ def test_share_email_escapes_html(
+     kwargs = send_email.call_args.kwargs
+     assert kwargs["subject"] == (
+         f"{settings.PROJECT_NAME} - <b>Bo</b> & Co ({owner.email}) "
+-        'shared "<b>Tea</b> & biscuits" with you'
++        'invited you to "<b>Tea</b> & biscuits"'
+     )
+     html_content = kwargs["html_content"]
+     assert "<b>" not in html_content
+diff --git a/frontend/src/client/index.ts b/frontend/src/client/index.ts
+index f4fdf30..16ef840 100644
+--- a/frontend/src/client/index.ts
++++ b/frontend/src/client/index.ts
+@@ -1,4 +1,4 @@
+ // This file is auto-generated by @hey-api/openapi-ts
+ 
+-export { ItemsService, LoginService, type Options, PrivateService, UsersService, UtilsService } from './sdk.gen';
+-export type { Body_login_login_access_token, ClientOptions, HTTPValidationError, ItemCreate, ItemPublic, itemsCreateItemData, itemsCreateItemError, itemsCreateItemErrors, itemsCreateItemResponse, itemsCreateItemResponses, itemsDeleteItemData, itemsDeleteItemError, itemsDeleteItemErrors, itemsDeleteItemResponse, itemsDeleteItemResponses, ItemsPublic, itemsReadItemData, itemsReadItemError, itemsReadItemErrors, itemsReadItemResponse, itemsReadItemResponses, itemsReadItemsData, itemsReadItemsError, itemsReadItemsErrors, itemsReadItemsResponse, itemsReadItemsResponses, itemsUpdateItemData, itemsUpdateItemError, itemsUpdateItemErrors, itemsUpdateItemResponse, itemsUpdateItemResponses, ItemUpdate, loginLoginAccessTokenData, loginLoginAccessTokenError, loginLoginAccessTokenErrors, loginLoginAccessTokenResponse, loginLoginAccessTokenResponses, loginRecoverPasswordData, loginRecoverPasswordError, loginRecoverPasswordErrors, loginRecoverPasswordHtmlContentData, loginRecoverPasswordHtmlContentError, loginRecoverPasswordHtmlContentErrors, loginRecoverPasswordHtmlContentResponse, loginRecoverPasswordHtmlContentResponses, loginRecoverPasswordResponse, loginRecoverPasswordResponses, loginResetPasswordData, loginResetPasswordError, loginResetPasswordErrors, loginResetPasswordResponse, loginResetPasswordResponses, loginTestTokenData, loginTestTokenResponse, loginTestTokenResponses, Message, NewPassword, privateCreateUserData, privateCreateUserError, privateCreateUserErrors, privateCreateUserResponse, privateCreateUserResponses, PrivateUserCreate, Token, UpdatePassword, UserCreate, UserPublic, UserRegister, usersCreateUserData, usersCreateUserError, usersCreateUserErrors, usersCreateUserResponse, usersCreateUserResponses, usersDeleteUserData, usersDeleteUserError, usersDeleteUserErrors, usersDeleteUserMeData, usersDeleteUserMeResponse, usersDeleteUserMeResponses, usersDeleteUserResponse, usersDeleteUserResponses, UsersPublic, usersReadUserByIdData, usersReadUserByIdError, usersReadUserByIdErrors, usersReadUserByIdResponse, usersReadUserByIdResponses, usersReadUserMeData, usersReadUserMeResponse, usersReadUserMeResponses, usersReadUsersData, usersReadUsersError, usersReadUsersErrors, usersReadUsersResponse, usersReadUsersResponses, usersRegisterUserData, usersRegisterUserError, usersRegisterUserErrors, usersRegisterUserResponse, usersRegisterUserResponses, usersUpdatePasswordMeData, usersUpdatePasswordMeError, usersUpdatePasswordMeErrors, usersUpdatePasswordMeResponse, usersUpdatePasswordMeResponses, usersUpdateUserData, usersUpdateUserError, usersUpdateUserErrors, usersUpdateUserMeData, usersUpdateUserMeError, usersUpdateUserMeErrors, usersUpdateUserMeResponse, usersUpdateUserMeResponses, usersUpdateUserResponse, usersUpdateUserResponses, UserUpdate, UserUpdateMe, utilsHealthCheckData, utilsHealthCheckResponse, utilsHealthCheckResponses, utilsTestEmailData, utilsTestEmailError, utilsTestEmailErrors, utilsTestEmailResponse, utilsTestEmailResponses, ValidationError } from './types.gen';
++export { InvitationsService, ItemsService, LoginService, type Options, PrivateService, UsersService, UtilsService } from './sdk.gen';
++export type { Body_login_login_access_token, ClientOptions, HTTPValidationError, InvitationPublic, invitationsAcceptInvitationData, invitationsAcceptInvitationError, invitationsAcceptInvitationErrors, invitationsAcceptInvitationResponse, invitationsAcceptInvitationResponses, invitationsDeclineInvitationData, invitationsDeclineInvitationError, invitationsDeclineInvitationErrors, invitationsDeclineInvitationResponse, invitationsDeclineInvitationResponses, InvitationsPublic, invitationsReadInvitationsData, invitationsReadInvitationsError, invitationsReadInvitationsErrors, invitationsReadInvitationsResponse, invitationsReadInvitationsResponses, ItemAccess, ItemCreate, ItemPublic, itemsCreateItemData, itemsCreateItemError, itemsCreateItemErrors, itemsCreateItemResponse, itemsCreateItemResponses, itemsCreateItemShareData, itemsCreateItemShareError, itemsCreateItemShareErrors, itemsCreateItemShareResponse, itemsCreateItemShareResponses, itemsDeleteItemData, itemsDeleteItemError, itemsDeleteItemErrors, itemsDeleteItemResponse, itemsDeleteItemResponses, itemsDeleteItemShareData, itemsDeleteItemShareError, itemsDeleteItemShareErrors, itemsDeleteItemShareResponse, itemsDeleteItemShareResponses, ItemShareCreate, ItemSharePublic, ItemSharesPublic, ItemsPublic, itemsReadItemData, itemsReadItemError, itemsReadItemErrors, itemsReadItemResponse, itemsReadItemResponses, itemsReadItemsData, itemsReadItemsError, itemsReadItemsErrors, itemsReadItemSharesData, itemsReadItemSharesError, itemsReadItemSharesErrors, itemsReadItemSharesResponse, itemsReadItemSharesResponses, itemsReadItemsResponse, itemsReadItemsResponses, itemsUpdateItemData, itemsUpdateItemError, itemsUpdateItemErrors, itemsUpdateItemResponse, itemsUpdateItemResponses, ItemUpdate, loginLoginAccessTokenData, loginLoginAccessTokenError, loginLoginAccessTokenErrors, loginLoginAccessTokenResponse, loginLoginAccessTokenResponses, loginRecoverPasswordData, loginRecoverPasswordError, loginRecoverPasswordErrors, loginRecoverPasswordHtmlContentData, loginRecoverPasswordHtmlContentError, loginRecoverPasswordHtmlContentErrors, loginRecoverPasswordHtmlContentResponse, loginRecoverPasswordHtmlContentResponses, loginRecoverPasswordResponse, loginRecoverPasswordResponses, loginResetPasswordData, loginResetPasswordError, loginResetPasswordErrors, loginResetPasswordResponse, loginResetPasswordResponses, loginTestTokenData, loginTestTokenResponse, loginTestTokenResponses, Message, NewPassword, privateCreateUserData, privateCreateUserError, privateCreateUserErrors, privateCreateUserResponse, privateCreateUserResponses, PrivateUserCreate, SharePermission, ShareStatus, Token, UpdatePassword, UserCreate, UserPublic, UserRegister, usersCreateUserData, usersCreateUserError, usersCreateUserErrors, usersCreateUserResponse, usersCreateUserResponses, usersDeleteUserData, usersDeleteUserError, usersDeleteUserErrors, usersDeleteUserMeData, usersDeleteUserMeResponse, usersDeleteUserMeResponses, usersDeleteUserResponse, usersDeleteUserResponses, UsersPublic, usersReadUserByIdData, usersReadUserByIdError, usersReadUserByIdErrors, usersReadUserByIdResponse, usersReadUserByIdResponses, usersReadUserMeData, usersReadUserMeResponse, usersReadUserMeResponses, usersReadUsersData, usersReadUsersError, usersReadUsersErrors, usersReadUsersResponse, usersReadUsersResponses, usersRegisterUserData, usersRegisterUserError, usersRegisterUserErrors, usersRegisterUserResponse, usersRegisterUserResponses, usersUpdatePasswordMeData, usersUpdatePasswordMeError, usersUpdatePasswordMeErrors, usersUpdatePasswordMeResponse, usersUpdatePasswordMeResponses, usersUpdateUserData, usersUpdateUserError, usersUpdateUserErrors, usersUpdateUserMeData, usersUpdateUserMeError, usersUpdateUserMeErrors, usersUpdateUserMeResponse, usersUpdateUserMeResponses, usersUpdateUserResponse, usersUpdateUserResponses, UserUpdate, UserUpdateMe, utilsHealthCheckData, utilsHealthCheckResponse, utilsHealthCheckResponses, utilsTestEmailData, utilsTestEmailError, utilsTestEmailErrors, utilsTestEmailResponse, utilsTestEmailResponses, ValidationError } from './types.gen';
+diff --git a/frontend/src/client/sdk.gen.ts b/frontend/src/client/sdk.gen.ts
+index b1dd2cf..93ffc5c 100644
+--- a/frontend/src/client/sdk.gen.ts
++++ b/frontend/src/client/sdk.gen.ts
+@@ -2,7 +2,7 @@
+ 
+ import { type Client, type Options as Options2, type TDataShape, urlSearchParamsBodySerializer } from './client';
+ import { client } from './client.gen';
+-import type { itemsCreateItemData, itemsCreateItemErrors, itemsCreateItemResponses, itemsDeleteItemData, itemsDeleteItemErrors, itemsDeleteItemResponses, itemsReadItemData, itemsReadItemErrors, itemsReadItemResponses, itemsReadItemsData, itemsReadItemsErrors, itemsReadItemsResponses, itemsUpdateItemData, itemsUpdateItemErrors, itemsUpdateItemResponses, loginLoginAccessTokenData, loginLoginAccessTokenErrors, loginLoginAccessTokenResponses, loginRecoverPasswordData, loginRecoverPasswordErrors, loginRecoverPasswordHtmlContentData, loginRecoverPasswordHtmlContentErrors, loginRecoverPasswordHtmlContentResponses, loginRecoverPasswordResponses, loginResetPasswordData, loginResetPasswordErrors, loginResetPasswordResponses, loginTestTokenData, loginTestTokenResponses, privateCreateUserData, privateCreateUserErrors, privateCreateUserResponses, usersCreateUserData, usersCreateUserErrors, usersCreateUserResponses, usersDeleteUserData, usersDeleteUserErrors, usersDeleteUserMeData, usersDeleteUserMeResponses, usersDeleteUserResponses, usersReadUserByIdData, usersReadUserByIdErrors, usersReadUserByIdResponses, usersReadUserMeData, usersReadUserMeResponses, usersReadUsersData, usersReadUsersErrors, usersReadUsersResponses, usersRegisterUserData, usersRegisterUserErrors, usersRegisterUserResponses, usersUpdatePasswordMeData, usersUpdatePasswordMeErrors, usersUpdatePasswordMeResponses, usersUpdateUserData, usersUpdateUserErrors, usersUpdateUserMeData, usersUpdateUserMeErrors, usersUpdateUserMeResponses, usersUpdateUserResponses, utilsHealthCheckData, utilsHealthCheckResponses, utilsTestEmailData, utilsTestEmailErrors, utilsTestEmailResponses } from './types.gen';
++import type { invitationsAcceptInvitationData, invitationsAcceptInvitationErrors, invitationsAcceptInvitationResponses, invitationsDeclineInvitationData, invitationsDeclineInvitationErrors, invitationsDeclineInvitationResponses, invitationsReadInvitationsData, invitationsReadInvitationsErrors, invitationsReadInvitationsResponses, itemsCreateItemData, itemsCreateItemErrors, itemsCreateItemResponses, itemsCreateItemShareData, itemsCreateItemShareErrors, itemsCreateItemShareResponses, itemsDeleteItemData, itemsDeleteItemErrors, itemsDeleteItemResponses, itemsDeleteItemShareData, itemsDeleteItemShareErrors, itemsDeleteItemShareResponses, itemsReadItemData, itemsReadItemErrors, itemsReadItemResponses, itemsReadItemsData, itemsReadItemsErrors, itemsReadItemSharesData, itemsReadItemSharesErrors, itemsReadItemSharesResponses, itemsReadItemsResponses, itemsUpdateItemData, itemsUpdateItemErrors, itemsUpdateItemResponses, loginLoginAccessTokenData, loginLoginAccessTokenErrors, loginLoginAccessTokenResponses, loginRecoverPasswordData, loginRecoverPasswordErrors, loginRecoverPasswordHtmlContentData, loginRecoverPasswordHtmlContentErrors, loginRecoverPasswordHtmlContentResponses, loginRecoverPasswordResponses, loginResetPasswordData, loginResetPasswordErrors, loginResetPasswordResponses, loginTestTokenData, loginTestTokenResponses, privateCreateUserData, privateCreateUserErrors, privateCreateUserResponses, usersCreateUserData, usersCreateUserErrors, usersCreateUserResponses, usersDeleteUserData, usersDeleteUserErrors, usersDeleteUserMeData, usersDeleteUserMeResponses, usersDeleteUserResponses, usersReadUserByIdData, usersReadUserByIdErrors, usersReadUserByIdResponses, usersReadUserMeData, usersReadUserMeResponses, usersReadUsersData, usersReadUsersErrors, usersReadUsersResponses, usersRegisterUserData, usersRegisterUserErrors, usersRegisterUserResponses, usersUpdatePasswordMeData, usersUpdatePasswordMeErrors, usersUpdatePasswordMeResponses, usersUpdateUserData, usersUpdateUserErrors, usersUpdateUserMeData, usersUpdateUserMeErrors, usersUpdateUserMeResponses, usersUpdateUserResponses, utilsHealthCheckData, utilsHealthCheckResponses, utilsTestEmailData, utilsTestEmailErrors, utilsTestEmailResponses } from './types.gen';
+ 
+ export type Options<TData extends TDataShape = TDataShape, ThrowOnError extends boolean = boolean, TResponse = unknown> = Options2<TData, ThrowOnError, TResponse> & {
+     /**
+@@ -289,6 +289,9 @@ export class ItemsService {
+      * Read Items
+      *
+      * Retrieve items.
++     *
++     * Without `scope`: own items (superusers: all items). `shared`: items shared
++     * with you. `all`: own items and items shared with you.
+      */
+     public static readItems<ThrowOnError extends boolean = true>(options?: Options<itemsReadItemsData, ThrowOnError>) {
+         return (options?.client ?? client).get<itemsReadItemsResponses, itemsReadItemsErrors, ThrowOnError>({
+@@ -362,6 +365,99 @@ export class ItemsService {
+             }
+         });
+     }
++    
++    /**
++     * Read Item Shares
++     *
++     * Retrieve the shares of an item, including open invitations.
++     */
++    public static readItemShares<ThrowOnError extends boolean = true>(options: Options<itemsReadItemSharesData, ThrowOnError>) {
++        return (options.client ?? client).get<itemsReadItemSharesResponses, itemsReadItemSharesErrors, ThrowOnError>({
++            responseType: 'json',
++            security: [{ scheme: 'bearer', type: 'http' }],
++            url: '/api/v1/items/{id}/shares',
++            ...options
++        });
++    }
++    
++    /**
++     * Create Item Share
++     *
++     * Invite a user to an item, or change the permission of an existing share.
++     *
++     * The share takes effect once the invited user accepts it.
++     */
++    public static createItemShare<ThrowOnError extends boolean = true>(options: Options<itemsCreateItemShareData, ThrowOnError>) {
++        return (options.client ?? client).post<itemsCreateItemShareResponses, itemsCreateItemShareErrors, ThrowOnError>({
++            responseType: 'json',
++            security: [{ scheme: 'bearer', type: 'http' }],
++            url: '/api/v1/items/{id}/shares',
++            ...options,
++            headers: {
++                'Content-Type': 'application/json',
++                ...options.headers
++            }
++        });
++    }
++    
++    /**
++     * Delete Item Share
++     *
++     * Remove a share or withdraw an invitation. Recipients may remove their own
++     * accepted share; open invitations they decline instead.
++     */
++    public static deleteItemShare<ThrowOnError extends boolean = true>(options: Options<itemsDeleteItemShareData, ThrowOnError>) {
++        return (options.client ?? client).delete<itemsDeleteItemShareResponses, itemsDeleteItemShareErrors, ThrowOnError>({
++            responseType: 'json',
++            security: [{ scheme: 'bearer', type: 'http' }],
++            url: '/api/v1/items/{id}/shares/{user_id}',
++            ...options
++        });
++    }
++}
++
++export class InvitationsService {
++    /**
++     * Read Invitations
++     *
++     * Retrieve your open invitations.
++     */
++    public static readInvitations<ThrowOnError extends boolean = true>(options?: Options<invitationsReadInvitationsData, ThrowOnError>) {
++        return (options?.client ?? client).get<invitationsReadInvitationsResponses, invitationsReadInvitationsErrors, ThrowOnError>({
++            responseType: 'json',
++            security: [{ scheme: 'bearer', type: 'http' }],
++            url: '/api/v1/invitations/',
++            ...options
++        });
++    }
++    
++    /**
++     * Accept Invitation
++     *
++     * Accept an open invitation.
++     */
++    public static acceptInvitation<ThrowOnError extends boolean = true>(options: Options<invitationsAcceptInvitationData, ThrowOnError>) {
++        return (options.client ?? client).post<invitationsAcceptInvitationResponses, invitationsAcceptInvitationErrors, ThrowOnError>({
++            responseType: 'json',
++            security: [{ scheme: 'bearer', type: 'http' }],
++            url: '/api/v1/invitations/{item_id}/accept',
++            ...options
++        });
++    }
++    
++    /**
++     * Decline Invitation
++     *
++     * Decline an open invitation.
++     */
++    public static declineInvitation<ThrowOnError extends boolean = true>(options: Options<invitationsDeclineInvitationData, ThrowOnError>) {
++        return (options.client ?? client).post<invitationsDeclineInvitationResponses, invitationsDeclineInvitationErrors, ThrowOnError>({
++            responseType: 'json',
++            security: [{ scheme: 'bearer', type: 'http' }],
++            url: '/api/v1/invitations/{item_id}/decline',
++            ...options
++        });
++    }
+ }
+ 
+ export class PrivateService {
+diff --git a/frontend/src/client/types.gen.ts b/frontend/src/client/types.gen.ts
+index 6252d88..8fe1bf8 100644
+--- a/frontend/src/client/types.gen.ts
++++ b/frontend/src/client/types.gen.ts
+@@ -44,6 +44,48 @@ export type HTTPValidationError = {
+     detail?: Array<ValidationError>;
+ };
+ 
++/**
++ * InvitationPublic
++ */
++export type InvitationPublic = {
++    /**
++     * Item Id
++     */
++    item_id: string;
++    /**
++     * Item Title
++     */
++    item_title: string;
++    permission: SharePermission;
++    /**
++     * Invited By
++     */
++    invited_by: string;
++    /**
++     * Expires At
++     */
++    expires_at: string;
++};
++
++/**
++ * InvitationsPublic
++ */
++export type InvitationsPublic = {
++    /**
++     * Data
++     */
++    data: Array<InvitationPublic>;
++    /**
++     * Count
++     */
++    count: number;
++};
++
++/**
++ * ItemAccess
++ */
++export type ItemAccess = 'owner' | 'edit' | 'view';
++
+ /**
+  * ItemCreate
+  */
+@@ -82,6 +124,56 @@ export type ItemPublic = {
+      * Created At
+      */
+     created_at?: string | null;
++    access: ItemAccess;
++};
++
++/**
++ * ItemShareCreate
++ */
++export type ItemShareCreate = {
++    /**
++     * Email
++     */
++    email: string;
++    permission: SharePermission;
++};
++
++/**
++ * ItemSharePublic
++ */
++export type ItemSharePublic = {
++    /**
++     * Item Id
++     */
++    item_id: string;
++    /**
++     * User Id
++     */
++    user_id: string;
++    /**
++     * Email
++     */
++    email: string;
++    permission: SharePermission;
++    status: ShareStatus;
++    /**
++     * Expires At
++     */
++    expires_at: string | null;
++};
++
++/**
++ * ItemSharesPublic
++ */
++export type ItemSharesPublic = {
++    /**
++     * Data
++     */
++    data: Array<ItemSharePublic>;
++    /**
++     * Count
++     */
++    count: number;
+ };
+ 
+ /**
+@@ -158,6 +250,16 @@ export type PrivateUserCreate = {
+     is_verified?: boolean;
+ };
+ 
++/**
++ * SharePermission
++ */
++export type SharePermission = 'view' | 'edit';
++
++/**
++ * ShareStatus
++ */
++export type ShareStatus = 'pending' | 'accepted';
++
+ /**
+  * Token
+  */
+@@ -784,6 +886,10 @@ export type itemsReadItemsData = {
+          * Limit
+          */
+         limit?: number;
++        /**
++         * Scope
++         */
++        scope?: 'shared' | 'all' | null;
+     };
+     url: '/api/v1/items/';
+ };
+@@ -921,6 +1027,203 @@ export type itemsUpdateItemResponses = {
+ 
+ export type itemsUpdateItemResponse = itemsUpdateItemResponses[keyof itemsUpdateItemResponses];
+ 
++export type itemsReadItemSharesData = {
++    body?: never;
++    path: {
++        /**
++         * Id
++         */
++        id: string;
++    };
++    query?: {
++        /**
++         * Skip
++         */
++        skip?: number;
++        /**
++         * Limit
++         */
++        limit?: number;
++    };
++    url: '/api/v1/items/{id}/shares';
++};
++
++export type itemsReadItemSharesErrors = {
++    /**
++     * Validation Error
++     */
++    422: HTTPValidationError;
++};
++
++export type itemsReadItemSharesError = itemsReadItemSharesErrors[keyof itemsReadItemSharesErrors];
++
++export type itemsReadItemSharesResponses = {
++    /**
++     * Successful Response
++     */
++    200: ItemSharesPublic;
++};
++
++export type itemsReadItemSharesResponse = itemsReadItemSharesResponses[keyof itemsReadItemSharesResponses];
++
++export type itemsCreateItemShareData = {
++    body: ItemShareCreate;
++    path: {
++        /**
++         * Id
++         */
++        id: string;
++    };
++    query?: never;
++    url: '/api/v1/items/{id}/shares';
++};
++
++export type itemsCreateItemShareErrors = {
++    /**
++     * Validation Error
++     */
++    422: HTTPValidationError;
++};
++
++export type itemsCreateItemShareError = itemsCreateItemShareErrors[keyof itemsCreateItemShareErrors];
++
++export type itemsCreateItemShareResponses = {
++    /**
++     * Successful Response
++     */
++    200: ItemSharePublic;
++};
++
++export type itemsCreateItemShareResponse = itemsCreateItemShareResponses[keyof itemsCreateItemShareResponses];
++
++export type itemsDeleteItemShareData = {
++    body?: never;
++    path: {
++        /**
++         * Id
++         */
++        id: string;
++        /**
++         * User Id
++         */
++        user_id: string;
++    };
++    query?: never;
++    url: '/api/v1/items/{id}/shares/{user_id}';
++};
++
++export type itemsDeleteItemShareErrors = {
++    /**
++     * Validation Error
++     */
++    422: HTTPValidationError;
++};
++
++export type itemsDeleteItemShareError = itemsDeleteItemShareErrors[keyof itemsDeleteItemShareErrors];
++
++export type itemsDeleteItemShareResponses = {
++    /**
++     * Successful Response
++     */
++    200: Message;
++};
++
++export type itemsDeleteItemShareResponse = itemsDeleteItemShareResponses[keyof itemsDeleteItemShareResponses];
++
++export type invitationsReadInvitationsData = {
++    body?: never;
++    path?: never;
++    query?: {
++        /**
++         * Skip
++         */
++        skip?: number;
++        /**
++         * Limit
++         */
++        limit?: number;
++    };
++    url: '/api/v1/invitations/';
++};
++
++export type invitationsReadInvitationsErrors = {
++    /**
++     * Validation Error
++     */
++    422: HTTPValidationError;
++};
++
++export type invitationsReadInvitationsError = invitationsReadInvitationsErrors[keyof invitationsReadInvitationsErrors];
++
++export type invitationsReadInvitationsResponses = {
++    /**
++     * Successful Response
++     */
++    200: InvitationsPublic;
++};
++
++export type invitationsReadInvitationsResponse = invitationsReadInvitationsResponses[keyof invitationsReadInvitationsResponses];
++
++export type invitationsAcceptInvitationData = {
++    body?: never;
++    path: {
++        /**
++         * Item Id
++         */
++        item_id: string;
++    };
++    query?: never;
++    url: '/api/v1/invitations/{item_id}/accept';
++};
++
++export type invitationsAcceptInvitationErrors = {
++    /**
++     * Validation Error
++     */
++    422: HTTPValidationError;
++};
++
++export type invitationsAcceptInvitationError = invitationsAcceptInvitationErrors[keyof invitationsAcceptInvitationErrors];
++
++export type invitationsAcceptInvitationResponses = {
++    /**
++     * Successful Response
++     */
++    200: Message;
++};
++
++export type invitationsAcceptInvitationResponse = invitationsAcceptInvitationResponses[keyof invitationsAcceptInvitationResponses];
++
++export type invitationsDeclineInvitationData = {
++    body?: never;
++    path: {
++        /**
++         * Item Id
++         */
++        item_id: string;
++    };
++    query?: never;
++    url: '/api/v1/invitations/{item_id}/decline';
++};
++
++export type invitationsDeclineInvitationErrors = {
++    /**
++     * Validation Error
++     */
++    422: HTTPValidationError;
++};
++
++export type invitationsDeclineInvitationError = invitationsDeclineInvitationErrors[keyof invitationsDeclineInvitationErrors];
++
++export type invitationsDeclineInvitationResponses = {
++    /**
++     * Successful Response
++     */
++    200: Message;
++};
++
++export type invitationsDeclineInvitationResponse = invitationsDeclineInvitationResponses[keyof invitationsDeclineInvitationResponses];
++
+ export type privateCreateUserData = {
+     body: PrivateUserCreate;
+     path?: never;
+diff --git a/packages/react-email/emails/item_shared.tsx b/packages/react-email/emails/item_shared.tsx
+index d743f4d..f83c471 100644
+--- a/packages/react-email/emails/item_shared.tsx
++++ b/packages/react-email/emails/item_shared.tsx
+@@ -9,6 +9,7 @@ type ItemSharedProps = {
+   project_name: string
+   item_title: string
+   shared_by: string
++  expires_at: string
+   link: string
+ }
+ 
+@@ -16,24 +17,29 @@ export default function ItemShared({
+   project_name = "{{ project_name }}",
+   item_title = "{{ item_title }}",
+   shared_by = "{{ shared_by }}",
++  expires_at = "{{ expires_at }}",
+   link = "{{ link }}",
+ }: ItemSharedProps) {
+   return (
+     <Layout
+-      title={`${project_name} - Item shared with you`}
+-      preview={`An item was shared with you on ${project_name}`}
++      title={`${project_name} - Invitation to an item`}
++      preview={`You are invited to an item on ${project_name}`}
+       project_name={project_name}
+     >
+-      <Heading>An item was shared with you</Heading>
++      <Heading>You are invited to an item</Heading>
+       <Text style={bodyTextStyle}>Hi,</Text>
+       <Text style={bodyTextStyle}>
+-        You have been given access to an item on {project_name}:
++        You have been invited to an item on {project_name}:
+       </Text>
+       <Callout>
+         <Detail label="Item" value={item_title} />
+-        <Detail label="Shared by" value={shared_by} />
++        <Detail label="Invited by" value={shared_by} />
++        <Detail label="Accept until" value={expires_at} />
+       </Callout>
+-      <Text style={bodyTextStyle}>Sign in to your dashboard to see it:</Text>
++      <Text style={bodyTextStyle}>
++        You get access only once you accept. Sign in to respond to the
++        invitation:
++      </Text>
+       <LinkButton href={link}>Go to Dashboard</LinkButton>
+       <Text style={supportingTextStyle}>
+         Or copy and paste this link into your browser:

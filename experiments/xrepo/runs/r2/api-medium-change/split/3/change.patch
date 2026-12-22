@@ -1,0 +1,2215 @@
+diff --git a/backend/app/alembic/versions/bb84bf8c6d59_add_invitation_columns_to_itemshare.py b/backend/app/alembic/versions/bb84bf8c6d59_add_invitation_columns_to_itemshare.py
+new file mode 100644
+index 0000000..c03f448
+--- /dev/null
++++ b/backend/app/alembic/versions/bb84bf8c6d59_add_invitation_columns_to_itemshare.py
+@@ -0,0 +1,31 @@
++"""Add invitation columns to itemshare
++
++Revision ID: bb84bf8c6d59
++Revises: c7da77eb8a43
++Create Date: 2026-12-22 18:05:34.289752
++
++"""
++from alembic import op
++import sqlalchemy as sa
++
++
++# revision identifiers, used by Alembic.
++revision = 'bb84bf8c6d59'
++down_revision = 'c7da77eb8a43'
++branch_labels = None
++depends_on = None
++
++
++def upgrade():
++    # Both nullable without a default: existing shares stay accepted
++    op.add_column('itemshare', sa.Column('expires_at', sa.DateTime(timezone=True), nullable=True))
++    op.add_column('itemshare', sa.Column('invited_by_id', sa.Uuid(), nullable=True))
++    op.create_foreign_key('itemshare_invited_by_id_fkey', 'itemshare', 'user', ['invited_by_id'], ['id'], ondelete='SET NULL')
++
++
++def downgrade():
++    # Older code would treat invitations nobody accepted as shares
++    op.execute('DELETE FROM itemshare WHERE expires_at IS NOT NULL')
++    op.drop_constraint('itemshare_invited_by_id_fkey', 'itemshare', type_='foreignkey')
++    op.drop_column('itemshare', 'invited_by_id')
++    op.drop_column('itemshare', 'expires_at')
+diff --git a/backend/app/api/main.py b/backend/app/api/main.py
+index 79b468f..868cb83 100644
+--- a/backend/app/api/main.py
++++ b/backend/app/api/main.py
+@@ -1,6 +1,14 @@
+ from fastapi import APIRouter
+ 
+-from app.api.routes import item_shares, items, login, private, users, utils
++from app.api.routes import (
++    invitations,
++    item_shares,
++    items,
++    login,
++    private,
++    users,
++    utils,
++)
+ from app.core.config import settings
+ 
+ api_router = APIRouter()
+@@ -9,6 +17,7 @@ api_router.include_router(users.router)
+ api_router.include_router(utils.router)
+ api_router.include_router(items.router)
+ api_router.include_router(item_shares.router)
++api_router.include_router(invitations.router)
+ 
+ 
+ if settings.FASTAPI_ENV == "development":
+diff --git a/backend/app/api/routes/invitations.py b/backend/app/api/routes/invitations.py
+new file mode 100644
+index 0000000..a388da5
+--- /dev/null
++++ b/backend/app/api/routes/invitations.py
+@@ -0,0 +1,91 @@
++import uuid
++from typing import Any
++
++from fastapi import APIRouter, HTTPException
++from sqlalchemy.orm import aliased
++from sqlmodel import col, func, select
++
++from app import crud
++from app.api.deps import CurrentUser, SessionDep
++from app.models import (
++    InvitationPublic,
++    InvitationsPublic,
++    Item,
++    ItemShare,
++    Message,
++    User,
++    get_datetime_utc,
++)
++
++router = APIRouter(prefix="/invitations", tags=["invitations"])
++
++
++@router.get("/", response_model=InvitationsPublic)
++def read_invitations(
++    session: SessionDep,
++    current_user: CurrentUser,
++    skip: int = 0,
++    limit: int = 100,
++) -> Any:
++    """
++    Retrieve your open invitations.
++    """
++    filters = (
++        col(ItemShare.user_id) == current_user.id,
++        crud.is_open_invitation(get_datetime_utc()),
++    )
++    count_statement = select(func.count()).select_from(ItemShare).where(*filters)
++    count = session.exec(count_statement).one()
++
++    owner = aliased(User)
++    inviter = aliased(User)
++    statement = (
++        select(
++            ItemShare,
++            col(Item.title),
++            # An inviter whose account is gone is reported as the item's owner
++            func.coalesce(inviter.email, owner.email),
++        )
++        .join(Item, col(Item.id) == col(ItemShare.item_id))
++        .join(owner, col(owner.id) == col(Item.owner_id))
++        .outerjoin(inviter, col(inviter.id) == col(ItemShare.invited_by_id))
++        .where(*filters)
++        .order_by(col(ItemShare.created_at).desc(), col(ItemShare.item_id))
++        .offset(skip)
++        .limit(limit)
++    )
++    invitations = [
++        InvitationPublic.model_validate(
++            share, update={"item_title": title, "invited_by": invited_by}
++        )
++        for share, title, invited_by in session.exec(statement).all()
++    ]
++    return InvitationsPublic(data=invitations, count=count)
++
++
++@router.post("/{item_id}/accept")
++def accept_invitation(
++    session: SessionDep, current_user: CurrentUser, item_id: uuid.UUID
++) -> Message:
++    """
++    Accept your invitation to an item.
++    """
++    if not crud.accept_invitation(
++        session=session, item_id=item_id, user_id=current_user.id
++    ):
++        raise HTTPException(status_code=404, detail="Invitation not found")
++    return Message(message="Invitation accepted")
++
++
++@router.post("/{item_id}/decline")
++def decline_invitation(
++    session: SessionDep, current_user: CurrentUser, item_id: uuid.UUID
++) -> Message:
++    """
++    Decline your invitation to an item.
++    """
++    if not crud.decline_invitation(
++        session=session, item_id=item_id, user_id=current_user.id
++    ):
++        raise HTTPException(status_code=404, detail="Invitation not found")
++    return Message(message="Invitation declined")
+diff --git a/backend/app/api/routes/item_shares.py b/backend/app/api/routes/item_shares.py
+index e5b81fe..f0ff3d4 100644
+--- a/backend/app/api/routes/item_shares.py
++++ b/backend/app/api/routes/item_shares.py
+@@ -1,5 +1,6 @@
+ import logging
+ import uuid
++from datetime import UTC
+ from typing import Any
+ 
+ from fastapi import APIRouter, BackgroundTasks, HTTPException
+@@ -17,6 +18,7 @@ from app.models import (
+     ItemSharesPublic,
+     Message,
+     User,
++    get_datetime_utc,
+ )
+ from app.utils import generate_item_shared_email, send_email
+ 
+@@ -35,13 +37,18 @@ def get_item_and_access(
+     return item, access
+ 
+ 
+-def send_item_shared_email(*, email_to: str, item_title: str, shared_by: str) -> None:
++def send_item_shared_email(
++    *, email_to: str, item_title: str, shared_by: str, accept_by: str
++) -> None:
+     """
+     Send the share notification. Runs in the background and never raises.
+     """
+     try:
+         email_data = generate_item_shared_email(
+-            email_to=email_to, item_title=item_title, shared_by=shared_by
++            email_to=email_to,
++            item_title=item_title,
++            shared_by=shared_by,
++            accept_by=accept_by,
+         )
+         send_email(
+             email_to=email_to,
+@@ -62,7 +69,7 @@ def create_item_share(
+     background_tasks: BackgroundTasks,
+ ) -> Any:
+     """
+-    Share an item with a user, or change the permission of an existing share.
++    Invite a user to an item, or change the permission of their existing share.
+     """
+     item, access = get_item_and_access(session, current_user, id)
+     if access != ItemAccess.owner:
+@@ -76,31 +83,34 @@ def create_item_share(
+         )
+ 
+     # Read before the commit expires the objects
+-    share_public = ItemSharePublic(
+-        item_id=item.id,
+-        user_id=recipient.id,
+-        email=recipient.email,
+-        permission=share_in.permission,
+-    )
+-    item_title = item.title
++    item_id, item_title = item.id, item.title
++    user_id, email = recipient.id, recipient.email
+     shared_by = current_user.email
+     if current_user.full_name:
+         shared_by = f"{current_user.full_name} ({current_user.email})"
+ 
+-    is_new = crud.set_item_share(
++    is_new, expires_at = crud.set_item_share(
+         session=session,
+-        item_id=share_public.item_id,
+-        user_id=share_public.user_id,
+-        permission=share_public.permission,
++        item_id=item_id,
++        user_id=user_id,
++        permission=share_in.permission,
++        invited_by_id=current_user.id,
+     )
+-    if is_new and settings.emails_enabled:
++    if is_new and expires_at and settings.emails_enabled:
+         background_tasks.add_task(
+             send_item_shared_email,
+-            email_to=share_public.email,
++            email_to=email,
+             item_title=item_title,
+             shared_by=shared_by,
++            accept_by=expires_at.astimezone(UTC).strftime("%Y-%m-%d %H:%M UTC"),
+         )
+-    return share_public
++    return ItemSharePublic(
++        item_id=item_id,
++        user_id=user_id,
++        email=email,
++        permission=share_in.permission,
++        expires_at=expires_at,
++    )
+ 
+ 
+ @router.get("/{id}/shares", response_model=ItemSharesPublic)
+@@ -112,19 +122,18 @@ def read_item_shares(
+     limit: int = 100,
+ ) -> Any:
+     """
+-    Retrieve the shares of an item.
++    Retrieve the accepted shares and open invitations of an item.
+     """
+     _, access = get_item_and_access(session, current_user, id)
+     if access != ItemAccess.owner:
+         raise HTTPException(status_code=403, detail="Not enough permissions")
+-    count_statement = (
+-        select(func.count()).select_from(ItemShare).where(ItemShare.item_id == id)
+-    )
++    filters = (col(ItemShare.item_id) == id, crud.is_live_share(get_datetime_utc()))
++    count_statement = select(func.count()).select_from(ItemShare).where(*filters)
+     count = session.exec(count_statement).one()
+     statement = (
+         select(ItemShare, col(User.email))
+         .join(User, col(User.id) == col(ItemShare.user_id))
+-        .where(ItemShare.item_id == id)
++        .where(*filters)
+         .order_by(col(ItemShare.created_at).desc(), col(ItemShare.user_id))
+         .offset(skip)
+         .limit(limit)
+@@ -144,16 +153,14 @@ def delete_item_share(
+     user_id: uuid.UUID,
+ ) -> Message:
+     """
+-    Remove a share. Recipients may remove their own.
++    Remove a share or withdraw an invitation. Recipients may remove their own
++    accepted share.
+     """
+     _, access = get_item_and_access(session, current_user, id)
+     # Without ownership, only one's own existing share (some access) may go
+     is_own_share = access is not None and user_id == current_user.id
+     if access != ItemAccess.owner and not is_own_share:
+         raise HTTPException(status_code=403, detail="Not enough permissions")
+-    share = session.get(ItemShare, (id, user_id))
+-    if not share:
++    if not crud.delete_item_share(session=session, item_id=id, user_id=user_id):
+         raise HTTPException(status_code=404, detail="Share not found")
+-    session.delete(share)
+-    session.commit()
+     return Message(message="Share removed successfully")
+diff --git a/backend/app/api/routes/items.py b/backend/app/api/routes/items.py
+index 916abf2..ea9d439 100644
+--- a/backend/app/api/routes/items.py
++++ b/backend/app/api/routes/items.py
+@@ -44,6 +44,7 @@ def read_items(
+     is_shared_with_me = exists().where(
+         col(ItemShare.item_id) == col(Item.id),
+         col(ItemShare.user_id) == current_user.id,
++        crud.is_accepted_share(),
+     )
+     filters: list[ColumnElement[bool]] = []
+     if scope == "shared":
+diff --git a/backend/app/crud.py b/backend/app/crud.py
+index 5d603f3..ed51a62 100644
+--- a/backend/app/crud.py
++++ b/backend/app/crud.py
+@@ -1,9 +1,11 @@
+ import uuid
+ from collections.abc import Sequence
++from datetime import datetime, timedelta
+ from typing import Any
+ 
++from sqlalchemy import ColumnElement
+ from sqlalchemy.dialects.postgresql import insert
+-from sqlmodel import Session, col, select, update
++from sqlmodel import Session, col, delete, or_, select, update
+ 
+ from app.core.security import get_password_hash, verify_password
+ from app.models import (
+@@ -80,6 +82,22 @@ def create_item(*, session: Session, item_in: ItemCreate, owner_id: uuid.UUID) -
+     return db_item
+ 
+ 
++INVITATION_LIFETIME = timedelta(days=14)
++
++
++def is_accepted_share() -> ColumnElement[bool]:
++    return col(ItemShare.expires_at).is_(None)
++
++
++def is_open_invitation(now: datetime) -> ColumnElement[bool]:
++    return col(ItemShare.expires_at) > now
++
++
++def is_live_share(now: datetime) -> ColumnElement[bool]:
++    """Accepted or open: everything but a lapsed invitation."""
++    return or_(is_accepted_share(), is_open_invitation(now))
++
++
+ def _item_access(
+     user: User, item: Item, permission: SharePermission | None
+ ) -> ItemAccess | None:
+@@ -91,7 +109,12 @@ def _item_access(
+ 
+ 
+ def get_item_access(*, session: Session, user: User, item: Item) -> ItemAccess | None:
+-    share = session.get(ItemShare, (item.id, user.id))
++    statement = select(ItemShare).where(
++        ItemShare.item_id == item.id,
++        ItemShare.user_id == user.id,
++        is_accepted_share(),
++    )
++    share = session.exec(statement).first()
+     return _item_access(user, item, share.permission if share else None)
+ 
+ 
+@@ -99,13 +122,14 @@ def get_item_accesses(
+     *, session: Session, user: User, items: Sequence[Item]
+ ) -> dict[uuid.UUID, ItemAccess]:
+     """
+-    Access per item id, loading the user's shares in one query.
++    Access per item id, loading the user's accepted shares in one query.
+ 
+     Items the user has no access to are left out.
+     """
+     statement = select(ItemShare).where(
+         ItemShare.user_id == user.id,
+         col(ItemShare.item_id).in_([item.id for item in items]),
++        is_accepted_share(),
+     )
+     permissions = {
+         share.item_id: share.permission for share in session.exec(statement).all()
+@@ -124,33 +148,116 @@ def set_item_share(
+     item_id: uuid.UUID,
+     user_id: uuid.UUID,
+     permission: SharePermission,
+-) -> bool:
++    invited_by_id: uuid.UUID,
++) -> tuple[bool, datetime | None]:
+     """
+-    Create the user's share on the item, or change its permission.
++    Invite the user to the item, or change the permission of their share.
++
++    A user with no share, or a lapsed invitation, gets a new invitation. An
++    accepted share or open invitation only has its permission changed.
+ 
+-    Return True only if this call inserted the share. Safe against concurrent
+-    calls: the primary key decides which one inserts.
++    Return whether this call created the invitation, and the share's
++    expires_at. Safe against concurrent calls: the database decides which one
++    creates it.
+     """
+-    insert_statement = (
+-        insert(ItemShare)
+-        .values(
++    while True:
++        now = get_datetime_utc()
++        insert_statement = insert(ItemShare).values(
+             item_id=item_id,
+             user_id=user_id,
+             permission=permission,
+-            created_at=get_datetime_utc(),
++            created_at=now,
++            expires_at=now + INVITATION_LIFETIME,
++            invited_by_id=invited_by_id,
++        )
++        new = insert_statement.excluded
++        upsert_statement = insert_statement.on_conflict_do_update(
++            index_elements=["item_id", "user_id"],
++            set_={
++                "permission": new.permission,
++                "created_at": new.created_at,
++                "expires_at": new.expires_at,
++                "invited_by_id": new.invited_by_id,
++            },
++            # Only a lapsed invitation may be replaced
++            where=col(ItemShare.expires_at) <= now,
++        ).returning(col(ItemShare.expires_at))
++        row = session.exec(upsert_statement).first()
++        is_new = row is not None
++        if row is None:
++            update_statement = (
++                update(ItemShare)
++                .where(
++                    col(ItemShare.item_id) == item_id,
++                    col(ItemShare.user_id) == user_id,
++                    is_live_share(now),
++                )
++                .values(permission=permission)
++                .returning(col(ItemShare.expires_at))
++            )
++            row = session.exec(update_statement).first()
++        # Neither matched: the share was removed or lapsed in between, try again
++        if row is not None:
++            session.commit()
++            return is_new, row[0]
++
++
++def delete_item_share(
++    *, session: Session, item_id: uuid.UUID, user_id: uuid.UUID
++) -> bool:
++    """
++    Remove an accepted share or open invitation. Return False if there is none.
++    """
++    statement = (
++        delete(ItemShare)
++        .where(
++            col(ItemShare.item_id) == item_id,
++            col(ItemShare.user_id) == user_id,
++            is_live_share(get_datetime_utc()),
+         )
+-        .on_conflict_do_nothing(index_elements=["item_id", "user_id"])
+         .returning(col(ItemShare.user_id))
+     )
+-    update_statement = (
++    deleted = session.exec(statement).first() is not None
++    session.commit()
++    return deleted
++
++
++def accept_invitation(
++    *, session: Session, item_id: uuid.UUID, user_id: uuid.UUID
++) -> bool:
++    """
++    Accept the user's open invitation. Return False if there is none.
++    """
++    statement = (
+         update(ItemShare)
+-        .where(col(ItemShare.item_id) == item_id, col(ItemShare.user_id) == user_id)
+-        .values(permission=permission)
++        .where(
++            col(ItemShare.item_id) == item_id,
++            col(ItemShare.user_id) == user_id,
++            is_open_invitation(get_datetime_utc()),
++        )
++        .values(expires_at=None)
+         .returning(col(ItemShare.user_id))
+     )
+-    while True:
+-        inserted = session.exec(insert_statement).first() is not None
+-        # Nothing to update means the share was removed in between: insert again
+-        if inserted or session.exec(update_statement).first() is not None:
+-            session.commit()
+-            return inserted
++    accepted = session.exec(statement).first() is not None
++    session.commit()
++    return accepted
++
++
++def decline_invitation(
++    *, session: Session, item_id: uuid.UUID, user_id: uuid.UUID
++) -> bool:
++    """
++    Remove the user's open invitation. Return False if there is none.
++    """
++    statement = (
++        delete(ItemShare)
++        .where(
++            col(ItemShare.item_id) == item_id,
++            col(ItemShare.user_id) == user_id,
++            is_open_invitation(get_datetime_utc()),
++        )
++        .returning(col(ItemShare.user_id))
++    )
++    declined = session.exec(statement).first() is not None
++    session.commit()
++    return declined
+diff --git a/backend/app/email-templates/item_shared.html b/backend/app/email-templates/item_shared.html
+index a011788..aaef914 100644
+--- a/backend/app/email-templates/item_shared.html
++++ b/backend/app/email-templates/item_shared.html
+@@ -1 +1 @@
+-<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd"><html dir="ltr" lang="en"><head><meta name="viewport" content="width=device-width, initial-scale=1.0"/><meta content="text/html; charset=UTF-8" http-equiv="Content-Type"/><meta name="x-apple-disable-message-reformatting"/><title>{{ project_name }} - Item shared with you</title></head><body style="background-color:#f4f7f6;margin:0;padding:0"><!--$--><!--html--><!--head--><div style="display:none;overflow:hidden;line-height:1px;opacity:0;max-height:0;max-width:0" data-skip-in-text="true">An item was shared with you on {{ project_name }}<div> ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿</div></div><!--body--><table border="0" width="100%" cellPadding="0" cellSpacing="0" role="presentation" align="center"><tbody><tr><td style="background-color:#f4f7f6;color:#1e293b;font-family:-apple-system, BlinkMacSystemFont, &quot;Segoe UI&quot;, Helvetica, Arial, sans-serif;margin:0;padding:32px 12px"><table align="center" width="100%" border="0" cellPadding="0" cellSpacing="0" role="presentation" style="max-width:560px;background-color:#ffffff;border:1px solid #dce7e5;border-radius:8px;box-sizing:border-box;margin:0 auto;width:100%"><tbody><tr style="width:100%"><td><table align="center" width="100%" border="0" cellPadding="0" cellSpacing="0" role="presentation"><tbody style="width:100%"><tr style="width:100%"><td data-id="__react-email-column" style="padding:40px 36px 32px"><table align="center" width="100%" border="0" cellPadding="0" cellSpacing="0" role="presentation"><tbody><tr><td><hr style="width:32px;border:0;border-top:3px solid #00897b;margin:0 0 16px"/><p style="font-size:13px;line-height:20px;color:#334155;font-weight:700;letter-spacing:1px;margin:0 0 32px;text-transform:uppercase;margin-top:0;margin-right:0;margin-bottom:32px;margin-left:0">{{ project_name }}</p></td></tr></tbody></table><table align="center" width="100%" border="0" cellPadding="0" cellSpacing="0" role="presentation"><tbody><tr><td><h1 style="color:#17212b;font-size:26px;font-weight:700;letter-spacing:-0.3px;line-height:34px;margin:0 0 20px">An item was shared with you</h1><p style="font-size:15px;line-height:26px;color:#334155;margin:0 0 18px;margin-top:0;margin-right:0;margin-bottom:18px;margin-left:0">Hi,</p><p style="font-size:15px;line-height:26px;color:#334155;margin:0 0 18px;margin-top:0;margin-right:0;margin-bottom:18px;margin-left:0">You have been given access to an item on <!-- -->{{ project_name }}<!-- -->:</p><table align="center" width="100%" border="0" cellPadding="0" cellSpacing="0" role="presentation" style="background-color:#f2f8f7;border-left:3px solid #00897b;margin:24px 0 28px;padding:6px 18px"><tbody><tr><td><p style="font-size:14px;line-height:24px;margin:12px 0;margin-top:12px;margin-right:0;margin-bottom:12px;margin-left:0"><span style="color:#64748b;font-size:11px;font-weight:700;letter-spacing:1px;line-height:16px;text-transform:uppercase">Item</span><br/><span style="color:#1e293b;font-family:Consolas, &quot;Courier New&quot;, monospace;font-size:14px;font-weight:700;line-height:22px;word-break:break-all">{{ item_title }}</span></p><p style="font-size:14px;line-height:24px;margin:12px 0;margin-top:12px;margin-right:0;margin-bottom:12px;margin-left:0"><span style="color:#64748b;font-size:11px;font-weight:700;letter-spacing:1px;line-height:16px;text-transform:uppercase">Shared by</span><br/><span style="color:#1e293b;font-family:Consolas, &quot;Courier New&quot;, monospace;font-size:14px;font-weight:700;line-height:22px;word-break:break-all">{{ shared_by }}</span></p></td></tr></tbody></table><p style="font-size:15px;line-height:26px;color:#334155;margin:0 0 18px;margin-top:0;margin-right:0;margin-bottom:18px;margin-left:0">Sign in to your dashboard to see it:</p><a href="{{ link }}" style="line-height:20px;text-decoration:none;display:inline-block;max-width:100%;mso-padding-alt:0px;background-color:#00796b;border-radius:6px;color:#ffffff;font-size:14px;font-weight:700;margin:8px 0 28px;padding:13px 28px;text-align:center;padding-top:13px;padding-right:28px;padding-bottom:13px;padding-left:28px" target="_blank"><span><!--[if mso]><i style="mso-font-width:466.6666666666667%;mso-text-raise:19.5" hidden>&#8202;&#8202;&#8202;</i><![endif]--></span><span style="max-width:100%;display:inline-block;line-height:120%;mso-padding-alt:0px;mso-text-raise:9.75px">Go to Dashboard</span><span><!--[if mso]><i style="mso-font-width:466.6666666666667%" hidden>&#8202;&#8202;&#8202;&#8203;</i><![endif]--></span></a><p style="font-size:14px;line-height:23px;color:#64748b;margin:0 0 16px;margin-top:0;margin-right:0;margin-bottom:16px;margin-left:0">Or copy and paste this link into your browser:<br/><a href="{{ link }}" style="color:#00695c;text-decoration-line:none;text-decoration:underline;word-break:break-all" target="_blank">{{ link }}</a></p></td></tr></tbody></table><hr style="width:100%;border:0;border-top:1px solid #dce7e5;margin:36px 0 18px"/><table align="center" width="100%" border="0" cellPadding="0" cellSpacing="0" role="presentation"><tbody><tr><td><p style="font-size:12px;line-height:20px;color:#64748b;margin:0;margin-top:0;margin-bottom:0;margin-left:0;margin-right:0">© <!-- -->2026<!-- --> <!-- -->{{ project_name }}<!-- -->. All rights reserved.</p></td></tr></tbody></table></td></tr></tbody></table></td></tr></tbody></table></td></tr></tbody></table><!--/$--></body></html>
+\ No newline at end of file
++<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd"><html dir="ltr" lang="en"><head><meta name="viewport" content="width=device-width, initial-scale=1.0"/><meta content="text/html; charset=UTF-8" http-equiv="Content-Type"/><meta name="x-apple-disable-message-reformatting"/><title>{{ project_name }} - Invitation to an item</title></head><body style="background-color:#f4f7f6;margin:0;padding:0"><!--$--><!--html--><!--head--><div style="display:none;overflow:hidden;line-height:1px;opacity:0;max-height:0;max-width:0" data-skip-in-text="true">You are invited to an item on {{ project_name }}<div> ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿</div></div><!--body--><table border="0" width="100%" cellPadding="0" cellSpacing="0" role="presentation" align="center"><tbody><tr><td style="background-color:#f4f7f6;color:#1e293b;font-family:-apple-system, BlinkMacSystemFont, &quot;Segoe UI&quot;, Helvetica, Arial, sans-serif;margin:0;padding:32px 12px"><table align="center" width="100%" border="0" cellPadding="0" cellSpacing="0" role="presentation" style="max-width:560px;background-color:#ffffff;border:1px solid #dce7e5;border-radius:8px;box-sizing:border-box;margin:0 auto;width:100%"><tbody><tr style="width:100%"><td><table align="center" width="100%" border="0" cellPadding="0" cellSpacing="0" role="presentation"><tbody style="width:100%"><tr style="width:100%"><td data-id="__react-email-column" style="padding:40px 36px 32px"><table align="center" width="100%" border="0" cellPadding="0" cellSpacing="0" role="presentation"><tbody><tr><td><hr style="width:32px;border:0;border-top:3px solid #00897b;margin:0 0 16px"/><p style="font-size:13px;line-height:20px;color:#334155;font-weight:700;letter-spacing:1px;margin:0 0 32px;text-transform:uppercase;margin-top:0;margin-right:0;margin-bottom:32px;margin-left:0">{{ project_name }}</p></td></tr></tbody></table><table align="center" width="100%" border="0" cellPadding="0" cellSpacing="0" role="presentation"><tbody><tr><td><h1 style="color:#17212b;font-size:26px;font-weight:700;letter-spacing:-0.3px;line-height:34px;margin:0 0 20px">You are invited to an item</h1><p style="font-size:15px;line-height:26px;color:#334155;margin:0 0 18px;margin-top:0;margin-right:0;margin-bottom:18px;margin-left:0">Hi,</p><p style="font-size:15px;line-height:26px;color:#334155;margin:0 0 18px;margin-top:0;margin-right:0;margin-bottom:18px;margin-left:0">You have received an invitation to an item on <!-- -->{{ project_name }}<!-- -->:</p><table align="center" width="100%" border="0" cellPadding="0" cellSpacing="0" role="presentation" style="background-color:#f2f8f7;border-left:3px solid #00897b;margin:24px 0 28px;padding:6px 18px"><tbody><tr><td><p style="font-size:14px;line-height:24px;margin:12px 0;margin-top:12px;margin-right:0;margin-bottom:12px;margin-left:0"><span style="color:#64748b;font-size:11px;font-weight:700;letter-spacing:1px;line-height:16px;text-transform:uppercase">Item</span><br/><span style="color:#1e293b;font-family:Consolas, &quot;Courier New&quot;, monospace;font-size:14px;font-weight:700;line-height:22px;word-break:break-all">{{ item_title }}</span></p><p style="font-size:14px;line-height:24px;margin:12px 0;margin-top:12px;margin-right:0;margin-bottom:12px;margin-left:0"><span style="color:#64748b;font-size:11px;font-weight:700;letter-spacing:1px;line-height:16px;text-transform:uppercase">Shared by</span><br/><span style="color:#1e293b;font-family:Consolas, &quot;Courier New&quot;, monospace;font-size:14px;font-weight:700;line-height:22px;word-break:break-all">{{ shared_by }}</span></p><p style="font-size:14px;line-height:24px;margin:12px 0;margin-top:12px;margin-right:0;margin-bottom:12px;margin-left:0"><span style="color:#64748b;font-size:11px;font-weight:700;letter-spacing:1px;line-height:16px;text-transform:uppercase">Accept by</span><br/><span style="color:#1e293b;font-family:Consolas, &quot;Courier New&quot;, monospace;font-size:14px;font-weight:700;line-height:22px;word-break:break-all">{{ accept_by }}</span></p></td></tr></tbody></table><p style="font-size:15px;line-height:26px;color:#334155;margin:0 0 18px;margin-top:0;margin-right:0;margin-bottom:18px;margin-left:0">You have to accept this invitation. The item appears only after you have accepted it.</p><a href="{{ link }}" style="line-height:20px;text-decoration:none;display:inline-block;max-width:100%;mso-padding-alt:0px;background-color:#00796b;border-radius:6px;color:#ffffff;font-size:14px;font-weight:700;margin:8px 0 28px;padding:13px 28px;text-align:center;padding-top:13px;padding-right:28px;padding-bottom:13px;padding-left:28px" target="_blank"><span><!--[if mso]><i style="mso-font-width:466.6666666666667%;mso-text-raise:19.5" hidden>&#8202;&#8202;&#8202;</i><![endif]--></span><span style="max-width:100%;display:inline-block;line-height:120%;mso-padding-alt:0px;mso-text-raise:9.75px">Go to Dashboard</span><span><!--[if mso]><i style="mso-font-width:466.6666666666667%" hidden>&#8202;&#8202;&#8202;&#8203;</i><![endif]--></span></a><p style="font-size:14px;line-height:23px;color:#64748b;margin:0 0 16px;margin-top:0;margin-right:0;margin-bottom:16px;margin-left:0">Or copy and paste this link into your browser:<br/><a href="{{ link }}" style="color:#00695c;text-decoration-line:none;text-decoration:underline;word-break:break-all" target="_blank">{{ link }}</a></p></td></tr></tbody></table><hr style="width:100%;border:0;border-top:1px solid #dce7e5;margin:36px 0 18px"/><table align="center" width="100%" border="0" cellPadding="0" cellSpacing="0" role="presentation"><tbody><tr><td><p style="font-size:12px;line-height:20px;color:#64748b;margin:0;margin-top:0;margin-bottom:0;margin-left:0;margin-right:0">© <!-- -->2026<!-- --> <!-- -->{{ project_name }}<!-- -->. All rights reserved.</p></td></tr></tbody></table></td></tr></tbody></table></td></tr></tbody></table></td></tr></tbody></table><!--/$--></body></html>
+\ No newline at end of file
+diff --git a/backend/app/models.py b/backend/app/models.py
+index 4922858..85b6013 100644
+--- a/backend/app/models.py
++++ b/backend/app/models.py
+@@ -2,7 +2,7 @@ import uuid
+ from datetime import UTC, datetime
+ from enum import StrEnum
+ 
+-from pydantic import EmailStr
++from pydantic import EmailStr, computed_field
+ from sqlmodel import Field, Relationship, SQLModel, String
+ 
+ 
+@@ -99,6 +99,12 @@ class SharePermission(StrEnum):
+     edit = "edit"
+ 
+ 
++# State of a share: pending is an invitation that has not been accepted yet
++class ShareStatus(StrEnum):
++    pending = "pending"
++    accepted = "accepted"
++
++
+ # What a user may do with an item
+ class ItemAccess(StrEnum):
+     owner = "owner"
+@@ -116,6 +122,12 @@ class ItemShare(SQLModel, table=True):
+     )
+     permission: SharePermission = Field(sa_type=String(4))
+     created_at: datetime = Field(default_factory=get_datetime_utc)
++    # Null: accepted. Otherwise an invitation, open until this time
++    expires_at: datetime | None = None
++    # Who sent the invitation; null once that account is deleted
++    invited_by_id: uuid.UUID | None = Field(
++        default=None, foreign_key="user.id", ondelete="SET NULL"
++    )
+ 
+ 
+ # Properties to receive when sharing an item
+@@ -130,6 +142,12 @@ class ItemSharePublic(SQLModel):
+     user_id: uuid.UUID
+     email: EmailStr
+     permission: SharePermission
++    expires_at: datetime | None
++
++    @computed_field  # type: ignore[prop-decorator]
++    @property
++    def status(self) -> ShareStatus:
++        return ShareStatus.accepted if self.expires_at is None else ShareStatus.pending
+ 
+ 
+ class ItemSharesPublic(SQLModel):
+@@ -137,6 +155,20 @@ class ItemSharesPublic(SQLModel):
+     count: int
+ 
+ 
++# An open invitation, as the invited person sees it
++class InvitationPublic(SQLModel):
++    item_id: uuid.UUID
++    item_title: str
++    permission: SharePermission
++    invited_by: EmailStr
++    expires_at: datetime
++
++
++class InvitationsPublic(SQLModel):
++    data: list[InvitationPublic]
++    count: int
++
++
+ # Properties to return via API, id is always required
+ class ItemPublic(ItemBase):
+     id: uuid.UUID
+diff --git a/backend/app/utils.py b/backend/app/utils.py
+index 4aa1310..553f423 100644
+--- a/backend/app/utils.py
++++ b/backend/app/utils.py
+@@ -104,10 +104,10 @@ def generate_new_account_email(
+ 
+ 
+ def generate_item_shared_email(
+-    *, email_to: str, item_title: str, shared_by: str
++    *, email_to: str, item_title: str, shared_by: str, accept_by: str
+ ) -> EmailData:
+     project_name = settings.PROJECT_NAME
+-    subject = f'{project_name} - {shared_by} shared "{item_title}" with you'
++    subject = f'{project_name} - {shared_by} invited you to "{item_title}"'
+     # The template is not autoescaped, and title and name are user input
+     html_content = render_email_template(
+         template_name="item_shared.html",
+@@ -115,6 +115,7 @@ def generate_item_shared_email(
+             "project_name": settings.PROJECT_NAME,
+             "item_title": html.escape(item_title),
+             "shared_by": html.escape(shared_by),
++            "accept_by": accept_by,
+             "email": email_to,
+             "link": settings.FRONTEND_HOST,
+         },
+diff --git a/backend/tests/api/routes/test_invitations.py b/backend/tests/api/routes/test_invitations.py
+new file mode 100644
+index 0000000..0bd61cd
+--- /dev/null
++++ b/backend/tests/api/routes/test_invitations.py
+@@ -0,0 +1,324 @@
++import uuid
++from collections.abc import Generator
++from datetime import datetime, timedelta
++from typing import Any
++from unittest.mock import MagicMock, patch
++
++import pytest
++from fastapi.testclient import TestClient
++from sqlmodel import Session, select
++
++from app import crud
++from app.core.config import settings
++from app.models import Item, ItemShare, SharePermission, User, get_datetime_utc
++from tests.utils.user import authentication_token_from_email, create_random_user
++from tests.utils.utils import random_lower_string
++
++ITEMS = f"{settings.API_V1_STR}/items"
++INVITATIONS = f"{settings.API_V1_STR}/invitations"
++USERS = f"{settings.API_V1_STR}/users"
++
++OPEN = timedelta(days=1)
++LAPSED = -timedelta(seconds=1)
++
++
++@pytest.fixture(autouse=True)
++def send_email() -> Generator[MagicMock]:
++    """No test may reach SMTP."""
++    with (
++        patch("app.api.routes.item_shares.send_email") as mock,
++        patch("app.core.config.settings.SMTP_HOST", "smtp.example.com"),
++        patch("app.core.config.settings.EMAILS_FROM_EMAIL", "info@example.com"),
++    ):
++        yield mock
++
++
++def headers_for(client: TestClient, db: Session, user: User) -> dict[str, str]:
++    return authentication_token_from_email(client=client, email=user.email, db=db)
++
++
++def make_superuser(db: Session) -> User:
++    user = create_random_user(db)
++    user.is_superuser = True
++    db.add(user)
++    db.commit()
++    db.refresh(user)
++    return user
++
++
++def make_item(db: Session, owner: User | None = None) -> Item:
++    owner = owner or create_random_user(db)
++    item = Item(title=random_lower_string(), description="d", owner_id=owner.id)
++    db.add(item)
++    db.commit()
++    db.refresh(item)
++    return item
++
++
++def add_share(
++    db: Session,
++    item: Item,
++    user: User,
++    permission: SharePermission = SharePermission.view,
++    *,
++    expires_in: timedelta | None = OPEN,
++    **fields: Any,
++) -> None:
++    """An invitation; `expires_in=None` makes an accepted share."""
++    expires_at = get_datetime_utc() + expires_in if expires_in else None
++    db.add(
++        ItemShare(
++            item_id=item.id,
++            user_id=user.id,
++            permission=permission,
++            expires_at=expires_at,
++            **fields,
++        )
++    )
++    db.commit()
++
++
++def row_state(db: Session, item_id: uuid.UUID) -> list[dict[str, Any]]:
++    db.expire_all()
++    statement = select(ItemShare).where(ItemShare.item_id == item_id)
++    return [share.model_dump(warnings=False) for share in db.exec(statement).all()]
++
++
++def invitations(
++    client: TestClient, headers: dict[str, str], **params: int
++) -> dict[str, Any]:
++    response = client.get(f"{INVITATIONS}/", headers=headers, params=params)
++    assert response.status_code == 200
++    content: dict[str, Any] = response.json()
++    return content
++
++
++def test_read_invitations(client: TestClient, db: Session) -> None:
++    owner = create_random_user(db)
++    superuser = make_superuser(db)
++    user = make_superuser(db)
++    now = get_datetime_utc()
++    older, tied_a, tied_b = (make_item(db, owner) for _ in range(3))
++    add_share(db, older, user, created_at=now - timedelta(days=1))
++    add_share(
++        db,
++        tied_a,
++        user,
++        SharePermission.edit,
++        created_at=now,
++        invited_by_id=superuser.id,
++    )
++    add_share(db, tied_b, user, created_at=now, invited_by_id=owner.id)
++    add_share(db, make_item(db), user, expires_in=None)
++    add_share(db, make_item(db), user, expires_in=LAPSED)
++    add_share(db, make_item(db), create_random_user(db))
++    headers = headers_for(client, db, user)
++
++    content = invitations(client, headers)
++
++    assert content["count"] == 3
++    expected_ids = [*sorted([tied_a.id, tied_b.id]), older.id]
++    assert [e["item_id"] for e in content["data"]] == [str(i) for i in expected_ids]
++    entries = {entry["item_id"]: entry for entry in content["data"]}
++    for item, permission, invited_by in (
++        (older, "view", owner.email),
++        (tied_a, "edit", superuser.email),
++        (tied_b, "view", owner.email),
++    ):
++        entry = entries[str(item.id)]
++        row = db.get_one(ItemShare, (item.id, user.id))
++        assert datetime.fromisoformat(entry.pop("expires_at")) == row.expires_at
++        assert entry == {
++            "item_id": str(item.id),
++            "item_title": item.title,
++            "permission": permission,
++            "invited_by": invited_by,
++        }
++
++    for skip in range(4):
++        page = invitations(client, headers, skip=skip, limit=1)
++        assert page["count"] == 3
++        assert [e["item_id"] for e in page["data"]] == [
++            str(i) for i in expected_ids[skip : skip + 1]
++        ]
++
++
++@pytest.mark.parametrize("permission", list(SharePermission))
++def test_accept_invitation(
++    client: TestClient, db: Session, permission: SharePermission
++) -> None:
++    item = make_item(db)
++    owner = db.get_one(User, item.owner_id)
++    user = create_random_user(db)
++    add_share(db, item, user, permission)
++    headers = headers_for(client, db, user)
++
++    response = client.post(f"{INVITATIONS}/{item.id}/accept", headers=headers)
++
++    assert response.status_code == 200
++    assert response.json() == {"message": "Invitation accepted"}
++    read = client.get(f"{ITEMS}/{item.id}", headers=headers)
++    assert read.status_code == 200
++    assert read.json()["access"] == permission
++    shared = client.get(f"{ITEMS}/", headers=headers, params={"scope": "shared"})
++    assert [i["id"] for i in shared.json()["data"]] == [str(item.id)]
++    shares = client.get(
++        f"{ITEMS}/{item.id}/shares", headers=headers_for(client, db, owner)
++    ).json()["data"]
++    assert [(s["status"], s["expires_at"], s["permission"]) for s in shares] == [
++        ("accepted", None, permission)
++    ]
++    assert invitations(client, headers) == {"data": [], "count": 0}
++
++
++@pytest.mark.parametrize(
++    "case", ["none", "lapsed", "accepted", "withdrawn", "declined", "unknown item"]
++)
++def test_accept_without_open_invitation(
++    client: TestClient, db: Session, case: str
++) -> None:
++    item = make_item(db)
++    owner = db.get_one(User, item.owner_id)
++    user = create_random_user(db)
++    headers = headers_for(client, db, user)
++    item_id = item.id
++    # Someone else's open invitation: nobody can accept it for them
++    other = create_random_user(db)
++    add_share(db, item, other)
++    if case == "lapsed":
++        add_share(db, item, user, expires_in=LAPSED)
++    elif case == "accepted":
++        add_share(db, item, user, expires_in=None)
++    elif case in ("withdrawn", "declined"):
++        add_share(db, item, user)
++        if case == "withdrawn":
++            response = client.delete(
++                f"{ITEMS}/{item.id}/shares/{user.id}",
++                headers=headers_for(client, db, owner),
++            )
++        else:
++            response = client.post(f"{INVITATIONS}/{item.id}/decline", headers=headers)
++        assert response.status_code == 200
++    elif case == "unknown item":
++        item_id = uuid.uuid4()
++    before = row_state(db, item.id)
++
++    callers = [
++        headers,
++        headers_for(client, db, owner),
++        headers_for(client, db, make_superuser(db)),
++    ]
++    for caller in callers:
++        response = client.post(f"{INVITATIONS}/{item_id}/accept", headers=caller)
++        assert response.status_code == 404
++        assert response.json() == {"detail": "Invitation not found"}
++    assert row_state(db, item.id) == before
++
++
++def test_decline_invitation(
++    client: TestClient, db: Session, send_email: MagicMock
++) -> None:
++    item = make_item(db)
++    owner_headers = headers_for(client, db, db.get_one(User, item.owner_id))
++    user = create_random_user(db)
++    headers = headers_for(client, db, user)
++    url = f"{INVITATIONS}/{item.id}"
++    body = {"email": user.email, "permission": "view"}
++
++    def invite() -> str:
++        response = client.post(
++            f"{ITEMS}/{item.id}/shares", headers=owner_headers, json=body
++        )
++        assert response.json()["status"] == "pending"
++        return str(response.json()["expires_at"])
++
++    first = invite()
++    response = client.post(f"{url}/decline", headers=headers)
++    assert response.status_code == 200
++    assert response.json() == {"message": "Invitation declined"}
++    assert row_state(db, item.id) == []
++    assert client.post(f"{url}/accept", headers=headers).status_code == 404
++
++    assert datetime.fromisoformat(invite()) > datetime.fromisoformat(first)
++    assert send_email.call_count == 2
++
++    for other_item, expires_in in ((make_item(db), None), (make_item(db), LAPSED)):
++        add_share(db, other_item, user, expires_in=expires_in)
++        before = row_state(db, other_item.id)
++        response = client.post(
++            f"{INVITATIONS}/{other_item.id}/decline", headers=headers
++        )
++        assert response.status_code == 404
++        assert response.json() == {"detail": "Invitation not found"}
++        assert row_state(db, other_item.id) == before
++
++
++@pytest.mark.parametrize("expires_in", [OPEN, LAPSED], ids=["pending", "lapsed"])
++@pytest.mark.parametrize("permission", list(SharePermission))
++def test_invitation_gives_no_access(
++    client: TestClient,
++    db: Session,
++    permission: SharePermission,
++    expires_in: timedelta,
++) -> None:
++    item = make_item(db)
++    item_id, title = item.id, item.title
++    user = create_random_user(db)
++    add_share(db, item, user, permission, expires_in=expires_in)
++    headers = headers_for(client, db, user)
++    before = row_state(db, item_id)
++    url = f"{ITEMS}/{item_id}"
++    body = {"email": create_random_user(db).email, "permission": "view"}
++
++    assert crud.get_item_access(session=db, user=user, item=item) is None
++    assert crud.get_item_accesses(session=db, user=user, items=[item]) == {}
++    for response in (
++        client.get(url, headers=headers),
++        client.put(url, headers=headers, json={"title": "changed"}),
++        client.delete(url, headers=headers),
++        client.get(f"{url}/shares", headers=headers),
++        client.post(f"{url}/shares", headers=headers, json=body),
++        client.delete(f"{url}/shares/{user.id}", headers=headers),
++    ):
++        assert response.status_code == 403
++        assert response.json() == {"detail": "Not enough permissions"}
++    assert row_state(db, item_id) == before
++    assert db.get_one(Item, item_id).title == title
++    for params in ({}, {"scope": "shared"}, {"scope": "all"}):
++        response = client.get(f"{ITEMS}/", headers=headers, params=params)
++        assert response.json() == {"data": [], "count": 0}
++
++    superuser = make_superuser(db)
++    add_share(db, item, superuser, permission, expires_in=expires_in)
++    superuser_headers = headers_for(client, db, superuser)
++    for scope in ("shared", "all"):
++        response = client.get(
++            f"{ITEMS}/", headers=superuser_headers, params={"scope": scope}
++        )
++        assert response.json() == {"data": [], "count": 0}
++
++
++def test_inviter_account_deleted(
++    client: TestClient, db: Session, superuser_token_headers: dict[str, str]
++) -> None:
++    item = make_item(db)
++    item_id = item.id
++    owner_email = db.get_one(User, item.owner_id).email
++    inviter = make_superuser(db)
++    user = create_random_user(db)
++    headers = headers_for(client, db, user)
++    response = client.post(
++        f"{ITEMS}/{item_id}/shares",
++        headers=headers_for(client, db, inviter),
++        json={"email": user.email, "permission": "edit"},
++    )
++    assert response.status_code == 200
++    assert invitations(client, headers)["data"][0]["invited_by"] == inviter.email
++
++    response = client.delete(f"{USERS}/{inviter.id}", headers=superuser_token_headers)
++
++    assert response.status_code == 200
++    assert len(row_state(db, item_id)) == 1
++    assert invitations(client, headers)["data"][0]["invited_by"] == owner_email
++    response = client.post(f"{INVITATIONS}/{item_id}/accept", headers=headers)
++    assert response.status_code == 200
+diff --git a/backend/tests/api/routes/test_item_shares.py b/backend/tests/api/routes/test_item_shares.py
+index 0bd50d8..8414408 100644
+--- a/backend/tests/api/routes/test_item_shares.py
++++ b/backend/tests/api/routes/test_item_shares.py
+@@ -1,7 +1,7 @@
+ import uuid
+ from collections.abc import Generator
+ from concurrent.futures import ThreadPoolExecutor
+-from datetime import timedelta
++from datetime import UTC, datetime, timedelta
+ from threading import Barrier
+ from unittest.mock import MagicMock, patch
+ 
+@@ -69,11 +69,38 @@ def add_share(
+     item: Item,
+     user: User,
+     permission: SharePermission = SharePermission.view,
++    expires_in: timedelta | None = None,
+ ) -> None:
+-    db.add(ItemShare(item_id=item.id, user_id=user.id, permission=permission))
++    """An accepted share, or with `expires_in` an invitation (negative: lapsed)."""
++    db.add(
++        ItemShare(
++            item_id=item.id,
++            user_id=user.id,
++            permission=permission,
++            expires_at=get_datetime_utc() + expires_in if expires_in else None,
++        )
++    )
+     db.commit()
+ 
+ 
++def row_of(db: Session, item: Item, user: User) -> ItemShare:
++    db.expire_all()
++    return db.get_one(ItemShare, (item.id, user.id))
++
++
++LIFETIME = timedelta(days=14)
++
++
++def assert_expires_in_14_days(value: str, start: datetime) -> None:
++    expires_at = datetime.fromisoformat(value)
++    assert start + LIFETIME <= expires_at <= get_datetime_utc() + LIFETIME
++
++
++def accept(client: TestClient, db: Session, item: Item, user: User) -> int:
++    url = f"{settings.API_V1_STR}/invitations/{item.id}/accept"
++    return client.post(url, headers=headers_for(client, db, user)).status_code
++
++
+ def shares_of(db: Session, item: Item) -> dict[uuid.UUID, str]:
+     db.expire_all()
+     statement = select(ItemShare).where(ItemShare.item_id == item.id)
+@@ -91,23 +118,27 @@ def share_body(user: User, permission: str = "view") -> dict[str, str]:
+ def test_create_share(client: TestClient, db: Session) -> None:
+     item, owner = make_item(db)
+     recipient = make_user(db)
++    headers = headers_for(client, db, owner)
++    start = get_datetime_utc()
+     response = client.post(
+-        shares_url(item),
+-        headers=headers_for(client, db, owner),
+-        json=share_body(recipient, "edit"),
++        shares_url(item), headers=headers, json=share_body(recipient, "edit")
+     )
+     assert response.status_code == 200
+-    assert response.json() == {
++    content = response.json()
++    assert_expires_in_14_days(content["expires_at"], start)
++    assert content == {
+         "item_id": str(item.id),
+         "user_id": str(recipient.id),
+         "email": recipient.email,
+         "permission": "edit",
++        "status": "pending",
++        "expires_at": content["expires_at"],
+     }
+     assert shares_of(db, item) == {recipient.id: "edit"}
++    assert row_of(db, item, recipient).invited_by_id == owner.id
+ 
+     read = client.get(f"{ITEMS}/{item.id}", headers=headers_for(client, db, recipient))
+-    assert read.status_code == 200
+-    assert read.json()["access"] == "edit"
++    assert read.status_code == 403
+ 
+ 
+ def test_create_share_as_superuser(
+@@ -119,6 +150,9 @@ def test_create_share_as_superuser(
+         shares_url(item), headers=superuser_token_headers, json=share_body(recipient)
+     )
+     assert response.status_code == 200
++    first_superuser = crud.get_user_by_email(session=db, email=settings.FIRST_SUPERUSER)
++    assert first_superuser
++    assert row_of(db, item, recipient).invited_by_id == first_superuser.id
+ 
+     superuser = make_user(db, is_superuser=True)
+     response = client.post(
+@@ -154,10 +188,14 @@ def test_create_share_invalid_body(
+     assert shares_of(db, item) == {}
+ 
+ 
+-def test_create_share_again_updates_permission(client: TestClient, db: Session) -> None:
++def test_create_share_again_updates_permission(
++    client: TestClient, db: Session, send_email: MagicMock
++) -> None:
+     item, owner = make_item(db)
+     recipient = make_user(db)
++    add_share(db, item, recipient)
+     headers = headers_for(client, db, owner)
++    recipient_headers = headers_for(client, db, recipient)
+     for permission in ("view", "edit", "edit"):
+         response = client.post(
+             shares_url(item),
+@@ -166,26 +204,66 @@ def test_create_share_again_updates_permission(client: TestClient, db: Session)
+         )
+         assert response.status_code == 200
+         assert response.json()["permission"] == permission
++        assert response.json()["status"] == "accepted"
++        assert response.json()["expires_at"] is None
+         assert shares_of(db, item) == {recipient.id: permission}
++        read = client.get(f"{ITEMS}/{item.id}", headers=recipient_headers)
++        assert read.json()["access"] == permission
+     assert client.get(shares_url(item), headers=headers).json()["count"] == 1
++    send_email.assert_not_called()
+ 
+ 
+-def test_concurrent_first_shares_insert_once(db: Session) -> None:
+-    item, _ = make_item(db)
++def test_create_share_again_keeps_invitation(
++    client: TestClient,
++    db: Session,
++    send_email: MagicMock,
++    superuser_token_headers: dict[str, str],
++) -> None:
++    item, owner = make_item(db)
++    recipient = make_user(db)
++    first = client.post(
++        shares_url(item),
++        headers=headers_for(client, db, owner),
++        json=share_body(recipient, "view"),
++    ).json()
++    created_at = row_of(db, item, recipient).created_at
++
++    response = client.post(
++        shares_url(item),
++        headers=superuser_token_headers,
++        json=share_body(recipient, "edit"),
++    )
++
++    assert response.status_code == 200
++    assert response.json() == {**first, "permission": "edit"}
++    row = row_of(db, item, recipient)
++    assert (row.permission, row.invited_by_id) == ("edit", owner.id)
++    assert row.created_at == created_at
++    send_email.assert_called_once()
++
++
++@pytest.mark.parametrize("lapsed", [False, True])
++def test_concurrent_first_shares_insert_once(db: Session, lapsed: bool) -> None:
++    item, owner = make_item(db)
+     recipient = make_user(db)
+-    item_id, user_id = item.id, recipient.id
++    if lapsed:
++        add_share(db, item, recipient, expires_in=-timedelta(seconds=1))
++    item_id, user_id, owner_id = item.id, recipient.id, owner.id
+     workers = 8
+     barrier = Barrier(workers)
+ 
+     def share(_: int) -> bool:
+         with Session(engine) as session:
+             barrier.wait()
+-            return crud.set_item_share(
++            is_new, expires_at = crud.set_item_share(
+                 session=session,
+                 item_id=item_id,
+                 user_id=user_id,
+                 permission=SharePermission.edit,
++                invited_by_id=owner_id,
+             )
++            assert expires_at
++            return is_new
+ 
+     with ThreadPoolExecutor(max_workers=workers) as pool:
+         results = list(pool.map(share, range(workers)))
+@@ -193,6 +271,43 @@ def test_concurrent_first_shares_insert_once(db: Session) -> None:
+     assert shares_of(db, item) == {user_id: "edit"}
+ 
+ 
++def test_share_again_after_lapse(
++    client: TestClient, db: Session, send_email: MagicMock
++) -> None:
++    item, owner = make_item(db)
++    recipient = make_user(db)
++    superuser = make_user(db, is_superuser=True)
++    response = client.post(
++        shares_url(item),
++        headers=headers_for(client, db, owner),
++        json=share_body(recipient, "view"),
++    )
++    assert response.status_code == 200
++    row = row_of(db, item, recipient)
++    row.expires_at = get_datetime_utc() - timedelta(seconds=1)
++    row.created_at = get_datetime_utc() - timedelta(days=15)
++    db.add(row)
++    db.commit()
++    send_email.reset_mock()
++
++    start = get_datetime_utc()
++    response = client.post(
++        shares_url(item),
++        headers=headers_for(client, db, superuser),
++        json=share_body(recipient, "edit"),
++    )
++
++    assert response.status_code == 200
++    assert response.json()["status"] == "pending"
++    assert_expires_in_14_days(response.json()["expires_at"], start)
++    assert shares_of(db, item) == {recipient.id: "edit"}
++    row = row_of(db, item, recipient)
++    assert row.invited_by_id == superuser.id
++    assert row.created_at >= start
++    send_email.assert_called_once()
++    assert accept(client, db, item, recipient) == 200
++
++
+ def assert_refused(
+     client: TestClient,
+     db: Session,
+@@ -259,25 +374,46 @@ def test_read_shares(
+ ) -> None:
+     item, owner = make_item(db)
+     other_item, _ = make_item(db)
+-    viewer = make_user(db)
++    viewer, invited, lapsed = make_user(db), make_user(db), make_user(db)
+     inactive = make_user(db, is_active=False)
+     add_share(db, item, viewer)
+     add_share(db, item, inactive, SharePermission.edit)
++    add_share(db, item, invited, expires_in=timedelta(days=1))
++    add_share(db, item, lapsed, expires_in=-timedelta(seconds=1))
+     add_share(db, other_item, make_user(db))
++    invited_row = row_of(db, item, invited)
++    assert invited_row.expires_at
++    expires_at = invited_row.expires_at
+ 
+-    expected = [
+-        {
+-            "item_id": str(item.id),
+-            "user_id": str(user.id),
+-            "email": user.email,
+-            "permission": permission,
+-        }
+-        for user, permission in ((inactive, "edit"), (viewer, "view"))
+-    ]
+     for headers in (headers_for(client, db, owner), superuser_token_headers):
+         response = client.get(shares_url(item), headers=headers)
+         assert response.status_code == 200
+-        assert response.json() == {"data": expected, "count": 2}
++        content = response.json()
++        assert content["count"] == 3
++        # Newest first
++        assert [share["user_id"] for share in content["data"]] == [
++            str(user.id) for user in (invited, inactive, viewer)
++        ]
++        pending = content["data"][0]
++        assert datetime.fromisoformat(pending.pop("expires_at")) == expires_at
++        assert pending == {
++            "item_id": str(item.id),
++            "user_id": str(invited.id),
++            "email": invited.email,
++            "permission": "view",
++            "status": "pending",
++        }
++        assert content["data"][1:] == [
++            {
++                "item_id": str(item.id),
++                "user_id": str(user.id),
++                "email": user.email,
++                "permission": permission,
++                "status": "accepted",
++                "expires_at": None,
++            }
++            for user, permission in ((inactive, "edit"), (viewer, "view"))
++        ]
+ 
+ 
+ def test_read_shares_paging(client: TestClient, db: Session) -> None:
+@@ -336,10 +472,33 @@ def test_delete_share(
+ def test_delete_share_not_found(client: TestClient, db: Session) -> None:
+     item, owner = make_item(db)
+     headers = headers_for(client, db, owner)
+-    for user_id in (make_user(db).id, owner.id, uuid.uuid4()):
++    lapsed = make_user(db)
++    add_share(db, item, lapsed, expires_in=-timedelta(seconds=1))
++    for user_id in (make_user(db).id, owner.id, uuid.uuid4(), lapsed.id):
+         response = client.delete(f"{shares_url(item)}/{user_id}", headers=headers)
+         assert response.status_code == 404
+         assert response.json() == {"detail": "Share not found"}
++    assert shares_of(db, item) == {lapsed.id: "view"}
++
++
++def test_withdraw_invitation(client: TestClient, db: Session) -> None:
++    item, owner = make_item(db)
++    recipient = make_user(db)
++    add_share(db, item, recipient, expires_in=timedelta(days=1))
++
++    response = client.delete(
++        f"{shares_url(item)}/{recipient.id}", headers=headers_for(client, db, owner)
++    )
++
++    assert response.status_code == 200
++    assert response.json() == {"message": "Share removed successfully"}
++    assert shares_of(db, item) == {}
++    assert accept(client, db, item, recipient) == 404
++    invitations = client.get(
++        f"{settings.API_V1_STR}/invitations/",
++        headers=headers_for(client, db, recipient),
++    )
++    assert invitations.json() == {"data": [], "count": 0}
+ 
+ 
+ @pytest.mark.parametrize("permission", list(SharePermission))
+@@ -411,7 +570,7 @@ def test_manage_shares_item_not_found(
+ 
+ 
+ @pytest.mark.parametrize("full_name", ["Ada Lovelace", None])
+-def test_share_email_sent_on_first_share_only(
++def test_share_email_sent_once_per_invitation(
+     client: TestClient, db: Session, send_email: MagicMock, full_name: str | None
+ ) -> None:
+     item, _ = make_item(db)
+@@ -421,27 +580,40 @@ def test_share_email_sent_on_first_share_only(
+     headers = headers_for(client, db, caller)
+     shared_by = f"{full_name} ({caller.email})" if full_name else caller.email
+ 
+-    def share(permission: str) -> None:
++    def share(permission: str) -> str:
+         response = client.post(
+             shares_url(item),
+             headers=headers,
+             json=share_body(recipient, permission),
+         )
+         assert response.status_code == 200
++        return str(response.json()["expires_at"])
+ 
+-    share("view")
++    expires_at = datetime.fromisoformat(share("view"))
+     send_email.assert_called_once()
+     kwargs = send_email.call_args.kwargs
+     assert kwargs["email_to"] == recipient.email
+     assert kwargs["subject"] == (
+-        f'{settings.PROJECT_NAME} - {shared_by} shared "{item.title}" with you'
++        f'{settings.PROJECT_NAME} - {shared_by} invited you to "{item.title}"'
+     )
+-    for text in (item.title, shared_by, f'href="{settings.FRONTEND_HOST}"'):
+-        assert text in kwargs["html_content"]
+-    assert "{{" not in kwargs["html_content"]
++    accept_by = expires_at.astimezone(UTC).strftime("%Y-%m-%d %H:%M UTC")
++    html_content = kwargs["html_content"]
++    for text in (
++        item.title,
++        shared_by,
++        "invitation",
++        accept_by,
++        f'href="{settings.FRONTEND_HOST}"',
++        "appears only after",
++    ):
++        assert text in html_content
++    assert "given access" not in html_content
++    assert "{{" not in html_content
+ 
+-    share("edit")
+-    share("edit")
++    share("edit")  # pending invitation
++    send_email.assert_called_once()
++    assert accept(client, db, item, recipient) == 200
++    share("view")  # accepted share
+     send_email.assert_called_once()
+ 
+     response = client.delete(f"{shares_url(item)}/{recipient.id}", headers=headers)
+@@ -467,7 +639,7 @@ def test_share_email_escapes_html(
+     kwargs = send_email.call_args.kwargs
+     assert kwargs["subject"] == (
+         f"{settings.PROJECT_NAME} - <b>Bo</b> & Co ({owner.email}) "
+-        'shared "<b>Tea</b> & biscuits" with you'
++        'invited you to "<b>Tea</b> & biscuits"'
+     )
+     html_content = kwargs["html_content"]
+     assert "<b>" not in html_content
+diff --git a/backend/tests/scripts/test_share_invitation_migration.py b/backend/tests/scripts/test_share_invitation_migration.py
+new file mode 100644
+index 0000000..e8a4d1c
+--- /dev/null
++++ b/backend/tests/scripts/test_share_invitation_migration.py
+@@ -0,0 +1,84 @@
++import subprocess
++import uuid
++from pathlib import Path
++
++from sqlalchemy import text
++from sqlmodel import Session
++
++from tests.utils.item import create_random_item
++from tests.utils.user import create_random_user
++
++BACKEND = Path(__file__).parents[2]
++PREVIOUS = "c7da77eb8a43"
++
++
++def alembic(db: Session, *args: str) -> None:
++    # An open transaction would block ALTER TABLE
++    db.commit()
++    subprocess.run(["alembic", *args], cwd=BACKEND, check=True)
++
++
++def rows(db: Session, item_id: uuid.UUID) -> dict[uuid.UUID, dict[str, object]]:
++    result = db.connection().execute(
++        text("SELECT * FROM itemshare WHERE item_id = :item_id"), {"item_id": item_id}
++    )
++    return {row["user_id"]: dict(row) for row in result.mappings()}
++
++
++def insert_share(
++    db: Session, item_id: uuid.UUID, user_id: uuid.UUID, permission: str
++) -> None:
++    db.connection().execute(
++        text(
++            "INSERT INTO itemshare (item_id, user_id, permission, created_at) "
++            "VALUES (:item_id, :user_id, :permission, now())"
++        ),
++        {"item_id": item_id, "user_id": user_id, "permission": permission},
++    )
++
++
++def test_share_invitation_migration(db: Session) -> None:
++    item_id = create_random_item(db).id
++    viewer, editor = create_random_user(db).id, create_random_user(db).id
++    pending, lapsed = create_random_user(db).id, create_random_user(db).id
++    try:
++        alembic(db, "downgrade", PREVIOUS)
++        insert_share(db, item_id, viewer, "view")
++        insert_share(db, item_id, editor, "edit")
++
++        alembic(db, "upgrade", "head")
++
++        upgraded = rows(db, item_id)
++        assert {k: v["permission"] for k, v in upgraded.items()} == {
++            viewer: "view",
++            editor: "edit",
++        }
++        for row in upgraded.values():
++            assert row["expires_at"] is None
++            assert row["invited_by_id"] is None
++
++        # viewer stays accepted, next to one pending and one lapsed invitation
++        db.connection().execute(
++            text("DELETE FROM itemshare WHERE user_id = :id"), {"id": editor}
++        )
++        for user_id, interval in ((pending, "1 day"), (lapsed, "-1 day")):
++            insert_share(db, item_id, user_id, "view")
++            db.connection().execute(
++                text(
++                    "UPDATE itemshare SET expires_at = now() + CAST(:i AS interval) "
++                    "WHERE user_id = :id"
++                ),
++                {"i": interval, "id": user_id},
++            )
++
++        alembic(db, "downgrade", PREVIOUS)
++
++        downgraded = rows(db, item_id)
++        assert set(downgraded) == {viewer}
++        assert "expires_at" not in downgraded[viewer]
++        assert "invited_by_id" not in downgraded[viewer]
++
++        alembic(db, "upgrade", "head")
++        assert set(rows(db, item_id)) == {viewer}
++    finally:
++        alembic(db, "upgrade", "head")
+diff --git a/packages/react-email/emails/item_shared.tsx b/packages/react-email/emails/item_shared.tsx
+index d743f4d..fedbca8 100644
+--- a/packages/react-email/emails/item_shared.tsx
++++ b/packages/react-email/emails/item_shared.tsx
+@@ -9,6 +9,7 @@ type ItemSharedProps = {
+   project_name: string
+   item_title: string
+   shared_by: string
++  accept_by: string
+   link: string
+ }
+ 
+@@ -16,24 +17,29 @@ export default function ItemShared({
+   project_name = "{{ project_name }}",
+   item_title = "{{ item_title }}",
+   shared_by = "{{ shared_by }}",
++  accept_by = "{{ accept_by }}",
+   link = "{{ link }}",
+ }: ItemSharedProps) {
+   return (
+     <Layout
+-      title={`${project_name} - Item shared with you`}
+-      preview={`An item was shared with you on ${project_name}`}
++      title={`${project_name} - Invitation to an item`}
++      preview={`You are invited to an item on ${project_name}`}
+       project_name={project_name}
+     >
+-      <Heading>An item was shared with you</Heading>
++      <Heading>You are invited to an item</Heading>
+       <Text style={bodyTextStyle}>Hi,</Text>
+       <Text style={bodyTextStyle}>
+-        You have been given access to an item on {project_name}:
++        You have received an invitation to an item on {project_name}:
+       </Text>
+       <Callout>
+         <Detail label="Item" value={item_title} />
+         <Detail label="Shared by" value={shared_by} />
++        <Detail label="Accept by" value={accept_by} />
+       </Callout>
+-      <Text style={bodyTextStyle}>Sign in to your dashboard to see it:</Text>
++      <Text style={bodyTextStyle}>
++        You have to accept this invitation. The item appears only after you have
++        accepted it.
++      </Text>
+       <LinkButton href={link}>Go to Dashboard</LinkButton>
+       <Text style={supportingTextStyle}>
+         Or copy and paste this link into your browser:
+diff --git a/specgraph/graph.json b/specgraph/graph.json
+index 9079aff..bfb3e10 100644
+--- a/specgraph/graph.json
++++ b/specgraph/graph.json
+@@ -140,6 +140,51 @@
+       "id": "MAIL-02",
+       "path": "nodes/behaviors/MAIL-02.json",
+       "expectedType": "behavior"
++    },
++    {
++      "id": "SHARE-INVITE",
++      "path": "nodes/features/SHARE-INVITE.json",
++      "expectedType": "feature"
++    },
++    {
++      "id": "DOM-INVITE",
++      "path": "nodes/domain/DOM-INVITE.json",
++      "expectedType": "domain"
++    },
++    {
++      "id": "DATA-03",
++      "path": "nodes/behaviors/DATA-03.json",
++      "expectedType": "behavior"
++    },
++    {
++      "id": "DATA-04",
++      "path": "nodes/behaviors/DATA-04.json",
++      "expectedType": "behavior"
++    },
++    {
++      "id": "ITEM-08",
++      "path": "nodes/behaviors/ITEM-08.json",
++      "expectedType": "behavior"
++    },
++    {
++      "id": "INVITE-01",
++      "path": "nodes/behaviors/INVITE-01.json",
++      "expectedType": "behavior"
++    },
++    {
++      "id": "INVITE-02",
++      "path": "nodes/behaviors/INVITE-02.json",
++      "expectedType": "behavior"
++    },
++    {
++      "id": "INVITE-03",
++      "path": "nodes/behaviors/INVITE-03.json",
++      "expectedType": "behavior"
++    },
++    {
++      "id": "INVITE-04",
++      "path": "nodes/behaviors/INVITE-04.json",
++      "expectedType": "behavior"
+     }
+   ]
+ }
+diff --git a/specgraph/nodes/behaviors/DATA-01.json b/specgraph/nodes/behaviors/DATA-01.json
+index 144bf9c..3093b02 100644
+--- a/specgraph/nodes/behaviors/DATA-01.json
++++ b/specgraph/nodes/behaviors/DATA-01.json
+@@ -4,8 +4,7 @@
+   "title": "Migration adds the share table and is reversible",
+   "expectation": "When a database at revision fe56fa70289e is upgraded to head the itemshare table is created, and downgrading to fe56fa70289e removes it again so that a second upgrade succeeds.",
+   "constraints": [
+-    "One new Alembic revision in app/alembic/versions/ with down_revision 'fe56fa70289e'.",
+-    "The migration only creates and drops itemshare; existing tables and rows are not altered."
++    "Revision c7da77eb8a43 (down_revision 'fe56fa70289e') creates and drops itemshare and alters no existing table or row. It exists; do not edit it."
+   ],
+   "verification": [
+     {
+diff --git a/specgraph/nodes/behaviors/DATA-02.json b/specgraph/nodes/behaviors/DATA-02.json
+index ce596d6..160bff9 100644
+--- a/specgraph/nodes/behaviors/DATA-02.json
++++ b/specgraph/nodes/behaviors/DATA-02.json
+@@ -2,7 +2,7 @@
+   "id": "DATA-02",
+   "type": "behavior",
+   "title": "Shares disappear with the item or either account",
+-  "expectation": "When an item, its owner's account or a recipient's account is deleted, every share involved is gone and the deletion itself succeeds.",
++  "expectation": "When an item, its owner's account or a recipient's account is deleted, every share and invitation involved is gone and the deletion itself succeeds.",
+   "constraints": [
+     "Covers all existing delete paths: DELETE /items/{id}, DELETE /users/me and DELETE /users/{user_id}. A recipient's deletion leaves the item itself in place.",
+     "Deactivating an account (is_active=false) removes nothing."
+diff --git a/specgraph/nodes/behaviors/DATA-03.json b/specgraph/nodes/behaviors/DATA-03.json
+new file mode 100644
+index 0000000..f8698c4
+--- /dev/null
++++ b/specgraph/nodes/behaviors/DATA-03.json
+@@ -0,0 +1,26 @@
++{
++  "$schema": "https://ursus.invalid/schemas/node.schema.json",
++  "id": "DATA-03",
++  "type": "behavior",
++  "title": "Migration keeps existing shares accepted",
++  "expectation": "When a database at revision c7da77eb8a43 that holds shares is upgraded to head, every share is still there with the same permission and is accepted (`expires_at` null), so nobody has to accept anything.",
++  "verification": [
++    {
++      "command": "cd backend && pytest tests/scripts/test_share_invitation_migration.py && alembic check",
++      "asserts": [
++        "downgrade to c7da77eb8a43, insert a view and an edit share by SQL, upgrade to head: both rows remain, permissions unchanged, expires_at and invited_by_id null",
++        "with one accepted, one pending and one lapsed row at head, downgrade to c7da77eb8a43 leaves only the accepted one, and a second upgrade succeeds",
++        "the test runs alembic as a subprocess, commits the shared `db` session before each run (an open transaction would block ALTER TABLE) and ends at head even when it fails"
++      ]
++    }
++  ],
++  "constraints": [
++    "One new Alembic revision with down_revision 'c7da77eb8a43' that only changes itemshare: adds expires_at and invited_by_id (with its foreign key), both nullable and without a server default.",
++    "Decision: downgrading to c7da77eb8a43 first deletes every row whose expires_at is not null (pending and lapsed), then drops the two columns. Otherwise the older code would treat invitations nobody accepted as shares."
++  ],
++  "links": {
++    "depends_on": [
++      "DM-SHARE"
++    ]
++  }
++}
+diff --git a/specgraph/nodes/behaviors/DATA-04.json b/specgraph/nodes/behaviors/DATA-04.json
+new file mode 100644
+index 0000000..ea01017
+--- /dev/null
++++ b/specgraph/nodes/behaviors/DATA-04.json
+@@ -0,0 +1,23 @@
++{
++  "$schema": "https://ursus.invalid/schemas/node.schema.json",
++  "id": "DATA-04",
++  "type": "behavior",
++  "title": "Deleting the inviter keeps the invitation",
++  "expectation": "When the account of a superuser who invited someone to another person's item is deleted, the deletion succeeds, the share or invitation stays, and GET /invitations/ then shows the item owner's email as `invited_by`.",
++  "verification": [
++    {
++      "command": "cd backend && pytest tests/api/routes/test_invitations.py::test_inviter_account_deleted",
++      "asserts": [
++        "a superuser invites, then is deleted through DELETE /users/{user_id} with 200; the row remains, invited_by is the owner's email and accepting still works"
++      ]
++    }
++  ],
++  "constraints": [
++    "Decision: an invitation belongs to the item, not to the account that sent it. invited_by_id becomes null (ondelete SET NULL), and a null inviter is reported as the item's owner."
++  ],
++  "links": {
++    "depends_on": [
++      "INVITE-02"
++    ]
++  }
++}
+diff --git a/specgraph/nodes/behaviors/INVITE-01.json b/specgraph/nodes/behaviors/INVITE-01.json
+new file mode 100644
+index 0000000..6bdbaef
+--- /dev/null
++++ b/specgraph/nodes/behaviors/INVITE-01.json
+@@ -0,0 +1,28 @@
++{
++  "$schema": "https://ursus.invalid/schemas/node.schema.json",
++  "id": "INVITE-01",
++  "type": "behavior",
++  "title": "Invited person lists their open invitations",
++  "expectation": "When a signed-in user calls GET /invitations/, they get 200 with {data, count}: one {item_id, item_title, permission, invited_by, expires_at} for each invitation to them that is open, and nothing else.",
++  "verification": [
++    {
++      "command": "cd backend && pytest tests/api/routes/test_invitations.py::test_read_invitations",
++      "asserts": [
++        "each entry has exactly those five fields with the right values, invited_by being a superuser's email when a superuser invited",
++        "accepted shares, lapsed invitations and other people's invitations are in neither data nor count, also for a superuser",
++        "order, and count with skip/limit"
++      ]
++    }
++  ],
++  "constraints": [
++    "invited_by is the inviter's current email (the item owner's if invited_by_id is null, see DATA-04); item_title and permission are the current values.",
++    "Decision: skip (default 0) and limit (default 100) like other lists, ordered created_at desc then item_id; count is the number of all open invitations regardless of skip and limit.",
++    "Decision: a superuser sees only invitations addressed to them.",
++    "Routes go in a new module app/api/routes/invitations.py (router prefix /invitations, tags ['invitations']), registered in app/api/main.py. Response models InvitationPublic and InvitationsPublic in app/models.py."
++  ],
++  "links": {
++    "depends_on": [
++      "MANAGE-01"
++    ]
++  }
++}
+diff --git a/specgraph/nodes/behaviors/INVITE-02.json b/specgraph/nodes/behaviors/INVITE-02.json
+new file mode 100644
+index 0000000..8fe7aef
+--- /dev/null
++++ b/specgraph/nodes/behaviors/INVITE-02.json
+@@ -0,0 +1,25 @@
++{
++  "$schema": "https://ursus.invalid/schemas/node.schema.json",
++  "id": "INVITE-02",
++  "type": "behavior",
++  "title": "Invited person accepts an invitation",
++  "expectation": "When a user with an open invitation on the item calls POST /invitations/{item_id}/accept, the share becomes accepted with its current permission and the response is 200; without an open invitation (none, lapsed, already accepted, withdrawn, declined or unknown item) the response is 404 and nothing changes.",
++  "verification": [
++    {
++      "command": "cd backend && pytest tests/api/routes/test_invitations.py::test_accept_invitation tests/api/routes/test_invitations.py::test_accept_without_open_invitation",
++      "asserts": [
++        "for view and edit: 200, then GET the item gives that access, it is in scope=shared, the share list says accepted with expires_at null, the invitation list no longer has it",
++        "each of the cases without an open invitation gives 404 with that detail and leaves the rows as they were; the owner or a superuser calling it for someone else's invitation gets 404"
++      ]
++    }
++  ],
++  "constraints": [
++    "Decision: the 200 body is Message `Invitation accepted`; the 404 detail is `Invitation not found` in every case, so it does not reveal whether the item exists. The item error order of DOM-ACCESS does not apply here.",
++    "Set expires_at to null with one conditional UPDATE (this user, this item, expires_at > now) RETURNING, so that a concurrent withdrawal or lapse cannot be overwritten."
++  ],
++  "links": {
++    "depends_on": [
++      "INVITE-01"
++    ]
++  }
++}
+diff --git a/specgraph/nodes/behaviors/INVITE-03.json b/specgraph/nodes/behaviors/INVITE-03.json
+new file mode 100644
+index 0000000..6c6665c
+--- /dev/null
++++ b/specgraph/nodes/behaviors/INVITE-03.json
+@@ -0,0 +1,26 @@
++{
++  "$schema": "https://ursus.invalid/schemas/node.schema.json",
++  "id": "INVITE-03",
++  "type": "behavior",
++  "title": "Invited person declines an invitation",
++  "expectation": "When a user with an open invitation on the item calls POST /invitations/{item_id}/decline, the invitation is removed and the response is 200; without an open invitation the response is 404 and nothing changes. The person can afterwards be invited again, as if for the first time.",
++  "verification": [
++    {
++      "command": "cd backend && pytest tests/api/routes/test_invitations.py::test_decline_invitation",
++      "asserts": [
++        "200, row gone, accept then gives 404",
++        "declining an accepted share or a lapsed invitation gives 404 and the row stays",
++        "inviting again gives a new pending invitation with a new expires_at and a second email"
++      ]
++    }
++  ],
++  "constraints": [
++    "Decision: the 200 body is Message `Invitation declined`; the 404 detail is `Invitation not found`. An accepted share cannot be declined (404); the recipient removes it with DELETE /items/{id}/shares/{user_id}.",
++    "Decision: nothing about a decline is kept and the owner is not notified; the invitation just disappears from the share list."
++  ],
++  "links": {
++    "depends_on": [
++      "INVITE-01"
++    ]
++  }
++}
+diff --git a/specgraph/nodes/behaviors/INVITE-04.json b/specgraph/nodes/behaviors/INVITE-04.json
+new file mode 100644
+index 0000000..fa8a243
+--- /dev/null
++++ b/specgraph/nodes/behaviors/INVITE-04.json
+@@ -0,0 +1,25 @@
++{
++  "$schema": "https://ursus.invalid/schemas/node.schema.json",
++  "id": "INVITE-04",
++  "type": "behavior",
++  "title": "A lapsed invitation can be sent again",
++  "expectation": "When POST /items/{id}/shares names a user whose invitation on the item has lapsed, a new pending invitation replaces it: the given permission, expires_at 14 days from now, the caller as inviter, and one new email.",
++  "verification": [
++    {
++      "command": "cd backend && pytest tests/api/routes/test_item_shares.py::test_share_again_after_lapse",
++      "asserts": [
++        "set expires_at in the past in the database, share again: 200 pending, one row with the new permission, expires_at about 14 days ahead, new created_at and inviter",
++        "exactly one further email",
++        "the invited person can then accept it"
++      ]
++    }
++  ],
++  "constraints": [
++    "The new invitation also gets a new created_at, so it is listed as a new one."
++  ],
++  "links": {
++    "depends_on": [
++      "MANAGE-02"
++    ]
++  }
++}
+diff --git a/specgraph/nodes/behaviors/ITEM-01.json b/specgraph/nodes/behaviors/ITEM-01.json
+index 01344a8..3fa1567 100644
+--- a/specgraph/nodes/behaviors/ITEM-01.json
++++ b/specgraph/nodes/behaviors/ITEM-01.json
+@@ -2,7 +2,7 @@
+   "id": "ITEM-01",
+   "type": "behavior",
+   "title": "Shared users can read the item",
+-  "expectation": "When a user holding a view or edit share calls GET /items/{id}, they get 200 with the item; a user with no access still gets 403.",
++  "expectation": "When a user holding an accepted view or edit share calls GET /items/{id}, they get 200 with the item; a user with no access still gets 403.",
+   "verification": [
+     {
+       "command": "cd backend && pytest tests/api/routes/test_items_sharing.py::test_read_item_shared_view tests/api/routes/test_items_sharing.py::test_read_item_shared_edit",
+diff --git a/specgraph/nodes/behaviors/ITEM-02.json b/specgraph/nodes/behaviors/ITEM-02.json
+index c1eee5c..47ad1fc 100644
+--- a/specgraph/nodes/behaviors/ITEM-02.json
++++ b/specgraph/nodes/behaviors/ITEM-02.json
+@@ -2,7 +2,7 @@
+   "id": "ITEM-02",
+   "type": "behavior",
+   "title": "Edit permission allows changing the item",
+-  "expectation": "When a user holding an edit share calls PUT /items/{id}, the change is saved and returned with access `edit`; with a view share the call gets 403 and the item is unchanged.",
++  "expectation": "When a user holding an accepted edit share calls PUT /items/{id}, the change is saved and returned with access `edit`; with a view share the call gets 403 and the item is unchanged.",
+   "verification": [
+     {
+       "command": "cd backend && pytest tests/api/routes/test_items_sharing.py::test_update_item_shared_edit tests/api/routes/test_items_sharing.py::test_update_item_shared_view_forbidden",
+diff --git a/specgraph/nodes/behaviors/ITEM-03.json b/specgraph/nodes/behaviors/ITEM-03.json
+index 1fc15e0..93d4515 100644
+--- a/specgraph/nodes/behaviors/ITEM-03.json
++++ b/specgraph/nodes/behaviors/ITEM-03.json
+@@ -2,7 +2,7 @@
+   "id": "ITEM-03",
+   "type": "behavior",
+   "title": "Shared users cannot delete the item",
+-  "expectation": "When a user holding a view or edit share (and not a superuser) calls DELETE /items/{id}, they get 403 and the item and share remain.",
++  "expectation": "When a user holding an accepted view or edit share (and not a superuser) calls DELETE /items/{id}, they get 403 and the item and share remain.",
+   "verification": [
+     {
+       "command": "cd backend && pytest tests/api/routes/test_items_sharing.py::test_delete_item_shared_forbidden",
+diff --git a/specgraph/nodes/behaviors/ITEM-06.json b/specgraph/nodes/behaviors/ITEM-06.json
+index 0e3bc50..826cd56 100644
+--- a/specgraph/nodes/behaviors/ITEM-06.json
++++ b/specgraph/nodes/behaviors/ITEM-06.json
+@@ -2,7 +2,7 @@
+   "id": "ITEM-06",
+   "type": "behavior",
+   "title": "scope=shared lists items others shared with me",
+-  "expectation": "When GET /items/?scope=shared is called, `data` holds only items the caller has a share on and does not own, newest first, and `count` is the number of all such items regardless of skip and limit.",
++  "expectation": "When GET /items/?scope=shared is called, `data` holds only items the caller has an accepted share on and does not own, newest first, and `count` is the number of all such items regardless of skip and limit.",
+   "verification": [
+     {
+       "command": "cd backend && pytest tests/api/routes/test_items_sharing.py::test_list_items_scope_shared",
+diff --git a/specgraph/nodes/behaviors/ITEM-07.json b/specgraph/nodes/behaviors/ITEM-07.json
+index f0365e5..842cfc8 100644
+--- a/specgraph/nodes/behaviors/ITEM-07.json
++++ b/specgraph/nodes/behaviors/ITEM-07.json
+@@ -2,7 +2,7 @@
+   "id": "ITEM-07",
+   "type": "behavior",
+   "title": "scope=all lists own and shared items together",
+-  "expectation": "When GET /items/?scope=all is called, `data` holds the caller's own items and those shared with them, each once, in one newest-first order across both, and `count` is the number of all of them regardless of skip and limit.",
++  "expectation": "When GET /items/?scope=all is called, `data` holds the caller's own items and those shared with them by an accepted share, each once, in one newest-first order across both, and `count` is the number of all of them regardless of skip and limit.",
+   "verification": [
+     {
+       "command": "cd backend && pytest tests/api/routes/test_items_sharing.py::test_list_items_scope_all",
+diff --git a/specgraph/nodes/behaviors/ITEM-08.json b/specgraph/nodes/behaviors/ITEM-08.json
+new file mode 100644
+index 0000000..83f70ed
+--- /dev/null
++++ b/specgraph/nodes/behaviors/ITEM-08.json
+@@ -0,0 +1,27 @@
++{
++  "$schema": "https://ursus.invalid/schemas/node.schema.json",
++  "id": "ITEM-08",
++  "type": "behavior",
++  "title": "An unaccepted invitation gives no access",
++  "expectation": "When a user who is not a superuser holds only a pending or lapsed invitation (view or edit) on an item, the item is in none of their lists, and reading, changing, deleting it, listing or creating its shares and removing their own share all get 403 `Not enough permissions`; nothing changes.",
++  "verification": [
++    {
++      "command": "cd backend && pytest tests/api/routes/test_invitations.py::test_invitation_gives_no_access",
++      "asserts": [
++        "for pending and lapsed, view and edit: GET, PUT, DELETE item, GET and POST shares and DELETE of the own share give 403; item and row unchanged",
++        "GET /items/ without scope, with scope=shared and with scope=all: the item is absent and count does not include it",
++        "a superuser with a pending invitation does not get the item from scope=shared or scope=all",
++        "crud.get_item_access gives None and crud.get_item_accesses leaves the item out"
++      ]
++    }
++  ],
++  "constraints": [
++    "get_item_access and get_item_accesses count only rows with expires_at null, and so does the filter of GET /items/ for scope=shared and scope=all, so that `count` leaves invitations out too.",
++    "Decision: a superuser's invitation that is not accepted does not appear in their scope=shared or scope=all either; their listing without scope still shows every item."
++  ],
++  "links": {
++    "depends_on": [
++      "DM-SHARE"
++    ]
++  }
++}
+diff --git a/specgraph/nodes/behaviors/MAIL-01.json b/specgraph/nodes/behaviors/MAIL-01.json
+index df7300d..f78c796 100644
+--- a/specgraph/nodes/behaviors/MAIL-01.json
++++ b/specgraph/nodes/behaviors/MAIL-01.json
+@@ -1,24 +1,27 @@
+ {
+   "id": "MAIL-01",
+   "type": "behavior",
+-  "title": "First share emails the recipient",
+-  "expectation": "When a share is created for a person who had none on that item, one email goes to that person naming the item title and who shared it; changing or repeating an existing share sends nothing.",
++  "title": "Each new invitation emails the invited person once",
++  "expectation": "When POST /items/{id}/shares creates an invitation, one email goes to that person saying that it is an invitation which they have to accept, naming the item title, who shared it and until when it can be accepted; a request that only changes or repeats an accepted share or open invitation sends nothing.",
+   "verification": [
+     {
+-      "command": "cd backend && pytest tests/api/routes/test_item_shares.py::test_share_email_sent_on_first_share_only tests/api/routes/test_item_shares.py::test_share_email_escapes_html",
++      "command": "cd backend && pytest tests/api/routes/test_item_shares.py::test_share_email_sent_once_per_invitation tests/api/routes/test_item_shares.py::test_share_email_escapes_html",
+       "asserts": [
+-        "one call to the recipient, title and sharer in subject and html",
+-        "none after a permission change",
++        "one call to the recipient; subject exact; html has title, sharer, the word invitation, accept-by equal to the response's expires_at in that format, the FRONTEND_HOST link and no `{{`",
++        "none after a permission change of a pending invitation or an accepted share",
++        "another after the share was ended and created again",
+         "a title and full_name containing <b> and & appear escaped in html"
+       ]
+     }
+   ],
+   "constraints": [
+     "`Who shared it` is the caller (also when a superuser shares another's item): `Full Name (email)`, or just the email without a full name.",
+-    "Decision: sharing again after the share was removed is a first share and emails again.",
+-    "app/utils.py gets generate_item_shared_email(*, email_to, item_title, shared_by) -> EmailData. Subject `{PROJECT_NAME} - {shared_by} shared \"{item_title}\" with you`, with runs of whitespace/newlines collapsed to one space. The body links to settings.FRONTEND_HOST.",
++    "A new invitation is one for a person with no share: the first time, and again after a decline, a withdrawal, an ended share or a lapse.",
++    "Decision: `until when` is the invitation's expires_at in UTC, written `YYYY-MM-DD HH:MM UTC`.",
++    "app/utils.py: generate_item_shared_email(*, email_to, item_title, shared_by, accept_by) -> EmailData, accept_by being that formatted string. Decision: subject `{PROJECT_NAME} - {shared_by} invited you to \"{item_title}\"`, with runs of whitespace/newlines collapsed to one space. The body says the item appears only after accepting and links to settings.FRONTEND_HOST; it must no longer claim that access has been given.",
++    "Decision: the frontend has no page for invitations and this work adds none, so the body does not promise an accept button or link to an accept page.",
+     "render_email_template does not autoescape and title and name are user input: pass html.escape()d item_title and shared_by to the template (not to the subject).",
+-    "Template source packages/react-email/emails/item_shared.tsx (modelled on new_account.tsx, placeholders project_name, item_title, shared_by, link), exported to backend/app/email-templates/item_shared.html with `bun run email:export` (run `bun install` first). Keep only the new html file; revert changes export makes to other templates. If bun cannot install packages, write the html by hand after new_account.html and say so in the commit message."
++    "Template source packages/react-email/emails/item_shared.tsx (add the placeholder accept_by), exported to backend/app/email-templates/item_shared.html with `bun run email:export` (run `bun install` first). Keep only the changed html file; revert changes export makes to other templates. If bun cannot install packages, edit the html by hand, keep the tsx in step and say so in the commit message."
+   ],
+   "links": {
+     "depends_on": [
+diff --git a/specgraph/nodes/behaviors/MANAGE-01.json b/specgraph/nodes/behaviors/MANAGE-01.json
+index dfb5e1d..3b5f87f 100644
+--- a/specgraph/nodes/behaviors/MANAGE-01.json
++++ b/specgraph/nodes/behaviors/MANAGE-01.json
+@@ -2,18 +2,20 @@
+   "id": "MANAGE-01",
+   "type": "behavior",
+   "title": "Owner shares an item by email",
+-  "expectation": "When the owner or a superuser sends POST /items/{id}/shares with `email` and `permission` for an active user who has no share yet, the share is stored and returned with 200 as {item_id, user_id, email, permission}.",
++  "expectation": "When the owner or a superuser sends POST /items/{id}/shares with `email` and `permission` for an active user who has no share yet, a pending invitation is stored (the caller recorded as inviter) and returned with 200 as {item_id, user_id, email, permission, status, expires_at} with status `pending` and expires_at 14 days after the request.",
+   "verification": [
+     {
+       "command": "cd backend && pytest tests/api/routes/test_item_shares.py::test_create_share tests/api/routes/test_item_shares.py::test_create_share_as_superuser tests/api/routes/test_item_shares.py::test_create_share_invalid_body",
+       "asserts": [
+-        "the recipient can then GET the item with that access",
++        "body has status pending and an expires_at between request start + 14 days and request end + 14 days",
++        "the row stores the caller as invited_by_id, also when a superuser shares another's item",
++        "the recipient gets 403 on the item until accepting",
+         "bad permission or bad email gives 422"
+       ]
+     }
+   ],
+   "constraints": [
+-    "Request model ItemShareCreate: email EmailStr (max 255), permission SharePermission, both required. Response model ItemSharePublic; `email` is the recipient's current email from the user table.",
++    "Request model ItemShareCreate: email EmailStr (max 255), permission SharePermission, both required. Response model ItemSharePublic, which gains `status: ShareStatus` and `expires_at: datetime | None`, both always present in the JSON; `email` is the recipient's current email from the user table.",
+     "Decision: the recipient is found with crud.get_user_by_email (exact match, as login does).",
+     "Routes go in a new module app/api/routes/item_shares.py (router prefix /items, tags ['items']), registered in app/api/main.py.",
+     "A superuser may create a share for any non-owner, including themselves."
+diff --git a/specgraph/nodes/behaviors/MANAGE-02.json b/specgraph/nodes/behaviors/MANAGE-02.json
+index 302e6b2..d74128f 100644
+--- a/specgraph/nodes/behaviors/MANAGE-02.json
++++ b/specgraph/nodes/behaviors/MANAGE-02.json
+@@ -2,18 +2,21 @@
+   "id": "MANAGE-02",
+   "type": "behavior",
+   "title": "Sharing again changes the permission",
+-  "expectation": "When POST /items/{id}/shares names a user who already has a share on the item, that share's permission is set to the given value and returned with 200; no second share is created.",
++  "expectation": "When POST /items/{id}/shares names a user who already has an accepted share or an open invitation on the item, only its permission is set to the given value and it is returned with 200; no second row is created, no email is sent, and its status, expires_at and inviter stay as they were.",
+   "verification": [
+     {
+-      "command": "cd backend && pytest tests/api/routes/test_item_shares.py::test_create_share_again_updates_permission",
++      "command": "cd backend && pytest tests/api/routes/test_item_shares.py::test_create_share_again_updates_permission tests/api/routes/test_item_shares.py::test_create_share_again_keeps_invitation tests/api/routes/test_item_shares.py::test_concurrent_first_shares_insert_once",
+       "asserts": [
+-        "view then edit: one row, edit, list count 1",
+-        "then the same value again still 200"
++        "accepted share, view then edit then edit: one row, status accepted, expires_at null, recipient has edit access at once, list count 1",
++        "pending invitation shared again with another permission by a superuser: same expires_at and inviter, status pending, no second email",
++        "parallel set_item_share calls for a new person, and for a person with a lapsed invitation: exactly one reports a new invitation, one row"
+       ]
+     }
+   ],
+   "constraints": [
+-    "Two simultaneous first shares must not produce a 500: insert with PostgreSQL ON CONFLICT DO NOTHING on (item_id, user_id) and update when nothing was inserted (or catch IntegrityError and update). Only the request that inserted counts as a first share. A core insert skips SQLModel default_factory, so pass created_at explicitly."
++    "An accepted share stays accepted: the new permission works at once, without consent.",
++    "Decision: repeating an open invitation does not extend the 14 days and sends no reminder; accepting it gives the latest permission. To send a fresh one the owner withdraws it and shares again.",
++    "Simultaneous requests for a person with no share or a lapsed one must not produce a 500, and exactly one of them counts as creating the invitation (and sends the email). Extend crud.set_item_share (it also takes invited_by_id): INSERT ... ON CONFLICT (item_id, user_id) DO UPDATE ... WHERE the stored expires_at <= now RETURNING, which covers both new and lapsed (a lapsed row gets the new permission, created_at, expires_at and invited_by_id); if it returns nothing, update the permission of the row that is accepted or still open; if that matches nothing, repeat. A core insert skips SQLModel default_factory, so pass created_at explicitly."
+   ],
+   "links": {
+     "depends_on": [
+diff --git a/specgraph/nodes/behaviors/MANAGE-04.json b/specgraph/nodes/behaviors/MANAGE-04.json
+index cb10497..4c09f58 100644
+--- a/specgraph/nodes/behaviors/MANAGE-04.json
++++ b/specgraph/nodes/behaviors/MANAGE-04.json
+@@ -2,18 +2,20 @@
+   "id": "MANAGE-04",
+   "type": "behavior",
+   "title": "List an item's shares",
+-  "expectation": "When the owner or a superuser calls GET /items/{id}/shares, they get {data, count} with one {item_id, user_id, email, permission} per share of that item.",
++  "expectation": "When the owner or a superuser calls GET /items/{id}/shares, they get {data, count} with one {item_id, user_id, email, permission, status, expires_at} per accepted share or open invitation of that item; lapsed invitations are not listed.",
+   "verification": [
+     {
+       "command": "cd backend && pytest tests/api/routes/test_item_shares.py::test_read_shares tests/api/routes/test_item_shares.py::test_read_shares_paging",
+       "asserts": [
+         "only this item's shares",
++        "accepted entries have status accepted and expires_at null, pending ones status pending and their expires_at",
++        "a lapsed invitation is in neither data nor count",
+         "count is the total while skip/limit page the data"
+       ]
+     }
+   ],
+   "constraints": [
+-    "Decision: skip (default 0) and limit (default 100) like other lists, ordered created_at desc then user_id. Response model ItemSharesPublic. Shares of deactivated users are still listed."
++    "Decision: skip (default 0) and limit (default 100) like other lists, ordered created_at desc then user_id. Response model ItemSharesPublic. Shares and invitations of deactivated users are still listed."
+   ],
+   "links": {
+     "depends_on": [
+diff --git a/specgraph/nodes/behaviors/MANAGE-05.json b/specgraph/nodes/behaviors/MANAGE-05.json
+index 4abe10c..eeb07c0 100644
+--- a/specgraph/nodes/behaviors/MANAGE-05.json
++++ b/specgraph/nodes/behaviors/MANAGE-05.json
+@@ -1,13 +1,15 @@
+ {
+   "id": "MANAGE-05",
+   "type": "behavior",
+-  "title": "Owner ends a share",
+-  "expectation": "When the owner or a superuser calls DELETE /items/{id}/shares/{user_id}, that share is removed, the response is 200, and the recipient loses access; if there is no such share the response is 404.",
++  "title": "Owner ends a share or withdraws an invitation",
++  "expectation": "When the owner or a superuser calls DELETE /items/{id}/shares/{user_id} for an accepted share or an open invitation, it is removed with 200 and the recipient can neither use nor accept it any more; if there is none, or only a lapsed invitation, the response is 404.",
+   "verification": [
+     {
+-      "command": "cd backend && pytest tests/api/routes/test_item_shares.py::test_delete_share tests/api/routes/test_item_shares.py::test_delete_share_not_found",
++      "command": "cd backend && pytest tests/api/routes/test_item_shares.py::test_delete_share tests/api/routes/test_item_shares.py::test_delete_share_not_found tests/api/routes/test_item_shares.py::test_withdraw_invitation",
+       "asserts": [
+-        "recipient then gets 403 on the item"
++        "after ending an accepted share the recipient gets 403 on the item",
++        "after withdrawing a pending one, accept gives 404 and GET /invitations/ does not list it",
++        "no row, and a lapsed invitation, give 404 `Share not found`"
+       ]
+     }
+   ],
+diff --git a/specgraph/nodes/behaviors/MANAGE-06.json b/specgraph/nodes/behaviors/MANAGE-06.json
+index dce073b..93d3ba6 100644
+--- a/specgraph/nodes/behaviors/MANAGE-06.json
++++ b/specgraph/nodes/behaviors/MANAGE-06.json
+@@ -2,7 +2,7 @@
+   "id": "MANAGE-06",
+   "type": "behavior",
+   "title": "Recipients can remove themselves",
+-  "expectation": "When a user with a view or edit share calls DELETE /items/{id}/shares/{their own user_id}, their share is removed with 200; other shares stay.",
++  "expectation": "When a user with an accepted view or edit share calls DELETE /items/{id}/shares/{their own user_id}, their share is removed with 200; other shares stay.",
+   "verification": [
+     {
+       "command": "cd backend && pytest tests/api/routes/test_item_shares.py::test_delete_own_share",
+diff --git a/specgraph/nodes/behaviors/MANAGE-07.json b/specgraph/nodes/behaviors/MANAGE-07.json
+index 24c899f..809a748 100644
+--- a/specgraph/nodes/behaviors/MANAGE-07.json
++++ b/specgraph/nodes/behaviors/MANAGE-07.json
+@@ -2,7 +2,7 @@
+   "id": "MANAGE-07",
+   "type": "behavior",
+   "title": "Others cannot manage shares",
+-  "expectation": "When anyone other than the owner or a superuser (a view or edit recipient, or a stranger) calls POST or GET /items/{id}/shares, or DELETE on a share that is not their own existing share, they get 403 and nothing changes.",
++  "expectation": "When anyone other than the owner or a superuser (a recipient with an accepted view or edit share, or a stranger) calls POST or GET /items/{id}/shares, or DELETE on a share that is not their own existing share, they get 403 and nothing changes.",
+   "verification": [
+     {
+       "command": "cd backend && pytest tests/api/routes/test_item_shares.py::test_manage_shares_forbidden tests/api/routes/test_item_shares.py::test_manage_shares_item_not_found",
+diff --git a/specgraph/nodes/data-models/DM-SHARE.json b/specgraph/nodes/data-models/DM-SHARE.json
+index f76c882..94023a6 100644
+--- a/specgraph/nodes/data-models/DM-SHARE.json
++++ b/specgraph/nodes/data-models/DM-SHARE.json
+@@ -2,24 +2,33 @@
+   "id": "DM-SHARE",
+   "type": "data_model",
+   "title": "ItemShare table",
+-  "statement": "New table model `ItemShare(SQLModel, table=True)` (table `itemshare`) in app/models.py: item_id UUID (FK item.id, ondelete CASCADE, primary key); user_id UUID (FK user.id, ondelete CASCADE, primary key, indexed); permission `SharePermission` (StrEnum: view, edit) stored as `sa_type=String(4)`, not null; created_at declared like Item.created_at (timezone aware), not null. At most one share per (item, user). The item's owner never has a share. Shares exist only as rows here.",
++  "statement": "Table model `ItemShare(SQLModel, table=True)` (table `itemshare`) in app/models.py: item_id UUID (FK item.id, ondelete CASCADE, primary key); user_id UUID (FK user.id, ondelete CASCADE, primary key, indexed); permission `SharePermission` (StrEnum: view, edit) stored as `sa_type=String(4)`, not null; created_at declared like Item.created_at (timezone aware), not null; expires_at timezone-aware datetime, nullable, default None; invited_by_id UUID, nullable, default None (FK user.id, ondelete SET NULL). `expires_at` NULL means the share is accepted, a value means it is an invitation (open or lapsed, see DOM-INVITE); there is no status column. invited_by_id is who sent the invitation (the owner or a superuser). At most one row per (item, user). The item's owner never has a row. Shares and invitations exist only as rows here.",
+   "constraints": [
+     "Define no ORM Relationship between ItemShare and Item or User: rows are removed by the database cascades. (A relationship without passive_deletes would make SQLAlchemy try to null the primary-key columns when an item or user is deleted.)",
+-    "The row does not record who created the share; `either person` in the request means the item's owner and the recipient."
++    "A row inserted without expires_at is an accepted share; the existing test helpers that add ItemShare rows directly rely on this.",
++    "The API models derive `status` (StrEnum `ShareStatus`: pending, accepted) from expires_at."
+   ],
+   "verification": [
+     {
+       "kind": "command",
+-      "command": "alembic upgrade head && alembic check && python -c \"from app.models import ItemShare as S; t=S.__table__; assert [c.name for c in t.primary_key]==['item_id','user_id']; assert all(f.ondelete=='CASCADE' for f in t.foreign_keys) and len(t.foreign_keys)==2\"",
++      "command": "alembic upgrade head && alembic check && python -c \"from app.models import ItemShare as S; t=S.__table__; assert [c.name for c in t.primary_key]==['item_id','user_id']; assert {f.parent.name: f.ondelete for f in t.foreign_keys}=={'item_id':'CASCADE','user_id':'CASCADE','invited_by_id':'SET NULL'}; assert t.c.expires_at.nullable and t.c.expires_at.type.timezone and t.c.invited_by_id.nullable\"",
+       "cwd": "backend"
+     }
+   ],
+   "metadata": {
+-    "rationale": "Composite primary key enforces one share per person in the database. A plain varchar avoids a PostgreSQL enum type that downgrade would have to drop separately.",
++    "rationale": "Composite primary key enforces one share or invitation per person in the database. A plain varchar avoids a PostgreSQL enum type that downgrade would have to drop separately. A single nullable expires_at encodes the state, so status and expiry cannot disagree and existing rows are accepted without a data migration.",
+     "rejected_alternatives": [
+       {
+         "title": "Postgres enum for permission",
+         "reason": "Autogenerated downgrade leaves the type behind, breaking a later re-upgrade."
++      },
++      {
++        "title": "Separate invitation table",
++        "reason": "One (item, user) pair could then be both invited and shared, and every write would have to keep the two tables apart."
++      },
++      {
++        "title": "Status column next to expires_at",
++        "reason": "Two columns can contradict each other and existing rows would need a backfill."
+       }
+     ]
+   }
+diff --git a/specgraph/nodes/domain/DOM-ACCESS.json b/specgraph/nodes/domain/DOM-ACCESS.json
+index 7304691..68bc0e9 100644
+--- a/specgraph/nodes/domain/DOM-ACCESS.json
++++ b/specgraph/nodes/domain/DOM-ACCESS.json
+@@ -2,11 +2,11 @@
+   "id": "DOM-ACCESS",
+   "type": "domain",
+   "title": "Item access levels",
+-  "statement": "A user's access to an item is exactly one of: `owner` (the user is the item's owner OR is a superuser, whether or not a share also exists), `edit` or `view` (the permission of the user's share on that item), or none. owner may read, change, delete and manage shares. edit may read and change. view may only read. Neither edit nor view may delete the item or share it on (manage shares), with one exception: any user may remove their own share. Error order on every endpoint that takes an item id: unknown item -> 404 `Item not found`; then existing item but insufficient access -> 403 `Not enough permissions` (the codes and texts the item routes already use); only then anything else (share lookup, user lookup by email), so people without the right cannot probe emails or shares. Decision: superusers report `owner` on items they do not own, because `access` says what the caller may do and they may do everything.",
++  "statement": "A user's access to an item is exactly one of: `owner` (the user is the item's owner OR is a superuser, whether or not a share also exists), `edit` or `view` (the permission of the user's ACCEPTED share on that item), or none. A pending or lapsed invitation gives nothing: for access, listing and removing one's own share such a user is the same as a stranger. A superuser's rights do not depend on any invitation. owner may read, change, delete and manage shares. edit may read and change. view may only read. Neither edit nor view may delete the item or share it on (manage shares), with one exception: any user may remove their own accepted share (a pending invitation is answered through /invitations instead). Error order on every endpoint that takes an item id: unknown item -> 404 `Item not found`; then existing item but insufficient access -> 403 `Not enough permissions` (the codes and texts the item routes already use); only then anything else (share lookup, user lookup by email), so people without the right cannot probe emails or shares. Decision: superusers report `owner` on items they do not own, because `access` says what the caller may do and they may do everything.",
+   "verification": [
+     {
+       "kind": "command",
+-      "command": "pytest tests/api/routes/test_items_sharing.py tests/api/routes/test_item_shares.py",
++      "command": "pytest tests/api/routes/test_items_sharing.py tests/api/routes/test_item_shares.py tests/api/routes/test_invitations.py",
+       "cwd": "backend"
+     }
+   ],
+diff --git a/specgraph/nodes/domain/DOM-INVITE.json b/specgraph/nodes/domain/DOM-INVITE.json
+new file mode 100644
+index 0000000..3657802
+--- /dev/null
++++ b/specgraph/nodes/domain/DOM-INVITE.json
+@@ -0,0 +1,23 @@
++{
++  "$schema": "https://ursus.invalid/schemas/node.schema.json",
++  "id": "DOM-INVITE",
++  "type": "domain",
++  "title": "Share invitation lifecycle",
++  "statement": "Between an item and a user who is not its owner there is at most one share, in exactly one state: `pending` (an open invitation: it can be accepted until `expires_at`) or `accepted` (`expires_at` is null). Otherwise there is none. Sharing with someone who has none creates a pending share with `expires_at` = the time of that request + 14 days. The invited person accepting makes it accepted; declining removes it; the owner withdrawing it (the same call that ends a share) removes it. A pending share is open only while now < `expires_at`; from then on it has lapsed. A lapsed invitation is treated everywhere exactly as if it had never been sent: no endpoint lists it, accepts it, declines it, withdraws it or changes it, and sharing with that person again creates a new invitation. Only the invited person can accept or decline; nobody can accept for them, not the owner and not a superuser. An accepted share never lapses and never returns to pending: changing its permission needs no new consent. Shares that existed before invitations are accepted.",
++  "verification": [
++    {
++      "kind": "command",
++      "command": "pytest tests/api/routes/test_invitations.py tests/api/routes/test_item_shares.py",
++      "cwd": "backend"
++    }
++  ],
++  "links": {
++    "constrains": [
++      "SHARE"
++    ]
++  },
++  "constraints": [
++    "Decision: the 14 days are a fixed constant in the code, not a setting.",
++    "Decision: lapsing is decided when a row is read, by comparing `expires_at` with the current time. There is no cleanup job; a lapsed row may stay in the table until the person is invited again or the item or account is deleted."
++  ]
++}
+diff --git a/specgraph/nodes/features/SHARE-DATA.json b/specgraph/nodes/features/SHARE-DATA.json
+index b89edc7..2a0cf5d 100644
+--- a/specgraph/nodes/features/SHARE-DATA.json
++++ b/specgraph/nodes/features/SHARE-DATA.json
+@@ -7,7 +7,9 @@
+     "contains": [
+       "DM-SHARE",
+       "DATA-01",
+-      "DATA-02"
++      "DATA-02",
++      "DATA-03",
++      "DATA-04"
+     ]
+   }
+ }
+diff --git a/specgraph/nodes/features/SHARE-INVITE.json b/specgraph/nodes/features/SHARE-INVITE.json
+new file mode 100644
+index 0000000..7ea4fe5
+--- /dev/null
++++ b/specgraph/nodes/features/SHARE-INVITE.json
+@@ -0,0 +1,15 @@
++{
++  "$schema": "https://ursus.invalid/schemas/node.schema.json",
++  "id": "SHARE-INVITE",
++  "type": "feature",
++  "title": "Invitations",
++  "description": "What an invited person does under /invitations, and how an invitation lapses.",
++  "links": {
++    "contains": [
++      "INVITE-01",
++      "INVITE-02",
++      "INVITE-03",
++      "INVITE-04"
++    ]
++  }
++}
+diff --git a/specgraph/nodes/features/SHARE-ITEMS.json b/specgraph/nodes/features/SHARE-ITEMS.json
+index f1e5396..68da06f 100644
+--- a/specgraph/nodes/features/SHARE-ITEMS.json
++++ b/specgraph/nodes/features/SHARE-ITEMS.json
+@@ -11,7 +11,8 @@
+       "ITEM-04",
+       "ITEM-05",
+       "ITEM-06",
+-      "ITEM-07"
++      "ITEM-07",
++      "ITEM-08"
+     ]
+   }
+ }
+diff --git a/specgraph/nodes/features/SHARE-MAIL.json b/specgraph/nodes/features/SHARE-MAIL.json
+index 9500aa3..cd871c5 100644
+--- a/specgraph/nodes/features/SHARE-MAIL.json
++++ b/specgraph/nodes/features/SHARE-MAIL.json
+@@ -2,7 +2,7 @@
+   "id": "SHARE-MAIL",
+   "type": "feature",
+   "title": "Share notification email",
+-  "description": "The email a person gets when an item is first shared with them.",
++  "description": "The email a person gets when they are invited to an item.",
+   "links": {
+     "contains": [
+       "MAIL-01",
+diff --git a/specgraph/nodes/features/SHARE.json b/specgraph/nodes/features/SHARE.json
+index 11bccca..13ce4bc 100644
+--- a/specgraph/nodes/features/SHARE.json
++++ b/specgraph/nodes/features/SHARE.json
+@@ -2,13 +2,14 @@
+   "id": "SHARE",
+   "type": "feature",
+   "title": "Share items with other users",
+-  "description": "Owners share single items with other users as view or edit. Backend only (backend/); all paths are below /api/v1.",
++  "description": "Owners share single items with other users as view or edit. A share starts as an invitation and takes effect only when the invited person accepts it. Backend only (backend/); all paths are below /api/v1.",
+   "links": {
+     "contains": [
+       "SHARE-DATA",
+       "SHARE-ITEMS",
+       "SHARE-MANAGE",
+-      "SHARE-MAIL"
++      "SHARE-MAIL",
++      "SHARE-INVITE"
+     ]
+   }
+ }
+diff --git a/specgraph/nodes/policies/POL-BACKEND.json b/specgraph/nodes/policies/POL-BACKEND.json
+index 1889166..abdb7f0 100644
+--- a/specgraph/nodes/policies/POL-BACKEND.json
++++ b/specgraph/nodes/policies/POL-BACKEND.json
+@@ -3,7 +3,7 @@
+   "type": "policy",
+   "title": "Backend conventions for the sharing work",
+   "severity": "hard",
+-  "statement": "All API paths are below /api/v1. Follow the existing backend layout. SQLModel tables and API schemas go in backend/app/models.py; DB helpers in backend/app/crud.py; routes in backend/app/api/routes/ (routers are registered in app/api/main.py); errors are HTTPException with a `detail` string; ids are UUIDs; list responses are {data, count}. Scope is backend only: do not edit frontend/ and do not commit a regenerated frontend client (the pre-commit hook scripts/generate-client.sh writes into frontend/). New tests use the fixtures in backend/tests/conftest.py and helpers in backend/tests/utils/ (create_random_item makes an item with a new random owner; create_random_user; authentication_token_from_email(client=, email=, db=) returns headers for any user). The `db` fixture is one session for the whole run: call db.expire_all() before re-reading rows that the API changed. Existing tests keep passing unchanged. `mypy app` and `ty check app` (strict), `ruff check app` and `ruff format app --check` stay clean.",
++  "statement": "All API paths are below /api/v1. Follow the existing backend layout. SQLModel tables and API schemas go in backend/app/models.py; DB helpers in backend/app/crud.py; routes in backend/app/api/routes/ (routers are registered in app/api/main.py); errors are HTTPException with a `detail` string; ids are UUIDs; list responses are {data, count}. Scope is backend only: do not edit frontend/ and do not commit a regenerated frontend client (the pre-commit hook scripts/generate-client.sh writes into frontend/). New tests use the fixtures in backend/tests/conftest.py and helpers in backend/tests/utils/ (create_random_item makes an item with a new random owner; create_random_user; authentication_token_from_email(client=, email=, db=) returns headers for any user). The `db` fixture is one session for the whole run: call db.expire_all() before re-reading rows that the API changed. Existing tests keep passing; change an existing test only where it asserts behaviour that a node now describes differently (for example that a share gives access at once, the share response fields, or the email subject). `mypy app` and `ty check app` (strict), `ruff check app` and `ruff format app --check` stay clean.",
+   "verification": [
+     {
+       "kind": "command",

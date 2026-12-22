@@ -1,0 +1,6 @@
+# Work log
+
+- **Generated client was already stale** (minor). Ran `scripts/generate-client.sh` before changing anything, expecting no diff. It added the existing share endpoints (3 files). Wanted a clean baseline. Kept the regenerated client, so the commit also contains client code for the earlier sharing feature.
+- **node_modules missing** (minor). The brief said dependencies are installed, but there was no `node_modules`, which client generation and email export need. Ran `bun install --frozen-lockfile`; it succeeded.
+- **Guesses where the request was silent** (minor; logged together after implementing, not one by one as they came up). Re-sharing while pending changes the permission but keeps the expiry and sends no email. `invited_by` is whoever created the invitation (may be a superuser), falling back to the owner if that account is deleted. Invited superusers keep the access their role already gives. A downgrade of the migration deletes pending invitations.
+- **No web screen for invitations** (major). The email links to the dashboard, but the frontend has no sharing or invitation UI. The request only named API endpoints, so I built no screen. Invited people can currently answer only through the API.

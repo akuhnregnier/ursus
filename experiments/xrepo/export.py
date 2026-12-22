@@ -18,7 +18,7 @@ bad = n = 0
 for p in (p for p in dst.rglob("*") if p.is_file()):
     t = p.read_text(errors="replace"); u = t
     for a, b in SUB: u = a.sub(b, u)
-    if p.name.endswith(".log.txt"): u = re.sub(r"(?s)(\n== \w+ Initial commit\n).*", r"\1", u)  # its file list is the original repository
+    if p.name.endswith("log.txt"): u = re.sub(r"(?s)(\n== \w+ Initial commit\n).*", r"\1", u)  # its file list is the original repository
     if u != t: p.write_text(u)
     n += len(u)
     for m in BAD.finditer(u): bad += 1; print(f"{p.relative_to(X)}: {m.group(0)[:60]}")

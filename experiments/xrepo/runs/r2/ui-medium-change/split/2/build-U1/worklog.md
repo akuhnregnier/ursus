@@ -1,0 +1,7 @@
+# Work log (U1: personal pins)
+
+- **DISC-PIN-SESSION** (mutation check). The verification only asks for a run with the route clientLoader attached. There the loader refetches an invalidated query, so replacing `removeQueries` with `invalidateQueries` still passed, although the constraint says "not merely invalidate". Source: own test experiment. Did: also run the test without the loader, updated the node's asserts. Minor.
+- **DISC-PIN-SESSION** "the user changes". The spec does not say which events change the user. Source: code (`AuthLayout` redirects a signed-in user away from login/register; an expired session reloads the page). Did: remove the cached discussions on every login/register success; recorded in the node. My first registration test assumed a signed-in user could open the form and had to be rewritten. Minor.
+- **DISC-PIN-DELETE** DELETE answer. Dropping `pinned` from the model silently removes it from the delete answer; no node says whether it stays. Source: own assumption. Did: keep the field (caller's pin before deletion), recorded in the node. Minor.
+- **DISC-PIN-UI** verification. The constraint on row names in `discussions.test.tsx` is not run by the node's command. Did: added a USER row test and added the file to the command. Minor.
+- **DISC-PIN-SESSION/-DELETE/-UI/-MIGRATE** constraints were worded as "today/current code does X", which became false with the implementation (skill: never leave the graph stating something false). Did: reworded. Minor.

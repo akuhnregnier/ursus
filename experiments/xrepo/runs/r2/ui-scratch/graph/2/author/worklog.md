@@ -1,0 +1,4 @@
+# Work log
+
+1. (minor) Creating nodes with the CLI. Tried: planned to use `ursus new` for about 45 nodes. `new` has no option for `constraints`, metadata beyond `--rationale`, or links other than `--parent` (per `ursus new --help`). Wanted: one command or a batch input per full node. Did: wrote the JSON files and graph.json from my own script, then ran `ursus fmt` and `ursus check --strict`.
+2. (major) Briefs do not follow a contract's own dependencies. Tried: DOM-FILE `depends_on` DOM-TRIP, FILE nodes `implements` DOM-FILE. `ursus context` for the FILE/PRINT unit left DOM-TRIP out, although the file format is defined as "Trip exactly as in the data model", and it was not listed as "named but not included" either (the text says "the data model", not the id). `check` and `lint` were clean. Wanted: the dependencies of an implemented contract to be included or at least listed. Did: added `implements` DOM-TRIP to each FILE behavior, found only by reading the briefs.

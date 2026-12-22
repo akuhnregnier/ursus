@@ -1,0 +1,5 @@
+# Work log
+
+- **minor** — Skill step 2 (`ursus affected` for every changed node). Tried it on the changed nodes. For DOM-*, DEC-INVITE and POL-BACKEND it lists almost the whole graph, so "each listed node must have been reviewed" does not narrow anything. `affected` also takes only one id (`context` takes many). Wanted: several ids, or a list of reached nodes not edited in the range. Did: looped over the ids and read every node.
+- **minor** — Graph format: some verification commands start with `cd backend &&`, others use `cwd: backend` with a bare command. A script that runs them for mutation checks has to handle both. Did: stripped the prefix.
+- **major** — Skill step 5: "weak-verification alone makes a change incoherent when a property the node states can break unnoticed" has no materiality threshold. The only such gap found is a `>` / `>=` boundary at one instant (DOM-INVITE), which decides the verdict for a change that otherwise matches the graph. Wanted: a severity level, or a non-blocking class. Did: followed the rule and said in the report how small the gap is.

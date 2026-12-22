@@ -1,0 +1,1858 @@
+diff --git a/.gitignore b/.gitignore
+new file mode 100644
+index 0000000..db66ed6
+--- /dev/null
++++ b/.gitignore
+@@ -0,0 +1,7 @@
++__pycache__/
++.venv/
++*.db
++*.sqlite
++.pytest_cache/
++.mypy_cache/
++.ruff_cache/
+diff --git a/.python-version b/.python-version
+new file mode 100644
+index 0000000..24ee5b1
+--- /dev/null
++++ b/.python-version
+@@ -0,0 +1 @@
++3.13
+diff --git a/README.md b/README.md
+new file mode 100644
+index 0000000..1cd91f9
+--- /dev/null
++++ b/README.md
+@@ -0,0 +1,40 @@
++# Shiftbook
++
++Volunteer shifts for the neighbourhood kitchen, as an HTTP service.
++
++## Run
++
++```sh
++SHIFTBOOK_DB=shiftbook.db SHIFTBOOK_TOKEN=<long random secret> \
++    uv run uvicorn shiftbook.main:app
++```
++
++Interactive API documentation is at `/docs`. All times are UTC (`2026-01-05T18:00:00Z`).
++
++The setup token acts as a coordinator but is not a person: it cannot sign up, swap or have a
++calendar. Use it to add yourself with `POST /people`, then use your own token.
++
++A calendar address is a password: anyone who has it can read that person's shifts. It appears
++in web server access logs, so keep those private, and serve the app over HTTPS.
++
++## Check
++
++```sh
++uv run pytest
++uv run ruff check && uv run ruff format --check
++uv run mypy
++```
++
++## Rules worth knowing
++
++- The overlap rule counts confirmed places. You may wait for a shift that clashes with another
++  waiting-list entry; you are passed over while you hold a clashing place.
++- Nobody moves up from a waiting list once the shift has started.
++- In the last 24 hours, volunteers cannot give up a place (they can still leave a waiting list).
++  Swaps stay possible until the start, since the shift remains covered.
++- A coordinator can also take someone off after the start, for example after a no-show, which
++  removes those hours.
++- `GET /people` shows coordinators how many shifts each person has worked and how often a
++  coordinator took them off late (`taken_off_late`).
++- `GET /me` shows a newcomer their upcoming shifts and how things work.
++- Deactivated people stay on record; their email address cannot be registered again.
+diff --git a/pyproject.toml b/pyproject.toml
+new file mode 100644
+index 0000000..39cd566
+--- /dev/null
++++ b/pyproject.toml
+@@ -0,0 +1,42 @@
++[project]
++name = "shiftbook"
++version = "0.1.0"
++description = "Volunteer shifts for the neighbourhood kitchen"
++readme = "README.md"
++requires-python = ">=3.13"
++dependencies = [
++    "fastapi>=0.168.4",
++    "uvicorn>=0.58.0",
++]
++
++[build-system]
++requires = ["uv_build>=0.11,<0.12"]
++build-backend = "uv_build"
++
++[tool.uv.build-backend]
++module-root = ""
++
++[tool.pytest.ini_options]
++testpaths = ["tests"]
++
++[tool.ruff]
++line-length = 100
++
++[tool.ruff.lint]
++select = ["E", "F", "W", "I", "UP", "B", "SIM"]
++
++[tool.ruff.lint.flake8-bugbear]
++extend-immutable-calls = ["fastapi.Depends", "fastapi.Query", "fastapi.Path"]
++
++[tool.mypy]
++strict = true
++files = ["shiftbook", "tests"]
++plugins = ["pydantic.mypy"]
++
++[dependency-groups]
++dev = [
++    "httpx2>=2.18.1",
++    "mypy>=2.5.0",
++    "pytest>=9.2.0",
++    "ruff>=0.17.8",
++]
+diff --git a/shiftbook/__init__.py b/shiftbook/__init__.py
+new file mode 100644
+index 0000000..e69de29
+diff --git a/shiftbook/auth.py b/shiftbook/auth.py
+new file mode 100644
+index 0000000..82a39c5
+--- /dev/null
++++ b/shiftbook/auth.py
+@@ -0,0 +1,89 @@
++"""Who is calling, and the database transaction they work in."""
++
++import hashlib
++import hmac
++import secrets
++import sqlite3
++from collections.abc import Iterator
++from contextlib import contextmanager
++from dataclasses import dataclass
++
++from fastapi import Depends, Request
++from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
++
++from shiftbook import booking, db
++from shiftbook.errors import Forbidden, Unauthorized
++
++_bearer = HTTPBearer(auto_error=False)
++
++
++@dataclass(frozen=True)
++class Caller:
++    """`person_id` is None for the token from the environment, which belongs to nobody."""
++
++    person_id: int | None
++    role: str
++    database: str
++
++    @property
++    def is_coordinator(self) -> bool:
++        return self.role == "coordinator"
++
++    def require_person(self) -> int:
++        if self.person_id is None:
++            raise Forbidden(
++                "The setup token is not a person. Add yourself with POST /people "
++                "and use your personal token."
++            )
++        return self.person_id
++
++    @contextmanager
++    def read(self) -> Iterator[sqlite3.Connection]:
++        with db.transaction(self.database) as conn:
++            yield conn
++
++    @contextmanager
++    def write(self) -> Iterator[sqlite3.Connection]:
++        """Change data; freed places go to the waiting list in the same transaction."""
++        with db.transaction(self.database, write=True) as conn:
++            # The caller may have been deactivated since they were authenticated.
++            if self.person_id is not None:
++                query = "SELECT 1 FROM people WHERE id = ? AND active"
++                if not conn.execute(query, (self.person_id,)).fetchone():
++                    raise Unauthorized
++            yield conn
++            booking.fill_free_places(conn)
++
++
++def new_secret() -> str:
++    return secrets.token_urlsafe(32)
++
++
++def hash_token(token: bytes) -> str:
++    return hashlib.sha256(token).hexdigest()
++
++
++def signed_in(
++    request: Request,
++    credentials: HTTPAuthorizationCredentials | None = Depends(_bearer),
++) -> Caller:
++    if credentials is None:
++        raise Unauthorized
++    database: str = request.app.state.database
++    # Headers arrive decoded as latin-1; this recovers the bytes that were sent.
++    token = credentials.credentials.encode("latin-1")
++    if hmac.compare_digest(token, request.app.state.setup_token.encode()):
++        return Caller(None, "coordinator", database)
++    with db.transaction(database) as conn:
++        row = conn.execute(
++            "SELECT id, role FROM people WHERE token_hash = ? AND active", (hash_token(token),)
++        ).fetchone()
++    if row is None:
++        raise Unauthorized
++    return Caller(row["id"], row["role"], database)
++
++
++def coordinator(caller: Caller = Depends(signed_in)) -> Caller:
++    if not caller.is_coordinator:
++        raise Forbidden("Only coordinators can do this.")
++    return caller
+diff --git a/shiftbook/booking.py b/shiftbook/booking.py
+new file mode 100644
+index 0000000..94cd47d
+--- /dev/null
++++ b/shiftbook/booking.py
+@@ -0,0 +1,120 @@
++"""The rules about who holds which place."""
++
++import sqlite3
++
++from shiftbook import times
++from shiftbook.errors import ApiError, NotFound
++
++
++def get_shift(conn: sqlite3.Connection, shift_id: int) -> sqlite3.Row:
++    row: sqlite3.Row | None = conn.execute(
++        "SELECT * FROM shifts WHERE id = ?", (shift_id,)
++    ).fetchone()
++    if row is None:
++        raise NotFound("No such shift.")
++    return row
++
++
++def get_person(conn: sqlite3.Connection, person_id: int) -> sqlite3.Row:
++    row: sqlite3.Row | None = conn.execute(
++        "SELECT * FROM people WHERE id = ?", (person_id,)
++    ).fetchone()
++    if row is None:
++        raise NotFound("No such person.")
++    return row
++
++
++def has_started(shift: sqlite3.Row) -> bool:
++    return bool(times.now() >= shift["starts_at"])
++
++
++def is_late(shift: sqlite3.Row) -> bool:
++    """Within the last 24 hours before the start, or after it."""
++    return bool(times.now() >= shift["starts_at"] - times.DAY)
++
++
++def status_of(conn: sqlite3.Connection, shift_id: int, person_id: int) -> str | None:
++    row = conn.execute(
++        "SELECT status FROM signups WHERE shift_id = ? AND person_id = ?", (shift_id, person_id)
++    ).fetchone()
++    return None if row is None else str(row["status"])
++
++
++def taken(conn: sqlite3.Connection, shift_id: int) -> int:
++    query = "SELECT COUNT(*) FROM signups WHERE shift_id = ? AND status = 'confirmed'"
++    return int(conn.execute(query, (shift_id,)).fetchone()[0])
++
++
++def overlaps(
++    conn: sqlite3.Connection, person_id: int, shift: sqlite3.Row, giving_up: int | None = None
++) -> bool:
++    """Whether the person holds another place during `shift`. Back to back is fine."""
++    row = conn.execute(
++        """SELECT 1 FROM signups JOIN shifts ON shifts.id = signups.shift_id
++           WHERE signups.person_id = ? AND signups.status = 'confirmed'
++             AND shifts.id != ? AND shifts.id IS NOT ?
++             AND shifts.starts_at < ? AND shifts.ends_at > ?""",
++        (person_id, shift["id"], giving_up, shift["ends_at"], shift["starts_at"]),
++    ).fetchone()
++    return row is not None
++
++
++def sign_up(conn: sqlite3.Connection, shift_id: int, person_id: int) -> tuple[int, str]:
++    """Take a place, or queue for one. Returns the signup id and its status."""
++    shift = get_shift(conn, shift_id)
++    if status_of(conn, shift_id, person_id):
++        raise ApiError("already_signed_up", "You are already signed up for this shift.")
++    if has_started(shift):
++        raise ApiError("started", "This shift has already started.")
++    if overlaps(conn, person_id, shift):
++        raise ApiError("overlap", "You already have a shift at that time.")
++    status = "confirmed" if taken(conn, shift_id) < shift["places"] else "waiting"
++    cursor = conn.execute(
++        "INSERT INTO signups (shift_id, person_id, status) VALUES (?, ?, ?)",
++        (shift_id, person_id, status),
++    )
++    assert cursor.lastrowid is not None
++    return cursor.lastrowid, status
++
++
++def waiting_position(conn: sqlite3.Connection, shift_id: int, signup_id: int) -> int:
++    query = "SELECT COUNT(*) FROM signups WHERE shift_id = ? AND status = 'waiting' AND id <= ?"
++    return int(conn.execute(query, (shift_id, signup_id)).fetchone()[0])
++
++
++def remove(conn: sqlite3.Connection, shift_id: int, person_id: int) -> None:
++    """Delete a place or waiting entry. Swap proposals that relied on it become void."""
++    conn.execute("DELETE FROM signups WHERE shift_id = ? AND person_id = ?", (shift_id, person_id))
++    conn.execute(
++        """UPDATE swaps SET status = 'void'
++           WHERE status = 'pending' AND ((from_person_id = ? AND shift_id = ?)
++                                         OR (person_id = ? AND their_shift_id = ?))""",
++        (person_id, shift_id, person_id, shift_id),
++    )
++
++
++def fill_free_places(conn: sqlite3.Connection) -> None:
++    """Give free places in shifts that have not started to the people waiting, in order.
++
++    Looks at every such shift, not only the one just changed: giving up a shift can also
++    end the overlap that kept someone from a free place elsewhere.
++    """
++    shifts = conn.execute(
++        """SELECT * FROM shifts WHERE starts_at > ? AND id IN
++               (SELECT shift_id FROM signups WHERE status = 'waiting')
++           ORDER BY starts_at, id""",
++        (times.now(),),
++    ).fetchall()
++    for shift in shifts:
++        free = shift["places"] - taken(conn, shift["id"])
++        queue = conn.execute(
++            "SELECT id, person_id FROM signups WHERE shift_id = ? AND status = 'waiting' "
++            "ORDER BY id",
++            (shift["id"],),
++        ).fetchall()
++        for entry in queue:
++            if free <= 0:
++                break
++            if not overlaps(conn, entry["person_id"], shift):
++                conn.execute("UPDATE signups SET status = 'confirmed' WHERE id = ?", (entry["id"],))
++                free -= 1
+diff --git a/shiftbook/db.py b/shiftbook/db.py
+new file mode 100644
+index 0000000..4f533b3
+--- /dev/null
++++ b/shiftbook/db.py
+@@ -0,0 +1,74 @@
++"""The SQLite file: schema and transactions."""
++
++import sqlite3
++from collections.abc import Iterator
++from contextlib import contextmanager
++
++SCHEMA = """
++CREATE TABLE IF NOT EXISTS people (
++    id INTEGER PRIMARY KEY AUTOINCREMENT,
++    name TEXT NOT NULL,
++    email TEXT NOT NULL,
++    email_key TEXT NOT NULL UNIQUE,
++    role TEXT NOT NULL CHECK (role IN ('volunteer', 'coordinator')),
++    token_hash TEXT NOT NULL UNIQUE,
++    calendar_key TEXT NOT NULL UNIQUE,
++    active INTEGER NOT NULL DEFAULT 1
++);
++CREATE TABLE IF NOT EXISTS shifts (
++    id INTEGER PRIMARY KEY AUTOINCREMENT,
++    title TEXT NOT NULL,
++    starts_at INTEGER NOT NULL,
++    ends_at INTEGER NOT NULL,
++    places INTEGER NOT NULL
++);
++-- A person's confirmed place or waiting-list entry. The id gives the queue order.
++CREATE TABLE IF NOT EXISTS signups (
++    id INTEGER PRIMARY KEY AUTOINCREMENT,
++    shift_id INTEGER NOT NULL REFERENCES shifts (id),
++    person_id INTEGER NOT NULL REFERENCES people (id),
++    status TEXT NOT NULL CHECK (status IN ('confirmed', 'waiting')),
++    UNIQUE (shift_id, person_id)
++);
++CREATE TABLE IF NOT EXISTS swaps (
++    id INTEGER PRIMARY KEY AUTOINCREMENT,
++    from_person_id INTEGER NOT NULL REFERENCES people (id),
++    shift_id INTEGER NOT NULL REFERENCES shifts (id),
++    person_id INTEGER NOT NULL REFERENCES people (id),
++    their_shift_id INTEGER NOT NULL REFERENCES shifts (id),
++    status TEXT NOT NULL CHECK (status IN ('pending', 'accepted', 'declined', 'void'))
++);
++-- Confirmed places a coordinator freed less than 24 hours before the start, or later.
++CREATE TABLE IF NOT EXISTS late_removals (
++    person_id INTEGER NOT NULL REFERENCES people (id),
++    shift_id INTEGER NOT NULL REFERENCES shifts (id),
++    PRIMARY KEY (person_id, shift_id)
++);
++"""
++
++
++def _open(path: str) -> sqlite3.Connection:
++    conn = sqlite3.connect(path, timeout=30, isolation_level=None)
++    conn.row_factory = sqlite3.Row
++    conn.execute("PRAGMA foreign_keys = ON")
++    return conn
++
++
++def create_schema(path: str) -> None:
++    conn = _open(path)
++    try:
++        conn.executescript(SCHEMA)
++    finally:
++        conn.close()
++
++
++@contextmanager
++def transaction(path: str, *, write: bool = False) -> Iterator[sqlite3.Connection]:
++    """One consistent view of the data. Writers queue up, so checks cannot go stale."""
++    conn = _open(path)
++    try:
++        conn.execute("BEGIN IMMEDIATE" if write else "BEGIN")
++        yield conn
++        conn.execute("COMMIT")
++    finally:
++        conn.close()  # Rolls back whatever was not committed.
+diff --git a/shiftbook/errors.py b/shiftbook/errors.py
+new file mode 100644
+index 0000000..5abdfd8
+--- /dev/null
++++ b/shiftbook/errors.py
+@@ -0,0 +1,90 @@
++"""One error shape for everything: {"error": {"code": ..., "message": ...}}."""
++
++import logging
++
++from fastapi import FastAPI, Request
++from fastapi.exceptions import RequestValidationError
++from fastapi.responses import JSONResponse
++from starlette.exceptions import HTTPException
++
++log = logging.getLogger("shiftbook")
++
++
++class ApiError(Exception):
++    status = 409
++
++    def __init__(self, code: str, message: str) -> None:
++        super().__init__(message)
++        self.code = code
++        self.message = message
++
++
++class Unauthorized(ApiError):
++    status = 401
++
++    def __init__(self) -> None:
++        super().__init__("unauthorized", "A valid bearer token is required.")
++
++
++class Forbidden(ApiError):
++    status = 403
++
++    def __init__(self, message: str = "You are not allowed to do this.") -> None:
++        super().__init__("forbidden", message)
++
++
++class NotFound(ApiError):
++    status = 404
++
++    def __init__(self, message: str = "Not found.") -> None:
++        super().__init__("not_found", message)
++
++
++class Invalid(ApiError):
++    status = 422
++
++    def __init__(self, message: str) -> None:
++        super().__init__("invalid", message)
++
++
++def _response(status: int, code: str, message: str) -> JSONResponse:
++    headers = {"WWW-Authenticate": "Bearer"} if status == 401 else None
++    body = {"error": {"code": code, "message": message}}
++    return JSONResponse(body, status_code=status, headers=headers)
++
++
++async def _api_error(_: Request, exc: Exception) -> JSONResponse:
++    assert isinstance(exc, ApiError)
++    return _response(exc.status, exc.code, exc.message)
++
++
++async def _validation_error(_: Request, exc: Exception) -> JSONResponse:
++    assert isinstance(exc, RequestValidationError)
++    errors = exc.errors()
++    # An id in the path that cannot be an id names nothing.
++    if any(error["loc"][0] == "path" for error in errors):
++        return _response(404, "not_found", "Not found.")
++    parts = [f"{'.'.join(str(p) for p in e['loc'])}: {e['msg']}" for e in errors]
++    # Echoed field names may hold characters that cannot be encoded.
++    message = "; ".join(parts)[:500].encode("utf-8", "replace").decode("utf-8")
++    return _response(422, "invalid", message)
++
++
++async def _http_error(_: Request, exc: Exception) -> JSONResponse:
++    """Errors raised by the framework itself: unknown path, wrong method, unreadable body."""
++    assert isinstance(exc, HTTPException)
++    if exc.status_code in (404, 405):
++        return _response(404, "not_found", "There is nothing at this address.")
++    return _response(422, "invalid", "The request could not be read.")
++
++
++async def _unexpected_error(_: Request, exc: Exception) -> JSONResponse:
++    log.error("Unhandled error", exc_info=exc)
++    return _response(500, "internal", "Something went wrong on our side.")
++
++
++def install(app: FastAPI) -> None:
++    app.add_exception_handler(ApiError, _api_error)
++    app.add_exception_handler(RequestValidationError, _validation_error)
++    app.add_exception_handler(HTTPException, _http_error)
++    app.add_exception_handler(Exception, _unexpected_error)
+diff --git a/shiftbook/ical.py b/shiftbook/ical.py
+new file mode 100644
+index 0000000..199e3bb
+--- /dev/null
++++ b/shiftbook/ical.py
+@@ -0,0 +1,49 @@
++"""Just enough of iCalendar (RFC 5545) for a subscription feed."""
++
++import sqlite3
++from collections.abc import Iterable
++
++from shiftbook import times
++
++
++def _stamp(seconds: int) -> str:
++    return f"{times.as_datetime(seconds):%Y%m%dT%H%M%SZ}"
++
++
++def _escape(text: str) -> str:
++    return text.replace("\\", "\\\\").replace(";", "\\;").replace(",", "\\,")
++
++
++def _fold(line: str) -> str:
++    """Break lines longer than 75 bytes without splitting a character."""
++    parts, part, size = [], "", 0
++    for char in line:
++        width = len(char.encode())
++        if size + width > 75:
++            parts.append(part)
++            part, size = " ", 1
++        part += char
++        size += width
++    return "\r\n".join([*parts, part])
++
++
++def feed(person_id: int, shifts: Iterable[sqlite3.Row]) -> str:
++    stamp = _stamp(times.now())
++    lines = [
++        "BEGIN:VCALENDAR",
++        "VERSION:2.0",
++        "PRODID:-//Shiftbook//Shiftbook//EN",
++        "X-WR-CALNAME:Kitchen shifts",
++    ]
++    for shift in shifts:
++        lines += [
++            "BEGIN:VEVENT",
++            f"UID:shift-{shift['id']}-person-{person_id}@shiftbook",
++            f"DTSTAMP:{stamp}",
++            f"DTSTART:{_stamp(shift['starts_at'])}",
++            f"DTEND:{_stamp(shift['ends_at'])}",
++            f"SUMMARY:{_escape(shift['title'])}",
++            "END:VEVENT",
++        ]
++    lines.append("END:VCALENDAR")
++    return "".join(_fold(line) + "\r\n" for line in lines)
+diff --git a/shiftbook/main.py b/shiftbook/main.py
+new file mode 100644
+index 0000000..1d6ef9a
+--- /dev/null
++++ b/shiftbook/main.py
+@@ -0,0 +1,31 @@
++"""The Shiftbook application: `shiftbook.main:app`."""
++
++import os
++from collections.abc import AsyncIterator
++from contextlib import asynccontextmanager
++
++from fastapi import FastAPI
++
++from shiftbook import db, errors
++from shiftbook.routes import people, reports, shifts, swaps
++
++
++def _setting(name: str) -> str:
++    value = os.environ.get(name, "").strip()
++    if not value:
++        raise RuntimeError(f"Set the environment variable {name}.")
++    return value
++
++
++@asynccontextmanager
++async def lifespan(app: FastAPI) -> AsyncIterator[None]:
++    app.state.database = _setting("SHIFTBOOK_DB")
++    app.state.setup_token = _setting("SHIFTBOOK_TOKEN")
++    db.create_schema(app.state.database)
++    yield
++
++
++app = FastAPI(title="Shiftbook", lifespan=lifespan, redirect_slashes=False)
++errors.install(app)
++for module in (people, shifts, swaps, reports):
++    app.include_router(module.router)
+diff --git a/shiftbook/routes/__init__.py b/shiftbook/routes/__init__.py
+new file mode 100644
+index 0000000..979c940
+--- /dev/null
++++ b/shiftbook/routes/__init__.py
+@@ -0,0 +1 @@
++"""HTTP routes, one module per area."""
+diff --git a/shiftbook/routes/people.py b/shiftbook/routes/people.py
+new file mode 100644
+index 0000000..5695fd8
+--- /dev/null
++++ b/shiftbook/routes/people.py
+@@ -0,0 +1,114 @@
++"""People, and what a person sees about themselves."""
++
++import sqlite3
++from typing import Any
++
++from fastapi import APIRouter, Depends
++
++from shiftbook import booking, times
++from shiftbook.auth import Caller, coordinator, hash_token, new_secret, signed_in
++from shiftbook.errors import ApiError
++from shiftbook.schemas import Id, NewPerson
++
++router = APIRouter()
++
++WELCOME = [
++    "See the shifts with GET /shifts.",
++    "Take a place with POST /shifts/{id}/signup. If it is full you join the waiting list "
++    "and get a place automatically when one is free.",
++    "Drop out with DELETE /shifts/{id}/signup. In the last 24 hours before a shift, "
++    "ask a coordinator.",
++    "Put your shifts in your phone: GET /me/calendar gives you the address to subscribe to.",
++    "Swap with someone using POST /swaps; answer proposals to you under GET /swaps.",
++]
++
++
++def _person(conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]:
++    worked = conn.execute(
++        """SELECT COUNT(*) FROM signups JOIN shifts ON shifts.id = signups.shift_id
++           WHERE person_id = ? AND status = 'confirmed' AND ends_at <= ?""",
++        (row["id"], times.now()),
++    ).fetchone()[0]
++    late = conn.execute(
++        "SELECT COUNT(*) FROM late_removals WHERE person_id = ?", (row["id"],)
++    ).fetchone()[0]
++    return {
++        "id": row["id"],
++        "name": row["name"],
++        "email": row["email"],
++        "role": row["role"],
++        "active": bool(row["active"]),
++        "shifts_worked": worked,
++        "taken_off_late": late,
++    }
++
++
++@router.post("/people", status_code=201)
++def add_person(body: NewPerson, caller: Caller = Depends(coordinator)) -> dict[str, Any]:
++    token = new_secret()
++    with caller.write() as conn:
++        key = body.email.casefold()
++        if conn.execute("SELECT 1 FROM people WHERE email_key = ?", (key,)).fetchone():
++            raise ApiError("email_taken", "Someone with this email already exists.")
++        cursor = conn.execute(
++            "INSERT INTO people (name, email, email_key, role, token_hash, calendar_key) "
++            "VALUES (?, ?, ?, ?, ?, ?)",
++            (body.name, body.email, key, body.role, hash_token(token.encode()), new_secret()),
++        )
++        assert cursor.lastrowid is not None
++        person = _person(conn, booking.get_person(conn, cursor.lastrowid))
++    return {**person, "token": token}
++
++
++@router.get("/people")
++def list_people(caller: Caller = Depends(coordinator)) -> list[dict[str, Any]]:
++    with caller.read() as conn:
++        rows = conn.execute("SELECT * FROM people ORDER BY id").fetchall()
++        return [_person(conn, row) for row in rows]
++
++
++@router.post("/people/{id}/deactivate")
++def deactivate(id: Id, caller: Caller = Depends(coordinator)) -> dict[str, Any]:
++    with caller.write() as conn:
++        booking.get_person(conn, id)
++        conn.execute("UPDATE people SET active = 0 WHERE id = ?", (id,))
++        # Places in shifts that have started stay: they are the record of the work done.
++        future = conn.execute(
++            """SELECT shift_id FROM signups JOIN shifts ON shifts.id = signups.shift_id
++               WHERE person_id = ? AND starts_at > ?""",
++            (id, times.now()),
++        ).fetchall()
++        for row in future:
++            booking.remove(conn, row["shift_id"], id)
++        return _person(conn, booking.get_person(conn, id))
++
++
++@router.get("/me")
++def me(caller: Caller = Depends(signed_in)) -> dict[str, Any]:
++    with caller.read() as conn:
++        name = None
++        shifts: list[sqlite3.Row] = []
++        if caller.person_id is not None:
++            name = booking.get_person(conn, caller.person_id)["name"]
++            shifts = conn.execute(
++                """SELECT shifts.*, status FROM signups
++                   JOIN shifts ON shifts.id = signups.shift_id
++                   WHERE person_id = ? AND ends_at > ? ORDER BY starts_at, shifts.id""",
++                (caller.person_id, times.now()),
++            ).fetchall()
++    return {
++        "id": caller.person_id,
++        "name": name,
++        "role": caller.role,
++        "upcoming": [
++            {
++                "shift_id": s["id"],
++                "title": s["title"],
++                "starts_at": times.render(s["starts_at"]),
++                "ends_at": times.render(s["ends_at"]),
++                "status": s["status"],
++            }
++            for s in shifts
++        ],
++        "how_it_works": WELCOME,
++    }
+diff --git a/shiftbook/routes/reports.py b/shiftbook/routes/reports.py
+new file mode 100644
+index 0000000..8862b20
+--- /dev/null
++++ b/shiftbook/routes/reports.py
+@@ -0,0 +1,95 @@
++"""Hours worked, the personal calendar feed and the digest for the hallway board."""
++
++import calendar
++from datetime import UTC, datetime
++from typing import Any
++
++from fastapi import APIRouter, Depends, Query, Request, Response
++from fastapi.responses import PlainTextResponse
++
++from shiftbook import db, ical, times
++from shiftbook.auth import Caller, coordinator, signed_in
++from shiftbook.errors import NotFound
++
++router = APIRouter()
++
++_DAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
++_MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
++
++
++@router.get("/hours")
++def hours(
++    month: str = Query(pattern=r"^[1-9][0-9]{3}-(0[1-9]|1[0-2])$"),
++    caller: Caller = Depends(signed_in),
++) -> list[dict[str, Any]]:
++    year, number = (int(part) for part in month.split("-"))
++    start = int(datetime(year, number, 1, tzinfo=UTC).timestamp())
++    end = start + calendar.monthrange(year, number)[1] * times.DAY
++    only = None if caller.is_coordinator else caller.person_id
++    with caller.read() as conn:
++        # People who have left are listed only for months in which they worked.
++        rows = conn.execute(
++            """SELECT people.id, name, COALESCE(SUM(ends_at - starts_at), 0) AS seconds
++               FROM people
++               LEFT JOIN (signups JOIN shifts ON shifts.id = signups.shift_id
++                          AND status = 'confirmed'
++                          AND starts_at >= :start AND starts_at < :end AND ends_at <= :now)
++                 ON signups.person_id = people.id
++               WHERE :only IS NULL OR people.id = :only
++               GROUP BY people.id
++               HAVING people.active OR seconds > 0
++               ORDER BY people.id""",
++            {"start": start, "end": end, "now": times.now(), "only": only},
++        ).fetchall()
++    return [
++        {"person_id": r["id"], "name": r["name"], "hours": round(r["seconds"] / times.HOUR, 2)}
++        for r in rows
++    ]
++
++
++@router.get("/me/calendar")
++def my_calendar(caller: Caller = Depends(signed_in)) -> dict[str, str]:
++    person_id = caller.require_person()
++    with caller.read() as conn:
++        row = conn.execute("SELECT calendar_key FROM people WHERE id = ?", (person_id,)).fetchone()
++    return {"url": f"/calendar/{row['calendar_key']}.ics"}
++
++
++@router.api_route("/calendar/{key}.ics", methods=["GET", "HEAD"])
++def calendar_feed(key: str, request: Request) -> Response:
++    """No token here: the unguessable key in the address is the credential."""
++    with db.transaction(request.app.state.database) as conn:
++        person = conn.execute(
++            "SELECT id FROM people WHERE calendar_key = ? AND active", (key,)
++        ).fetchone()
++        if person is None:
++            raise NotFound("No such calendar.")
++        shifts = conn.execute(
++            """SELECT shifts.* FROM signups JOIN shifts ON shifts.id = signups.shift_id
++               WHERE person_id = ? AND status = 'confirmed' ORDER BY starts_at, shifts.id""",
++            (person["id"],),
++        ).fetchall()
++    return Response(ical.feed(person["id"], shifts), media_type="text/calendar")
++
++
++@router.get("/digest", response_class=PlainTextResponse)
++def digest(caller: Caller = Depends(coordinator)) -> str:
++    now = times.now()
++    with caller.read() as conn:
++        rows = conn.execute(
++            """SELECT title, starts_at,
++                      places - (SELECT COUNT(*) FROM signups
++                                WHERE shift_id = shifts.id AND status = 'confirmed') AS free
++               FROM shifts WHERE starts_at > ? AND starts_at < ? AND free > 0
++               ORDER BY starts_at, id""",
++            (now, now + 7 * times.DAY),
++        ).fetchall()
++    lines = []
++    for row in rows:
++        at = times.as_datetime(row["starts_at"])
++        noun = "place" if row["free"] == 1 else "places"
++        lines.append(
++            f"{_DAYS[at.weekday()]} {at.day:02} {_MONTHS[at.month - 1]} {at:%H:%M} "
++            f"{row['title']}: {row['free']} {noun} free\n"
++        )
++    return "".join(lines)
+diff --git a/shiftbook/routes/shifts.py b/shiftbook/routes/shifts.py
+new file mode 100644
+index 0000000..f956b4d
+--- /dev/null
++++ b/shiftbook/routes/shifts.py
+@@ -0,0 +1,152 @@
++"""Planning shifts, signing up and dropping out."""
++
++import sqlite3
++from typing import Any
++
++from fastapi import APIRouter, Depends, Query, Response
++
++from shiftbook import booking, times
++from shiftbook.auth import Caller, coordinator, signed_in
++from shiftbook.errors import ApiError, Invalid, NotFound
++from shiftbook.schemas import Id, NewShift, ShiftChange, Timestamp
++
++router = APIRouter()
++
++_SHIFTS = """
++SELECT shifts.*,
++       COALESCE(SUM(status = 'confirmed'), 0) AS taken,
++       COALESCE(SUM(status = 'waiting'), 0) AS waiting
++FROM shifts LEFT JOIN signups ON signups.shift_id = shifts.id
++"""
++
++
++def _shift(row: sqlite3.Row) -> dict[str, Any]:
++    return {
++        "id": row["id"],
++        "title": row["title"],
++        "starts_at": times.render(row["starts_at"]),
++        "ends_at": times.render(row["ends_at"]),
++        "places": row["places"],
++        "taken": row["taken"],
++        "waiting": row["waiting"],
++    }
++
++
++def _one_shift(conn: sqlite3.Connection, shift_id: int) -> dict[str, Any]:
++    query = _SHIFTS + "WHERE shifts.id = ? GROUP BY shifts.id"
++    return _shift(conn.execute(query, (shift_id,)).fetchone())
++
++
++@router.post("/shifts", status_code=201)
++def plan_shift(body: NewShift, caller: Caller = Depends(coordinator)) -> dict[str, Any]:
++    if body.ends_at <= body.starts_at:
++        raise Invalid("A shift must end after it starts.")
++    if body.ends_at - body.starts_at > 12 * times.HOUR:
++        raise Invalid("A shift lasts at most twelve hours.")
++    with caller.write() as conn:
++        cursor = conn.execute(
++            "INSERT INTO shifts (title, starts_at, ends_at, places) VALUES (?, ?, ?, ?)",
++            (body.title, body.starts_at, body.ends_at, body.places),
++        )
++        assert cursor.lastrowid is not None
++        return _one_shift(conn, cursor.lastrowid)
++
++
++@router.get("/shifts")
++def list_shifts(
++    start: Timestamp | None = Query(None, alias="from"),
++    to: Timestamp | None = Query(None),
++    caller: Caller = Depends(signed_in),
++) -> list[dict[str, Any]]:
++    with caller.read() as conn:
++        rows = conn.execute(
++            _SHIFTS
++            + """WHERE (:start IS NULL OR starts_at >= :start)
++                   AND (:to IS NULL OR starts_at < :to)
++                 GROUP BY shifts.id ORDER BY starts_at, shifts.id""",
++            {"start": start, "to": to},
++        ).fetchall()
++    return [_shift(row) for row in rows]
++
++
++@router.patch("/shifts/{id}")
++def change_shift(
++    id: Id, body: ShiftChange, caller: Caller = Depends(coordinator)
++) -> dict[str, Any]:
++    with caller.write() as conn:
++        booking.get_shift(conn, id)
++        if "title" in body.model_fields_set:
++            conn.execute("UPDATE shifts SET title = ? WHERE id = ?", (body.title, id))
++        if "places" in body.model_fields_set:
++            if body.places < booking.taken(conn, id):
++                raise ApiError("too_few_places", "More places than that are already taken.")
++            conn.execute("UPDATE shifts SET places = ? WHERE id = ?", (body.places, id))
++    with caller.read() as conn:  # After the waiting list has moved up.
++        return _one_shift(conn, id)
++
++
++@router.post("/shifts/{id}/signup", status_code=201)
++def sign_up(id: Id, caller: Caller = Depends(signed_in)) -> dict[str, Any]:
++    person_id = caller.require_person()
++    with caller.write() as conn:
++        signup_id, status = booking.sign_up(conn, id, person_id)
++        result = {"id": signup_id, "shift_id": id, "person_id": person_id, "status": status}
++        if status == "waiting":
++            result["position"] = booking.waiting_position(conn, id, signup_id)
++    return result
++
++
++@router.delete("/shifts/{id}/signup", status_code=204)
++def drop_out(id: Id, caller: Caller = Depends(signed_in)) -> Response:
++    person_id = caller.require_person()
++    with caller.write() as conn:
++        shift = booking.get_shift(conn, id)
++        status = booking.status_of(conn, id, person_id)
++        if status is None:
++            raise NotFound("You are not signed up for this shift.")
++        # Leaving the waiting list lets nobody down, so it is always possible.
++        if status == "confirmed" and booking.is_late(shift):
++            if not caller.is_coordinator:
++                raise ApiError(
++                    "too_late",
++                    "The shift starts within 24 hours. Please ask a coordinator.",
++                )
++            _record_late_removal(conn, id, person_id)
++        booking.remove(conn, id, person_id)
++    return Response(status_code=204)
++
++
++@router.delete("/shifts/{id}/signup/{person_id}", status_code=204)
++def take_off(id: Id, person_id: Id, caller: Caller = Depends(coordinator)) -> Response:
++    with caller.write() as conn:
++        shift = booking.get_shift(conn, id)
++        status = booking.status_of(conn, id, person_id)
++        if status is None:
++            raise NotFound("This person is not signed up for this shift.")
++        if status == "confirmed" and booking.is_late(shift):
++            _record_late_removal(conn, id, person_id)
++        booking.remove(conn, id, person_id)
++    return Response(status_code=204)
++
++
++def _record_late_removal(conn: sqlite3.Connection, shift_id: int, person_id: int) -> None:
++    conn.execute(
++        "INSERT OR IGNORE INTO late_removals (person_id, shift_id) VALUES (?, ?)",
++        (person_id, shift_id),
++    )
++
++
++@router.get("/shifts/{id}/people")
++def shift_people(id: Id, caller: Caller = Depends(signed_in)) -> dict[str, Any]:
++    with caller.read() as conn:
++        booking.get_shift(conn, id)
++        rows = conn.execute(
++            """SELECT person_id, name, status FROM signups
++               JOIN people ON people.id = signups.person_id
++               WHERE shift_id = ? ORDER BY signups.id""",
++            (id,),
++        ).fetchall()
++    result: dict[str, list[dict[str, Any]]] = {"confirmed": [], "waiting": []}
++    for row in rows:
++        result[row["status"]].append({"person_id": row["person_id"], "name": row["name"]})
++    return result
+diff --git a/shiftbook/routes/swaps.py b/shiftbook/routes/swaps.py
+new file mode 100644
+index 0000000..fdd2a25
+--- /dev/null
++++ b/shiftbook/routes/swaps.py
+@@ -0,0 +1,114 @@
++"""Two people exchanging their places."""
++
++import sqlite3
++from typing import Any
++
++from fastapi import APIRouter, Depends
++
++from shiftbook import booking, times
++from shiftbook.auth import Caller, signed_in
++from shiftbook.errors import ApiError, Forbidden, Invalid, NotFound
++from shiftbook.schemas import Id, NewSwap
++
++router = APIRouter()
++
++_SWAPS = """
++SELECT swaps.*, people.name AS from_name FROM swaps
++JOIN people ON people.id = swaps.from_person_id
++"""
++
++
++def _swap(row: sqlite3.Row) -> dict[str, Any]:
++    keys = ("id", "from_person_id", "from_name", "shift_id", "person_id", "their_shift_id")
++    return {**{key: row[key] for key in keys}, "status": row["status"]}
++
++
++def _check(
++    conn: sqlite3.Connection, from_id: int, shift_id: int, to_id: int, their_shift_id: int
++) -> None:
++    """Raise unless these two places can be exchanged right now."""
++    mine = booking.get_shift(conn, shift_id)
++    theirs = booking.get_shift(conn, their_shift_id)
++    if (
++        booking.status_of(conn, shift_id, from_id) != "confirmed"
++        or booking.status_of(conn, their_shift_id, to_id) != "confirmed"
++    ):
++        raise ApiError("swap_void", "One of you does not have that place.")
++    if booking.has_started(mine) or booking.has_started(theirs):
++        raise ApiError("started", "One of the shifts has already started.")
++    for person, gives, gets in ((from_id, mine, theirs), (to_id, theirs, mine)):
++        if booking.status_of(conn, gets["id"], person) == "confirmed":
++            raise ApiError("already_signed_up", "One of you already has both shifts.")
++        if booking.overlaps(conn, person, gets, giving_up=gives["id"]):
++            raise ApiError("overlap", "The swap would leave someone with overlapping shifts.")
++
++
++@router.post("/swaps", status_code=201)
++def propose(body: NewSwap, caller: Caller = Depends(signed_in)) -> dict[str, Any]:
++    me = caller.require_person()
++    if body.person_id == me or body.shift_id == body.their_shift_id:
++        raise Invalid("A swap needs another person and two different shifts.")
++    with caller.write() as conn:
++        booking.get_person(conn, body.person_id)
++        _check(conn, me, body.shift_id, body.person_id, body.their_shift_id)
++        cursor = conn.execute(
++            "INSERT INTO swaps (from_person_id, shift_id, person_id, their_shift_id, status) "
++            "VALUES (?, ?, ?, ?, 'pending')",
++            (me, body.shift_id, body.person_id, body.their_shift_id),
++        )
++        row = conn.execute(_SWAPS + "WHERE swaps.id = ?", (cursor.lastrowid,)).fetchone()
++        return _swap(row)
++
++
++@router.get("/swaps")
++def proposals_to_me(caller: Caller = Depends(signed_in)) -> list[dict[str, Any]]:
++    """Open proposals to the caller. Answered, void and expired ones are left out."""
++    with caller.read() as conn:
++        rows = conn.execute(
++            _SWAPS
++            + """JOIN shifts AS mine ON mine.id = swaps.shift_id
++                 JOIN shifts AS theirs ON theirs.id = swaps.their_shift_id
++                 WHERE swaps.person_id = ? AND status = 'pending'
++                   AND mine.starts_at > ? AND theirs.starts_at > ?
++                 ORDER BY swaps.id""",
++            (caller.person_id, times.now(), times.now()),
++        ).fetchall()
++    return [_swap(row) for row in rows]
++
++
++def _open_proposal(conn: sqlite3.Connection, swap_id: int, me: int) -> sqlite3.Row:
++    row: sqlite3.Row | None = conn.execute(_SWAPS + "WHERE swaps.id = ?", (swap_id,)).fetchone()
++    if row is None or me not in (row["person_id"], row["from_person_id"]):
++        raise NotFound("No such swap proposal.")
++    if me != row["person_id"]:
++        raise Forbidden("Only the person you asked can answer.")
++    if row["status"] != "pending":
++        raise ApiError("swap_void", "This proposal is no longer open.")
++    return row
++
++
++@router.post("/swaps/{id}/accept")
++def accept(id: Id, caller: Caller = Depends(signed_in)) -> dict[str, Any]:
++    me = caller.require_person()
++    with caller.write() as conn:
++        swap = _open_proposal(conn, id, me)
++        proposer, mine, theirs = swap["from_person_id"], swap["shift_id"], swap["their_shift_id"]
++        _check(conn, proposer, mine, me, theirs)
++        conn.execute("UPDATE swaps SET status = 'accepted' WHERE id = ?", (id,))
++        # Removing also drops a waiting entry for the shift someone is about to get.
++        for shift_id, person_id in ((mine, proposer), (theirs, me), (theirs, proposer), (mine, me)):
++            booking.remove(conn, shift_id, person_id)
++        conn.executemany(
++            "INSERT INTO signups (shift_id, person_id, status) VALUES (?, ?, 'confirmed')",
++            ((theirs, proposer), (mine, me)),
++        )
++    return {**_swap(swap), "status": "accepted"}
++
++
++@router.post("/swaps/{id}/decline")
++def decline(id: Id, caller: Caller = Depends(signed_in)) -> dict[str, Any]:
++    me = caller.require_person()
++    with caller.write() as conn:
++        swap = _open_proposal(conn, id, me)
++        conn.execute("UPDATE swaps SET status = 'declined' WHERE id = ?", (id,))
++    return {**_swap(swap), "status": "declined"}
+diff --git a/shiftbook/schemas.py b/shiftbook/schemas.py
+new file mode 100644
+index 0000000..cce9cd5
+--- /dev/null
++++ b/shiftbook/schemas.py
+@@ -0,0 +1,84 @@
++"""Request bodies and field types."""
++
++import re
++import unicodedata
++from typing import Annotated, Literal
++
++from fastapi import Path
++from pydantic import (
++    AfterValidator,
++    BaseModel,
++    ConfigDict,
++    Field,
++    PlainValidator,
++    StrictInt,
++    StrictStr,
++)
++
++from shiftbook import times
++
++_EMAIL = re.compile(r"[^@\s]+@[^@\s]+")
++
++
++def _clean(text: str) -> str:
++    """A single line of printable text, trimmed."""
++    text = unicodedata.normalize("NFC", text).strip()
++    if not text or len(text) > 200:
++        raise ValueError("must have between 1 and 200 characters")
++    if any(unicodedata.category(c) in ("Cc", "Cs", "Zl", "Zp") for c in text):
++        raise ValueError("must not contain line breaks or control characters")
++    return text
++
++
++def _email(text: str) -> str:
++    text = _clean(text)
++    if not _EMAIL.fullmatch(text):
++        raise ValueError("not an email address")
++    return text
++
++
++def _timestamp(value: object) -> int:
++    if not isinstance(value, str):
++        raise ValueError("expected a UTC time like 2026-01-05T18:00:00Z")
++    return times.parse(value)
++
++
++Line = Annotated[StrictStr, AfterValidator(_clean)]
++Email = Annotated[StrictStr, AfterValidator(_email)]
++# Sent as text, held as seconds.
++Timestamp = Annotated[int, PlainValidator(_timestamp, json_schema_input_type=str)]
++Places = Annotated[StrictInt, Field(ge=1, le=1000)]
++
++_MAX_ID = 2**63 - 1
++Id = Annotated[int, Path(ge=1, le=_MAX_ID)]
++BodyId = Annotated[StrictInt, Field(ge=1, le=_MAX_ID)]
++
++
++class Body(BaseModel):
++    model_config = ConfigDict(extra="forbid")
++
++
++class NewPerson(Body):
++    name: Line
++    email: Email
++    role: Literal["volunteer", "coordinator"]
++
++
++class NewShift(Body):
++    title: Line
++    starts_at: Timestamp
++    ends_at: Timestamp
++    places: Places
++
++
++class ShiftChange(Body):
++    """Leave a field out to keep it; `null` is not accepted."""
++
++    title: Line = ""
++    places: Places = 1
++
++
++class NewSwap(Body):
++    shift_id: BodyId
++    person_id: BodyId
++    their_shift_id: BodyId
+diff --git a/shiftbook/times.py b/shiftbook/times.py
+new file mode 100644
+index 0000000..aba39bf
+--- /dev/null
++++ b/shiftbook/times.py
+@@ -0,0 +1,30 @@
++"""Times are whole seconds since the epoch inside, ISO 8601 UTC with `Z` outside."""
++
++import re
++import time
++from datetime import UTC, datetime
++
++HOUR = 3600
++DAY = 24 * HOUR
++
++_FORMAT = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}(:[0-9]{2}(\.[0-9]+)?)?Z")
++
++
++def now() -> int:
++    """The current time. Tests replace this to move the clock."""
++    return int(time.time())
++
++
++def parse(text: str) -> int:
++    """Read a timestamp; fractions of a second are dropped."""
++    if not _FORMAT.fullmatch(text):
++        raise ValueError("expected a UTC time like 2026-01-05T18:00:00Z")
++    return int(datetime.fromisoformat(text).replace(microsecond=0).timestamp())
++
++
++def as_datetime(seconds: int) -> datetime:
++    return datetime.fromtimestamp(seconds, UTC)
++
++
++def render(seconds: int) -> str:
++    return as_datetime(seconds).isoformat().replace("+00:00", "Z")
+diff --git a/tests/__init__.py b/tests/__init__.py
+new file mode 100644
+index 0000000..e69de29
+diff --git a/tests/conftest.py b/tests/conftest.py
+new file mode 100644
+index 0000000..cebf34b
+--- /dev/null
++++ b/tests/conftest.py
+@@ -0,0 +1,91 @@
++from collections.abc import Iterator
++from dataclasses import dataclass
++from pathlib import Path
++from typing import Any
++
++import pytest
++from fastapi.testclient import TestClient
++
++from shiftbook import times
++from shiftbook.main import app
++
++SETUP_TOKEN = "setup-token"
++START = times.parse("2026-01-05T12:00:00Z")  # A Monday.
++
++
++class Clock:
++    def __init__(self) -> None:
++        self.now = START
++
++
++@dataclass
++class Person:
++    id: int
++    headers: dict[str, str]
++
++
++class Kitchen:
++    def __init__(self, client: TestClient, clock: Clock) -> None:
++        self.client = client
++        self.clock = clock
++        self.boss = {"Authorization": f"Bearer {SETUP_TOKEN}"}
++        self.count = 0
++
++    def person(self, name: str | None = None, role: str = "volunteer") -> Person:
++        self.count += 1
++        name = name or f"Person {self.count}"
++        body = {"name": name, "email": f"p{self.count}@example.org", "role": role}
++        response = self.client.post("/people", json=body, headers=self.boss)
++        assert response.status_code == 201, response.text
++        data = response.json()
++        return Person(data["id"], {"Authorization": f"Bearer {data['token']}"})
++
++    def shift(self, hours: float = 48, length: float = 2, places: int = 1, **extra: Any) -> int:
++        """A shift starting `hours` after the test's starting time."""
++        start = START + int(hours * times.HOUR)
++        body = {
++            "title": "Soup kitchen",
++            "starts_at": times.render(start),
++            "ends_at": times.render(start + int(length * times.HOUR)),
++            "places": places,
++            **extra,
++        }
++        response = self.client.post("/shifts", json=body, headers=self.boss)
++        assert response.status_code == 201, response.text
++        return int(response.json()["id"])
++
++    def join(self, shift: int, person: Person) -> dict[str, Any]:
++        response = self.client.post(f"/shifts/{shift}/signup", headers=person.headers)
++        assert response.status_code == 201, response.text
++        data: dict[str, Any] = response.json()
++        return data
++
++    def names(self, shift: int) -> tuple[list[int], list[int]]:
++        data = self.client.get(f"/shifts/{shift}/people", headers=self.boss).json()
++        return (
++            [p["person_id"] for p in data["confirmed"]],
++            [p["person_id"] for p in data["waiting"]],
++        )
++
++    def at(self, hours: float) -> None:
++        self.clock.now = START + int(hours * times.HOUR)
++
++
++@pytest.fixture
++def clock(monkeypatch: pytest.MonkeyPatch) -> Clock:
++    clock = Clock()
++    monkeypatch.setattr(times, "now", lambda: clock.now)
++    return clock
++
++
++@pytest.fixture
++def client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[TestClient]:
++    monkeypatch.setenv("SHIFTBOOK_DB", str(tmp_path / "shiftbook.db"))
++    monkeypatch.setenv("SHIFTBOOK_TOKEN", SETUP_TOKEN)
++    with TestClient(app, raise_server_exceptions=False) as client:
++        yield client
++
++
++@pytest.fixture
++def kitchen(client: TestClient, clock: Clock) -> Kitchen:
++    return Kitchen(client, clock)
+diff --git a/tests/helpers.py b/tests/helpers.py
+new file mode 100644
+index 0000000..2ce6105
+--- /dev/null
++++ b/tests/helpers.py
+@@ -0,0 +1,9 @@
++from httpx2 import Response
++
++
++def assert_error(response: Response, status: int, code: str) -> None:
++    assert response.status_code == status, response.text
++    body = response.json()
++    assert set(body) == {"error"}
++    assert set(body["error"]) == {"code", "message"}
++    assert body["error"]["code"] == code
+diff --git a/tests/test_people_and_errors.py b/tests/test_people_and_errors.py
+new file mode 100644
+index 0000000..92480e8
+--- /dev/null
++++ b/tests/test_people_and_errors.py
+@@ -0,0 +1,147 @@
++import httpx2
++import pytest
++from fastapi.testclient import TestClient
++
++from shiftbook.main import app
++from tests.conftest import Kitchen
++from tests.helpers import assert_error
++
++
++def test_add_and_list_people(kitchen: Kitchen) -> None:
++    body = {"name": "Ada", "email": "Ada@Example.org", "role": "volunteer"}
++    created = kitchen.client.post("/people", json=body, headers=kitchen.boss)
++    assert created.status_code == 201
++    token = created.json()["token"]
++    listed = kitchen.client.get("/people", headers=kitchen.boss).json()
++    assert [p["name"] for p in listed] == ["Ada"]
++    assert "token" not in listed[0]
++    again = {**body, "email": "ada@example.ORG"}
++    assert_error(
++        kitchen.client.post("/people", json=again, headers=kitchen.boss), 409, "email_taken"
++    )
++    volunteer = {"Authorization": f"Bearer {token}"}
++    assert_error(kitchen.client.get("/people", headers=volunteer), 403, "forbidden")
++    # Permission is checked before the body.
++    assert_error(kitchen.client.post("/people", json={}, headers=volunteer), 403, "forbidden")
++
++
++def test_coordinator_role_can_add_people(kitchen: Kitchen) -> None:
++    boss = kitchen.person(role="coordinator")
++    body = {"name": "Bo", "email": "bo@example.org", "role": "volunteer"}
++    assert kitchen.client.post("/people", json=body, headers=boss.headers).status_code == 201
++
++
++def _bytes(value: str | bytes) -> bytes:
++    return value.encode() if isinstance(value, str) else value
++
++
++@pytest.mark.parametrize(
++    "header", [None, "Bearer wrong", "Basic c2V0dXA=", "Bearer", b"Bearer \xff"]
++)
++def test_unauthorized(kitchen: Kitchen, header: str | bytes | None) -> None:
++    headers = httpx2.Headers({} if header is None else [(b"Authorization", _bytes(header))])
++    assert_error(kitchen.client.get("/shifts", headers=headers), 401, "unauthorized")
++
++
++def test_deactivation_stops_token_and_frees_future_places(kitchen: Kitchen) -> None:
++    leaver, waiter = kitchen.person(), kitchen.person()
++    past, future = kitchen.shift(hours=1), kitchen.shift(hours=10)
++    kitchen.join(past, leaver)
++    kitchen.join(future, leaver)
++    kitchen.join(future, waiter)
++    url = kitchen.client.get("/me/calendar", headers=leaver.headers).json()["url"]
++    kitchen.at(5)
++    response = kitchen.client.post(f"/people/{leaver.id}/deactivate", headers=kitchen.boss)
++    assert response.status_code == 200
++    assert response.json()["active"] is False
++    assert_error(kitchen.client.get("/shifts", headers=leaver.headers), 401, "unauthorized")
++    assert_error(kitchen.client.get(url), 404, "not_found")
++    assert kitchen.names(past) == ([leaver.id], [])
++    assert kitchen.names(future) == ([waiter.id], [])
++
++
++@pytest.mark.parametrize(
++    "body",
++    [
++        {},
++        {"name": " ", "email": "a@b.c", "role": "volunteer"},
++        {"name": "A", "email": "nope", "role": "volunteer"},
++        {"name": "A", "email": "a@b.c", "role": "boss"},
++        {"name": "A\nB", "email": "a@b.c", "role": "volunteer"},
++        {"name": "A", "email": "a@b.c", "role": "volunteer", "extra": 1},
++    ],
++)
++def test_invalid_person(kitchen: Kitchen, body: dict[str, object]) -> None:
++    assert_error(kitchen.client.post("/people", json=body, headers=kitchen.boss), 422, "invalid")
++
++
++@pytest.mark.parametrize(
++    "raw",
++    [
++        b"{",
++        b"[" * 100_000,
++        b'{"name": "\\ud800", "email": "a@b.c", "role": "volunteer"}',
++        b'{"\\ud800": 1}',
++        b"\xff\xfe\x00",
++    ],
++)
++def test_unreadable_bodies(kitchen: Kitchen, raw: bytes) -> None:
++    headers = {**kitchen.boss, "Content-Type": "application/json"}
++    assert_error(kitchen.client.post("/people", content=raw, headers=headers), 422, "invalid")
++
++
++@pytest.mark.parametrize(
++    ("method", "path"),
++    [
++        ("GET", "/nothing"),
++        ("GET", "/shifts/"),
++        ("PUT", "/shifts"),
++        ("GET", "/shifts/abc/people"),
++        ("GET", "/shifts/99999999999999999999999/people"),
++        ("GET", "/shifts/7/people"),
++        ("POST", "/people/7/deactivate"),
++        ("GET", "/calendar/guess.ics"),
++    ],
++)
++def test_not_found(kitchen: Kitchen, method: str, path: str) -> None:
++    assert_error(kitchen.client.request(method, path, headers=kitchen.boss), 404, "not_found")
++
++
++def test_unexpected_errors_have_the_same_shape(
++    kitchen: Kitchen, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    monkeypatch.setattr(app.state, "database", "/nonexistent/dir/x.db")
++    assert_error(kitchen.client.get("/shifts", headers=kitchen.boss), 500, "internal")
++
++
++def test_setup_token_is_not_a_person(kitchen: Kitchen) -> None:
++    shift = kitchen.shift()
++    response = kitchen.client.post(f"/shifts/{shift}/signup", headers=kitchen.boss)
++    assert_error(response, 403, "forbidden")
++    assert kitchen.client.get("/me", headers=kitchen.boss).json()["id"] is None
++    assert kitchen.client.get("/swaps", headers=kitchen.boss).json() == []
++
++
++def test_me_guides_new_people(kitchen: Kitchen) -> None:
++    person = kitchen.person("Ada")
++    shift = kitchen.shift()
++    kitchen.join(shift, person)
++    me = kitchen.client.get("/me", headers=person.headers).json()
++    assert (me["id"], me["name"]) == (person.id, "Ada")
++    assert [s["shift_id"] for s in me["upcoming"]] == [shift]
++    assert me["how_it_works"]
++
++
++def test_data_survives_a_restart(kitchen: Kitchen) -> None:
++    person = kitchen.person()
++    with TestClient(app) as again:
++        assert again.get("/shifts", headers=person.headers).status_code == 200
++
++
++@pytest.mark.parametrize("name", ["SHIFTBOOK_DB", "SHIFTBOOK_TOKEN"])
++def test_startup_needs_settings(monkeypatch: pytest.MonkeyPatch, name: str) -> None:
++    monkeypatch.setenv("SHIFTBOOK_DB", ":memory:")
++    monkeypatch.setenv("SHIFTBOOK_TOKEN", "t")
++    monkeypatch.delenv(name)
++    with pytest.raises(RuntimeError, match=name), TestClient(app):
++        pass
+diff --git a/tests/test_reports.py b/tests/test_reports.py
+new file mode 100644
+index 0000000..6bc6adf
+--- /dev/null
++++ b/tests/test_reports.py
+@@ -0,0 +1,69 @@
++from tests.conftest import Kitchen
++from tests.helpers import assert_error
++
++
++def test_hours(kitchen: Kitchen) -> None:
++    a, b = kitchen.person("Ada"), kitchen.person("Bo")
++    for hours, length in ((1, 1.5), (5, 2), (24 * 40, 3)):
++        kitchen.join(kitchen.shift(hours=hours, length=length), a)
++    kitchen.at(6)  # The second shift is still running.
++    params = {"month": "2026-01"}
++    everyone = kitchen.client.get("/hours", params=params, headers=kitchen.boss).json()
++    assert everyone == [
++        {"person_id": a.id, "name": "Ada", "hours": 1.5},
++        {"person_id": b.id, "name": "Bo", "hours": 0},
++    ]
++    own = kitchen.client.get("/hours", params=params, headers=b.headers).json()
++    assert [p["person_id"] for p in own] == [b.id]
++    kitchen.at(24 * 60)
++    later = kitchen.client.get("/hours", params={"month": "2026-02"}, headers=a.headers).json()
++    assert later[0]["hours"] == 3
++    assert kitchen.client.get("/people", headers=kitchen.boss).json()[0]["shifts_worked"] == 3
++    for bad in ({}, {"month": "2026-13"}, {"month": "0000-01"}):
++        response = kitchen.client.get("/hours", params=bad, headers=a.headers)
++        assert_error(response, 422, "invalid")
++
++
++def test_calendar_feed(kitchen: Kitchen) -> None:
++    a, b = kitchen.person(), kitchen.person()
++    title = "Soup, bread; and \\ " + "ü" * 80
++    shift = kitchen.shift(title=title)
++    kitchen.join(shift, a)
++    kitchen.join(shift, b)
++    url_a = kitchen.client.get("/me/calendar", headers=a.headers).json()["url"]
++    url_b = kitchen.client.get("/me/calendar", headers=b.headers).json()["url"]
++    assert url_a != url_b and len(url_a) > 40
++
++    feed = kitchen.client.get(url_a)
++    assert feed.headers["content-type"].startswith("text/calendar")
++    assert all(len(line) <= 75 for line in feed.content.split(b"\r\n"))
++    unfolded = feed.text.replace("\r\n ", "")
++    assert "DTSTART:20260107T120000Z" in unfolded
++    assert "SUMMARY:Soup\\, bread\\; and \\\\ " + "ü" * 80 in unfolded
++    assert "VEVENT" not in kitchen.client.get(url_b).text  # Only waiting.
++    assert kitchen.client.head(url_a).status_code == 200
++
++    kitchen.client.delete(f"/shifts/{shift}/signup", headers=a.headers)
++    assert "VEVENT" not in kitchen.client.get(url_a).text
++    assert "VEVENT" in kitchen.client.get(url_b).text
++
++
++def test_digest(kitchen: Kitchen) -> None:
++    person = kitchen.person()
++    kitchen.shift(hours=30, places=2, title="Washing up")
++    kitchen.shift(hours=6, places=2)
++    full = kitchen.shift(hours=50)
++    kitchen.join(full, person)
++    kitchen.shift(hours=-1)  # Already started.
++    kitchen.shift(hours=24 * 7)  # Seven days away or more.
++    one_left = kitchen.shift(hours=54, places=2)
++    kitchen.join(one_left, person)
++
++    response = kitchen.client.get("/digest", headers=kitchen.boss)
++    assert response.headers["content-type"].startswith("text/plain")
++    assert response.text == (
++        "Mon 05 Jan 18:00 Soup kitchen: 2 places free\n"
++        "Tue 06 Jan 18:00 Washing up: 2 places free\n"
++        "Wed 07 Jan 18:00 Soup kitchen: 1 place free\n"
++    )
++    assert_error(kitchen.client.get("/digest", headers=person.headers), 403, "forbidden")
+diff --git a/tests/test_shifts.py b/tests/test_shifts.py
+new file mode 100644
+index 0000000..9a1abd6
+--- /dev/null
++++ b/tests/test_shifts.py
+@@ -0,0 +1,164 @@
++from concurrent.futures import ThreadPoolExecutor
++from typing import Any
++
++import pytest
++
++from tests.conftest import Kitchen
++from tests.helpers import assert_error
++
++
++def test_list_is_sorted_and_limited(kitchen: Kitchen) -> None:
++    late, early = kitchen.shift(hours=72), kitchen.shift(hours=24)
++
++    def ids(**params: str) -> list[int]:
++        response = kitchen.client.get("/shifts", params=params, headers=kitchen.boss)
++        return [s["id"] for s in response.json()]
++
++    assert ids() == [early, late]
++    first, second = "2026-01-06T12:00:00Z", "2026-01-08T12:00:00Z"
++    assert ids(**{"from": first, "to": second}) == [early]
++    assert ids(**{"from": second}) == [late]
++    bad = kitchen.client.get("/shifts", params={"from": "monday"}, headers=kitchen.boss)
++    assert_error(bad, 422, "invalid")
++
++
++@pytest.mark.parametrize(
++    "change",
++    [
++        {"ends_at": "2026-01-07T12:00:00Z"},
++        {"ends_at": "2026-01-08T00:00:01Z"},
++        {"places": 0},
++        {"places": "2"},
++        {"starts_at": "2026-01-07T12:00:00+01:00"},
++        {"starts_at": "2026-02-30T12:00:00Z"},
++        {"starts_at": 5},
++        {"title": ""},
++    ],
++)
++def test_invalid_shift(kitchen: Kitchen, change: dict[str, Any]) -> None:
++    body = {
++        "title": "Soup",
++        "starts_at": "2026-01-07T12:00:00Z",
++        "ends_at": "2026-01-07T14:00:00Z",
++        "places": 1,
++        **change,
++    }
++    assert_error(kitchen.client.post("/shifts", json=body, headers=kitchen.boss), 422, "invalid")
++
++
++def test_twelve_hours_is_allowed(kitchen: Kitchen) -> None:
++    kitchen.shift(length=12)
++
++
++def test_waiting_list_and_promotion(kitchen: Kitchen) -> None:
++    a, b, c = kitchen.person(), kitchen.person(), kitchen.person()
++    shift = kitchen.shift()
++    assert kitchen.join(shift, a)["status"] == "confirmed"
++    assert kitchen.join(shift, b)["position"] == 1
++    assert kitchen.join(shift, c)["position"] == 2
++    listed = kitchen.client.get("/shifts", headers=a.headers).json()[0]
++    assert (listed["taken"], listed["waiting"]) == (1, 2)
++    again = kitchen.client.post(f"/shifts/{shift}/signup", headers=b.headers)
++    assert_error(again, 409, "already_signed_up")
++    assert kitchen.client.delete(f"/shifts/{shift}/signup", headers=a.headers).status_code == 204
++    assert kitchen.names(shift) == ([b.id], [c.id])
++
++
++def test_more_places_promote(kitchen: Kitchen) -> None:
++    a, b = kitchen.person(), kitchen.person()
++    shift = kitchen.shift()
++    kitchen.join(shift, a)
++    kitchen.join(shift, b)
++    url = f"/shifts/{shift}"
++    changed = kitchen.client.patch(url, json={"places": 3, "title": "Bread"}, headers=kitchen.boss)
++    assert changed.json()["taken"] == 2
++    assert (changed.json()["waiting"], changed.json()["title"]) == (0, "Bread")
++    fewer = kitchen.client.patch(url, json={"places": 1}, headers=kitchen.boss)
++    assert_error(fewer, 409, "too_few_places")
++    for body in ({"places": None}, {"starts_at": "2026-01-09T10:00:00Z"}):
++        response = kitchen.client.patch(url, json=body, headers=kitchen.boss)
++        assert_error(response, 422, "invalid")
++
++
++def test_overlap_and_back_to_back(kitchen: Kitchen) -> None:
++    person = kitchen.person()
++    first = kitchen.shift(hours=48)
++    kitchen.join(first, person)
++    kitchen.join(kitchen.shift(hours=50), person)
++    kitchen.join(kitchen.shift(hours=46), person)
++    clash = kitchen.shift(hours=49)
++    response = kitchen.client.post(f"/shifts/{clash}/signup", headers=person.headers)
++    assert_error(response, 409, "overlap")
++
++
++def test_no_signup_once_started(kitchen: Kitchen) -> None:
++    person = kitchen.person()
++    shift = kitchen.shift(hours=1)
++    kitchen.at(1)
++    response = kitchen.client.post(f"/shifts/{shift}/signup", headers=person.headers)
++    assert_error(response, 409, "started")
++
++
++def test_passed_over_keeps_place_and_gets_it_when_free_again(kitchen: Kitchen) -> None:
++    holder, busy, other = kitchen.person(), kitchen.person(), kitchen.person()
++    wanted, clash = kitchen.shift(hours=48), kitchen.shift(hours=49)
++    kitchen.join(wanted, holder)
++    kitchen.join(wanted, busy)
++    kitchen.join(wanted, other)
++    kitchen.join(clash, busy)
++    kitchen.client.delete(f"/shifts/{wanted}/signup", headers=holder.headers)
++    assert kitchen.names(wanted) == ([other.id], [busy.id])
++
++    kitchen.client.delete(f"/shifts/{wanted}/signup", headers=other.headers)
++    assert kitchen.names(wanted) == ([], [busy.id])
++    # Giving up the clashing shift lets the person into the place that is still free.
++    kitchen.client.delete(f"/shifts/{clash}/signup", headers=busy.headers)
++    assert kitchen.names(wanted) == ([busy.id], [])
++
++
++def test_last_24_hours(kitchen: Kitchen) -> None:
++    a, b = kitchen.person(), kitchen.person()
++    shift = kitchen.shift(hours=30)
++    kitchen.join(shift, a)
++    kitchen.join(shift, b)
++    kitchen.at(6)
++    url = f"/shifts/{shift}/signup"
++    assert_error(kitchen.client.delete(url, headers=a.headers), 409, "too_late")
++    assert_error(kitchen.client.delete(f"{url}/{a.id}", headers=b.headers), 403, "forbidden")
++    # Leaving the waiting list is still possible.
++    assert kitchen.client.delete(url, headers=b.headers).status_code == 204
++    kitchen.join(shift, b)
++    assert kitchen.client.delete(f"{url}/{a.id}", headers=kitchen.boss).status_code == 204
++    assert kitchen.names(shift) == ([b.id], [])
++    people = kitchen.client.get("/people", headers=kitchen.boss).json()
++    assert [p["taken_off_late"] for p in people] == [1, 0]
++    missing = kitchen.client.delete(f"{url}/{a.id}", headers=kitchen.boss)
++    assert_error(missing, 404, "not_found")
++
++
++def test_just_before_the_last_24_hours(kitchen: Kitchen) -> None:
++    person = kitchen.person()
++    shift = kitchen.shift(hours=30)
++    kitchen.join(shift, person)
++    kitchen.clock.now += 6 * 3600 - 1
++    response = kitchen.client.delete(f"/shifts/{shift}/signup", headers=person.headers)
++    assert response.status_code == 204
++
++
++def test_no_promotion_into_a_started_shift(kitchen: Kitchen) -> None:
++    a, b = kitchen.person(), kitchen.person()
++    shift = kitchen.shift(hours=1)
++    kitchen.join(shift, a)
++    kitchen.join(shift, b)
++    kitchen.at(2)
++    kitchen.client.delete(f"/shifts/{shift}/signup/{a.id}", headers=kitchen.boss)
++    assert kitchen.names(shift) == ([], [b.id])
++
++
++def test_concurrent_signups_never_overbook(kitchen: Kitchen) -> None:
++    people = [kitchen.person() for _ in range(8)]
++    shift = kitchen.shift(places=3)
++    with ThreadPoolExecutor(8) as pool:
++        results = list(pool.map(lambda p: kitchen.join(shift, p), people))
++    assert sum(r["status"] == "confirmed" for r in results) == 3
++    assert sorted(r["position"] for r in results if "position" in r) == [1, 2, 3, 4, 5]
+diff --git a/tests/test_swaps.py b/tests/test_swaps.py
+new file mode 100644
+index 0000000..ae1fd67
+--- /dev/null
++++ b/tests/test_swaps.py
+@@ -0,0 +1,101 @@
++from typing import Any
++
++import pytest
++from httpx2 import Response
++
++from tests.conftest import Kitchen, Person
++from tests.helpers import assert_error
++
++
++class Pair:
++    def __init__(self, kitchen: Kitchen) -> None:
++        self.kitchen = kitchen
++        self.a, self.b = kitchen.person(), kitchen.person()
++        self.mine, self.theirs = kitchen.shift(hours=48), kitchen.shift(hours=72)
++        kitchen.join(self.mine, self.a)
++        kitchen.join(self.theirs, self.b)
++
++    def propose(self, **change: Any) -> Response:
++        body = {"shift_id": self.mine, "person_id": self.b.id, "their_shift_id": self.theirs}
++        return self.kitchen.client.post("/swaps", json={**body, **change}, headers=self.a.headers)
++
++    def answer(self, swap: int, verb: str, who: Person) -> Response:
++        return self.kitchen.client.post(f"/swaps/{swap}/{verb}", headers=who.headers)
++
++    def open(self) -> list[int]:
++        response = self.kitchen.client.get("/swaps", headers=self.b.headers)
++        return [s["id"] for s in response.json()]
++
++
++@pytest.fixture
++def pair(kitchen: Kitchen) -> Pair:
++    return Pair(kitchen)
++
++
++def test_accept(pair: Pair) -> None:
++    created = pair.propose()
++    assert created.status_code == 201
++    swap = created.json()["id"]
++    assert pair.open() == [swap]
++    assert_error(pair.answer(swap, "accept", pair.a), 403, "forbidden")
++    assert_error(pair.answer(swap, "accept", pair.kitchen.person()), 404, "not_found")
++    assert pair.answer(swap, "accept", pair.b).json()["status"] == "accepted"
++    assert pair.kitchen.names(pair.mine) == ([pair.b.id], [])
++    assert pair.kitchen.names(pair.theirs) == ([pair.a.id], [])
++    assert pair.open() == []
++    assert_error(pair.answer(swap, "accept", pair.b), 409, "swap_void")
++
++
++def test_decline(pair: Pair) -> None:
++    swap = pair.propose().json()["id"]
++    assert pair.answer(swap, "decline", pair.b).json()["status"] == "declined"
++    assert pair.kitchen.names(pair.mine) == ([pair.a.id], [])
++    assert_error(pair.answer(swap, "accept", pair.b), 409, "swap_void")
++
++
++def test_void_stays_void_after_signing_up_again(pair: Pair) -> None:
++    swap = pair.propose().json()["id"]
++    pair.kitchen.client.delete(f"/shifts/{pair.mine}/signup", headers=pair.a.headers)
++    pair.kitchen.join(pair.mine, pair.a)
++    assert pair.open() == []
++    assert_error(pair.answer(swap, "accept", pair.b), 409, "swap_void")
++
++
++def test_proposal_needs_confirmed_places(pair: Pair) -> None:
++    empty = pair.kitchen.shift(hours=96)
++    assert_error(pair.propose(shift_id=empty), 409, "swap_void")
++    assert_error(pair.propose(their_shift_id=empty), 409, "swap_void")
++    assert_error(pair.propose(their_shift_id=999), 404, "not_found")
++    assert_error(pair.propose(person_id=pair.a.id), 422, "invalid")
++
++
++def test_no_swap_of_started_shift(pair: Pair) -> None:
++    swap = pair.propose().json()["id"]
++    pair.kitchen.at(49)
++    assert pair.open() == []
++    assert_error(pair.answer(swap, "accept", pair.b), 409, "started")
++    assert_error(pair.propose(), 409, "started")
++
++
++def test_swap_must_not_create_overlap(pair: Pair) -> None:
++    swap = pair.propose().json()["id"]
++    pair.kitchen.join(pair.kitchen.shift(hours=73), pair.a)
++    assert_error(pair.answer(swap, "accept", pair.b), 409, "overlap")
++    assert pair.kitchen.names(pair.mine) == ([pair.a.id], [])
++
++
++def test_swap_between_overlapping_shifts(kitchen: Kitchen) -> None:
++    a, b = kitchen.person(), kitchen.person()
++    one, two = kitchen.shift(hours=48), kitchen.shift(hours=49)
++    kitchen.join(one, a)
++    kitchen.join(two, b)
++    body = {"shift_id": one, "person_id": b.id, "their_shift_id": two}
++    swap = kitchen.client.post("/swaps", json=body, headers=a.headers).json()["id"]
++    assert kitchen.client.post(f"/swaps/{swap}/accept", headers=b.headers).status_code == 200
++
++
++def test_swap_into_a_shift_one_was_waiting_for(pair: Pair) -> None:
++    pair.kitchen.join(pair.theirs, pair.a)  # waiting
++    swap = pair.propose().json()["id"]
++    assert pair.answer(swap, "accept", pair.b).status_code == 200
++    assert pair.kitchen.names(pair.theirs) == ([pair.a.id], [])

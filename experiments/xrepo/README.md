@@ -47,7 +47,14 @@ folder for its work log. This repository, the hidden tests, other checkouts, oth
 no path, variable, database or commit is named after a stage or an arm. Prompts read like ordinary assignments. Only the evaluator
 knows the setup; it is not a subject. `blindcheck` greps every transcript for signs that an agent saw through it.
 
-Results of round one: [REPORT.md](REPORT.md). Its finished code and graphs, as patches on the pinned originals: `bases/`. Design of round two: [ROUND2.md](ROUND2.md).
+Results of round one: [REPORT.md](REPORT.md). Its finished code and graphs, as patches on the pinned originals: `bases/`. 
+
+Round two (changes to an existing graph, products from scratch, and the same tasks without ursus): design and predictions in
+[ROUND2.md](ROUND2.md), results in [REPORT2.md](REPORT2.md). Its cases are `cases/*-change` and `cases/*-scratch`, its prompts `prompts/r2/`,
+its harness `run2.py`, its records `runs/r2/<case>/<way>/<run>/` (`quality-<run>/` holds the ranking by a reviewer who does not know the ways; `key.json` says which was which):
+
+    XWORK=<scratch dir> python3 run2.py r2 work,check,review,eval ui-medium-change/one/1 ...
+    XWORK=<scratch dir> python3 run2.py r2 quality ui-medium-change/1/none+one+split ...
 
 ## What is recorded (`runs/rN/<case>/`)
 

@@ -1,0 +1,5 @@
+# Work log
+
+- **Minor. Skill, weak-verification.** A node's own verification passed with a stated property broken, but a sibling node's test catches it (ITEM-06/07 via ITEM-09, INVITE-02 via INVITE-04). Step 3 says to judge per node; step 5 says "a property the node states can break unnoticed". Wanted: a rule for whether "unnoticed" means by this node's verification or by any. Did: reported them as findings, marked as caught elsewhere, and did not rest the verdict on them.
+- **Minor. Skill, before/after check.** The new tests import a helper module that imports a new constant (`INVITATION_LIFETIME`), so most before/after runs end in an ImportError, which the skill says shows nothing. Did: ran it only for ITEM-06/07 (unchanged tests) and relied on mutation checks for the rest.
+- **Minor. `ursus affected`.** For rules near the top (DOM-ACCESS, DOM-INVITE, POL-BACKEND) it lists almost the whole graph, so it does not narrow what to review. Wanted: a way to see only reached nodes not touched in a git range. Did: compared the lists with the diff by hand.

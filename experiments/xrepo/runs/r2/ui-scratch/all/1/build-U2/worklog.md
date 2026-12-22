@@ -1,0 +1,8 @@
+# Work log, U2 (moving, undo, search)
+
+- **MOVE-01 vs SEARCH-01** (brief): MOVE-01 says a search is active when the text is "not empty", SEARCH-01 says only spaces means no search. Wanted one definition. From: SEARCH-01. Did: trimmed text non-empty, and reworded MOVE-01. Minor.
+- **SEARCH-01** (brief): "ignores leading and trailing spaces" and "quotes the typed text exactly" leave open whether the message includes those spaces. From: own assumption. Did: quote the field value as typed; recorded in the node. Minor.
+- **ENTRY-01 vs SEARCH-01**: focus returns to the button that opened the form, but the search may hide that button (edit of a non-matching entry). From: own assumption (same as after removal). Did: focus the day's "Add entry"; recorded in SEARCH-01. Minor.
+- **MOVE-01** "dragged files or selected text are ignored": unclear whether the app must also stop the browser opening a dropped file. From: own assumption. Did: the app does not handle them at all; recorded in the node. Minor.
+- **MOVE-01** tests (Playwright mouse drag): entering a new element sends only dragenter, not dragover, so a single move leaves the marker unset; and a press on the middle of an entry hits a button, so no drag starts. From: an event log in a throwaway test. Did: extra mouse move, `sourcePosition`, and the target also accepts on dragenter. Minor.
+- **ursus sync** (`ursus sync --code src tests`): the skill writes `--code PATH...`, but the second path is read as the git range and it fails with a `git rev-list` usage error. From: `ursus sync --help`. Did: repeated `--code` for each path. Minor.

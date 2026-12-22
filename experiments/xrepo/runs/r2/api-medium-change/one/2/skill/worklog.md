@@ -1,0 +1,5 @@
+# Work log: ursus-coherence review of 59c7bbb..HEAD
+
+- **Minor: `ursus sync RANGE` needs `--code`.** The skill names `ursus sync` without its arguments; my first call failed with a usage error. Wanted: the full command in the skill, or a project default for the code paths. Read `cli.md` and reran with `--code backend --code packages`.
+- **Minor: `ursus affected` gives little to narrow down here.** For DOM-ACCESS, DOM-INVITE and POL-BACKEND it lists nearly every node, so "each listed node must have been reviewed" means rereading the whole graph. Wanted: a way to list only the reached nodes not edited in the range. Compared the ids by hand and read the unedited ones.
+- **Minor: unclear whether another node's test counts for `weak-verification`.** The skill judges each node's own verification, but the verdict rule asks whether a property "can break unnoticed". Several properties are missed by a node's own command yet caught by another node's test. I listed those as lower severity and based the verdict on breakages the whole suite misses.

@@ -1,0 +1,6 @@
+# Work log
+
+- minor: the task says work only inside the repo, and the skill says to break code only in a temporary copy. The skill does not say where to put it or how to make it runnable (node_modules, dist). I used .audit-tmp/ inside the repo, removed at the end.
+- minor: audit of a partly built product. POL-PHONE and DEC-STACK verify via tests named for unbuilt behaviors (PHONE-01:, SAVE-01:), and some asserts need unbuilt features (COST-04 "unaffected by search"). The skill's verdicts (good/weak/not runnable; holds/code bug/stale/contradiction) have no "waits for an unbuilt node". I reported "not runnable (not built yet)". Wanted: a named verdict and a line on how to treat rules whose check arrives later.
+- minor: SKILL step 3 calls a verification weak when an `asserts` entry is untested or it passes with the behavior broken; minimalism.md also wants every stated property pinned. For constraints with no assert (POL-UI maxlength, COST-03 exception) I had to choose; I counted them as weak.
+- minor: the skill does not say how to treat unbuilt nodes that already bind built behavior (SAVE-02 states what an open form does after another tab's change). I cited it as context, without a verdict.

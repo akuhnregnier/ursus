@@ -1,0 +1,5 @@
+# Work log
+
+- **Before/after check (skill step 3).** Reverted the six changed source files to a7dc974 and kept the new tests. Most files failed on `TypeError ... db.discussionPin`, because the shared helper `pinFor` needs the new model. The skill says such errors show nothing, so the step added little here; the mutation checks carried the judgement. Wanted: advice for a change that adds a data model (e.g. revert handlers but keep the schema). Minor.
+- **"Each property the node states" (skill step 3).** Unclear whether sentences in `constraints` (e.g. "above the list", "Plain visible text") and in the `expectation` but not in `asserts` count. I counted them. This decides findings, and so the verdict. Minor.
+- **Verdict rule (skill step 5).** `weak-verification` alone gives `incoherent`, the same word as for code that contradicts the graph. Here the code matches and only tests are short, so I had to explain that next to the verdict. Wanted: a separate verdict or a severity column. Minor.

@@ -1,6 +1,6 @@
 # Round two: design
 
-Status: proposal, nothing has run. Round one: [REPORT.md](REPORT.md). It changed ursus (commit "Complete briefs for a unit of work"), so this round tests the new version.
+Status: done, results in [REPORT2.md](REPORT2.md). This is the design as written before the runs. Round one: [REPORT.md](REPORT.md). It changed ursus (commit "Complete briefs for a unit of work"), so this round tests the new version.
 
 ## Questions
 

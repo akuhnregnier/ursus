@@ -1,0 +1,7 @@
+# Work log
+
+- **`pnpm fix` rewrote the spec graph** (minor). Ran `pnpm fix`; prettier reformatted `specgraph/nodes/behaviors/*.json`, which conflicts with `ursus fmt`. docs/cli.md#fmt mentions this, but the repo had no ignore entry. `fix:other` uses `--ignore-path=.eslintignore`, so `.prettierignore` alone is not enough. Restored the files and added `specgraph/` to both.
+- **`ursus new` with two verifications** (minor). Passed `--verification` twice, each followed by its `--assert`; it failed with "asserts need exactly one verification". The later `ursus link` calls for that node then failed too. Wanted per-verification asserts on the command line. Created the node with one and added the second in the JSON file.
+- **`ursus fmt` reformatted nodes I had not edited** (minor). DEC-SIM-KEYS and DEC-SIM-SELECT were not in `ursus fmt` form in the base commit, so the diff has layout-only changes to them. Kept them, since `ursus fmt --check` must pass.
+- **Undo in a test removed the injected elements** (minor). `API.setElements` is folded into the next history entry, so `Keyboard.undo()` also dropped the scene. Rebuilt the scene in the test.
+- **`ursus sync --code PATH...`** (minor). The skill and docs write it as taking several paths, but `--code packages excalidraw-app` passed `excalidraw-app` on as the git range and failed with a `git rev-list` usage error. Used `--code` once per path.

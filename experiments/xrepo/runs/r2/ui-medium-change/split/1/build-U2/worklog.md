@@ -1,0 +1,7 @@
+# Work log (U2)
+
+- DISC-PIN-SESSION constraint vs code (`ursus context`): it says invalidating "would still show the old data first", but the discussions clientLoader already refetches invalidated queries, so an invalidate-only implementation passed all the listed asserts (found by mutating the code). Only the discussion page loader returns invalidated data. Got it from the code; corrected the wording, added an assert and a test that the cached discussion is removed. Minor.
+- DISC-PIN-UI: silent on whether a refused pin reloads the list. Own assumption (keep existing behaviour: no reload), written into the node. Minor.
+- DISC-PIN-SESSION verification "in one running app": `<App />` cannot be rendered under vitest (`react-router/dom` RouterProvider gets a second router context, "useLocation() may be used only in the context of a <Router>"). Used `createAppRouter` with `RouterProvider` from `react-router`. Got it from the code. Minor.
+- POL-DISC-CODE / test utils: silent on the mock database keeping records between tests of one file (`resetDb` only clears localStorage), so lookups by title hit earlier tests' discussions. Got it from the code (src/testing/mocks/db.ts); filtered by teamId. Minor.
+- Playwright: the repo's @playwright/test wants browser build 1217, the preinstalled one is 1243, so `yarn playwright test` fails to launch. Ran with a temporary config pointing `executablePath` to /opt/pw-browsers/chromium (not committed). Minor.
