@@ -47,11 +47,13 @@ folder for its work log. This repository, the hidden tests, other checkouts, oth
 no path, variable, database or commit is named after a stage or an arm. Prompts read like ordinary assignments. Only the evaluator
 knows the setup; it is not a subject. `blindcheck` greps every transcript for signs that an agent saw through it.
 
-## What is recorded (`rN/<case>/`)
+Results of round one: [REPORT.md](REPORT.md).
+
+## What is recorded (`runs/rN/<case>/`)
 
 - `author/units.json`, `briefs/`, `graph-author/`, `graph-open/`, `graph-open.diff`
 - per agent session (`author/`, `sealed-U1/`, `open-U1/`, ..., `eval/`): `prompt.md`, `transcript.md` (every step, long outputs
-  cut), `stream.jsonl.gz` (raw), `result.json` (turns, minutes, cost), `worklog.md` (what the agent wrote down as it happened: tools
+  cut; the raw streams are not published), `result.json` (turns, minutes, cost), `worklog.md` (what the agent wrote down as it happened: tools
   in the way, things the brief lacked), `ursus-calls.jsonl` (every ursus call: arguments,
   exit code, output size, errors; from `bin/wrapper.rs`)
 - `mechanical.json` (what of the graph reached the briefs, what was lost or repeated), `checks.json`, `accept-*.log`,
@@ -64,4 +66,4 @@ knows the setup; it is not a subject. `blindcheck` greps every transcript for si
 `XWORK` needs `src/` (clones at the pinned commits) and `c/`, a mounted filesystem image of its own (a mount table names the
 source folder, which would give the setup away) with `opt/ursus/` (`bin/ursus` = compiled `bin/wrapper.rs`, `lib/ursus` = the real binary, `skills/`, `docs/`) and
 `opt/pnpm/` (pnpm 11.28.12). PostgreSQL must run on 5432 for `api-medium`; mealie needs `libldap2-dev libsasl2-dev`. A stage that already
-has a `result.json` is skipped. Results land in `XWORK/runs/`, away from the hidden tests, and are copied here afterwards.
+has a `result.json` is skipped. Results land in `XWORK/runs/`, away from the hidden tests, and `export.py rN` copies them here without private data.

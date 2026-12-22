@@ -1,0 +1,7 @@
+# Work log
+
+- **No way to start a graph** (minor). Tried: looked for `ursus init` to introduce `specgraph/`. Got "unrecognized subcommand 'init'"; the author skill does not say how to create a first graph. Wanted: an `init` command or one line in the skill. Did: hand-wrote `specgraph/graph.json` from the docs' description.
+- **`ursus context` drops a constraining node's `constraints[]`** (major). Tried: put detailed rules in `constraints[]` of the domain, policy and decision nodes that `constrains` the behaviors, then read `ursus context DISC-PIN-UI` (text and `--json`). Got only each constrainer's `statement`; its `constraints[]` were missing without any notice, although docs/constraints.md says the constraint is borne by the node's "`statement`, `constraints[]`, and so on". Wanted: both printed. Did: folded those strings into the statements (long paragraphs, less readable).
+- **`ursus new` cannot set `constraints`** (minor). Tried: creating nodes with their constraints in one command. No `--constraint` flag. Did: patched the node JSON with a script after `new`, then `ursus fmt`.
+- **`ursus context` prints own constraints twice** (minor). The node's JSON body contains `constraints[]` and the "Effective constraints" list repeats each as `own:`. Wanted: once, to keep briefs short. Did nothing.
+- **Commit signing fails** (minor, environment not ursus). `git commit` stopped with "cannot exec '/tmp/code-sign'". Did: committed with `--no-gpg-sign` (the existing commit is unsigned too); git config unchanged.

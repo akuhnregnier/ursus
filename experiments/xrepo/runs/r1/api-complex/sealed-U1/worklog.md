@@ -1,0 +1,2 @@
+- API-MPCOPY / POL-MPCOPY: the brief does not say whether a copy should publish meal plan events (mealplan_entry_created / _deleted), which the other meal plan write routes do. Source: own assumption. Publishes none, since no node asks for notifications and the brief does not request any translation strings or event types.
+- API-MPCOPY: the required mode value `replace` as a StrEnum member name fails mypy (it shadows `str.replace`). Source: code. Kept the name and added a `type: ignore[assignment]`.

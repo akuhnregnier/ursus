@@ -1,0 +1,6 @@
+# Worklog (U1: selectSimilar)
+
+- SIM-05 / SIM (keyboard shortcut): the brief speaks of "the shortcut" and "the keyboard path" (also context menu and command palette) but gives no key binding or menu placement; nowhere in the brief or code. Assumption: they belong to a later unit (U1's title does not list them). Added no `keyTest`, context menu or palette entry; `perform` still returns `false` itself when unavailable, as asked.
+- SIM-03 ("none found"): "no element that was not selected before" does not say whether bound text counts. Own assumption, following the count rule: labels are ignored in that check too.
+- DOM-SIM-MATCH vs. SIM-01 / DEC-SIM-SELECT: "frame elements are never added", but a match grouped with a frame brings the whole group, frame included, and `getSelectionStateForElements` then drops that frame's children from the selection (also previously selected ones, against SIM-01 "what was selected stays selected"). From code (App.selection.ts). Kept the helper's behaviour, as clicking does the same; frames are only never picked as matches.
+- DEC-SIM-SELECT: a locked frame inside a matched group would make the helper drop its children before the locked filter removes the frame. From code. Edge case left as the prescribed helper behaves; not tested.

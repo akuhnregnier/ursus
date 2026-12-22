@@ -193,7 +193,7 @@ class Case:
                 code, out = s.inside(a, s.c["accept"].format(J=f"/work/out/{a}.xml", A="/work/accept"), 600, s.run / f"accept/{a}.log", [(s.dir / "accept", "/work/accept"), (s.run / "accept", "/work/out")])
                 r = {"accept_exit": code, "tests": junit(j) if j.exists() else [json.loads(l) for l in out.splitlines() if l.startswith('{"name"')]}
                 r["passed"], r["total"] = sum(t["ok"] for t in r["tests"]), len(r["tests"])
-                r["suite_exit"], o = s.inside(a, "set -x; " + s.c["suite"], 900, s.run / f"suite-{a}.log"); r["suite_tail"] = o[-1200:]
+                r["suite_exit"], o = s.inside(a, "r=0; set -x; " + "; ".join(f"{x} || r=1" for x in s.c["suite"].split("; ")) + "; exit $r", 900, s.run / f"suite-{a}.log"); r["suite_tail"] = o[-1200:]
             if a == "open":
                 U = lambda *x: sh(" ".join([str(TOOLS / "ursus/lib/ursus"), *x]), w, os.environ)
                 r["ursus_check"], r["ursus_fmt"], r["ursus_lint"] = U("check --strict -g specgraph"), U("fmt --check -g specgraph"), U("lint -g specgraph")

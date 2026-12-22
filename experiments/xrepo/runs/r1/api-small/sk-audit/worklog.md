@@ -1,0 +1,6 @@
+# Work log: ursus-audit of kitpool
+
+1. **Behavior `verification` is not runnable as written** (minor). It reads `uv run pytest ... -- the test must assert: ...`. Wanted the command and the required assertions in separate fields. Split on ` -- ` in a script and compared each assertion list with its test by reading.
+2. **`ursus context` is very repetitive** (minor). Every behavior repeats all platform constraints in full, and the decisions appear a second time under "Decisions propagated through layers". Three nodes plus the tests overflowed the tool output. Wanted an option to print ids for constraints already shown. Read the node JSON files directly for the rest.
+3. **Skill does not say what to do with non-behavior nodes in a whole-graph audit** (minor). Step 1 speaks of behaviors only, and feature/layer nodes have no `verification`, so their only possible verdict is "no runnable verification". Audited all 29 and reported the 4 containers as such.
+4. **"Weak verification" has no stated scope or method** (minor). Unclear whether a gap caught by another test, outside the node's `verification`, counts. Also no advice on proving weakness while "read-only until step 4". Judged by the node's own `verification`, noted when the full suite catches it, and ran mutations in a temporary copy inside the repo, deleted afterwards.

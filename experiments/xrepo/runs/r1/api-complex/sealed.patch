@@ -1,0 +1,760 @@
+diff --git a/mealie/lang/messages/en-US.json b/mealie/lang/messages/en-US.json
+index 546514f..6e278ee 100644
+--- a/mealie/lang/messages/en-US.json
++++ b/mealie/lang/messages/en-US.json
+@@ -138,7 +138,8 @@
+         "mealplan-entry-deleted": "Meal plan entry deleted for {date} for {entry_type}",
+         "mealplan-range-entry-created": "Meal plan entry created for {date} to {end_date} for {entry_type}",
+         "mealplan-range-entry-updated": "Meal plan entry updated for {date} to {end_date} for {entry_type}",
+-        "mealplan-range-entry-deleted": "Meal plan entry deleted for {date} to {end_date} for {entry_type}"
++        "mealplan-range-entry-deleted": "Meal plan entry deleted for {date} to {end_date} for {entry_type}",
++        "mealplan-entries-copied": "{count} meal plan entry copied for {date} to {end_date} | {count} meal plan entries copied for {date} to {end_date}"
+     },
+     "datetime": {
+         "year": "year|years",
+diff --git a/mealie/repos/repository_meals.py b/mealie/repos/repository_meals.py
+index 5d38f37..651d6d6 100644
+--- a/mealie/repos/repository_meals.py
++++ b/mealie/repos/repository_meals.py
+@@ -6,7 +6,14 @@ from sqlalchemy import or_, select
+ 
+ from mealie.core.exceptions import MealPlanEntriesChanged
+ from mealie.db.models.household import GroupMealPlan
+-from mealie.schema.meal_plan.new_meal import PlanEntryOut, PlanEntryReorderUpdate, PlanEntryType
++from mealie.schema.meal_plan.new_meal import (
++    PlanEntryCopyCreate,
++    PlanEntryCopyMode,
++    PlanEntryCopyOut,
++    PlanEntryOut,
++    PlanEntryReorderUpdate,
++    PlanEntryType,
++)
+ 
+ from .repository_generic import HouseholdRepositoryGeneric
+ 
+@@ -130,6 +137,98 @@ class RepositoryMeals(HouseholdRepositoryGeneric[PlanEntryOut, GroupMealPlan]):
+             self.session.rollback()
+             raise
+ 
++    def copy(self, data: PlanEntryCopyCreate, user_id: UUID4) -> PlanEntryCopyOut:
++        """
++        Copies the entries dated `start_date` through `end_date` so that the first day lands on `target_start_date`.
++
++        Everything is read before anything is changed, so overlapping ranges copy the plan as it was,
++        and all changes are committed together.
++        """
++        if not self.household_id:
++            raise Exception("household_id not set")
++
++        offset = data.target_start_date - data.start_date
++
++        try:
++            sources = self._entries_between(data.start_date, data.end_date)
++            targets = self._entries_between(data.target_start_date, data.target_end_date)
++
++            # day lists and week lists are separate, so both are keyed by (date, is_week)
++            next_positions: dict[tuple[date, bool], int] = {}
++            occupied: set[tuple[date, bool]] = set()
++            if data.mode is not PlanEntryCopyMode.replace:
++                for entry in targets:
++                    key = (entry.date, entry.end_date is not None)
++                    next_positions[key] = max(next_positions.get(key, 0), entry.position + 1)
++                    if data.mode is PlanEntryCopyMode.skip:
++                        occupied.add(key)
++
++            copies: list[GroupMealPlan] = []
++            for source in sources:
++                new_date: date = source.date + offset
++                key = (new_date, source.end_date is not None)
++                if key in occupied:
++                    continue
++
++                position = next_positions.get(key, 0)
++                next_positions[key] = position + 1
++                copies.append(
++                    GroupMealPlan(
++                        session=self.session,
++                        date=new_date,
++                        end_date=None if source.end_date is None else source.end_date + offset,
++                        position=position,
++                        entry_type=source.entry_type,
++                        title=source.title,
++                        text=source.text,
++                        recipe_id=source.recipe_id,
++                        recipe_scale=source.recipe_scale,
++                        group_id=self.group_id,
++                        user_id=user_id,
++                    )
++                )
++
++            if data.mode is PlanEntryCopyMode.replace:
++                for entry in targets:
++                    self.session.delete(entry)
++            for new_entry in copies:
++                self.session.add(new_entry)
++
++            self.session.flush()
++            new_ids = [new_entry.id for new_entry in copies]
++            self.session.commit()
++        except Exception:
++            self.session.rollback()
++            raise
++
++        stmt = (
++            self._query()
++            .where(GroupMealPlan.id.in_(new_ids))
++            .order_by(
++                GroupMealPlan.date,
++                GroupMealPlan.end_date.is_not(None),
++                GroupMealPlan.position,
++                GroupMealPlan.id,
++            )
++        )
++        return PlanEntryCopyOut(
++            created=[self.schema.model_validate(x) for x in self.session.scalars(stmt).all()],
++            skipped_days=sorted(day for day, is_week in occupied if not is_week),
++        )
++
++    def _entries_between(self, start_date: date, end_date: date) -> list[GroupMealPlan]:
++        """The household's day and week entries dated within the range, each list in its own order"""
++        stmt = (
++            select(GroupMealPlan)
++            .where(
++                GroupMealPlan.date >= start_date,
++                GroupMealPlan.date <= end_date,
++                GroupMealPlan.household_id == self.household_id,
++            )
++            .order_by(GroupMealPlan.date, GroupMealPlan.position, GroupMealPlan.id)
++        )
++        return list(self.session.scalars(stmt).all())
++
+     def get_today(self, tz=UTC) -> list[PlanEntryOut]:
+         if not self.household_id:
+             raise Exception("household_id not set")
+diff --git a/mealie/routes/households/controller_mealplan.py b/mealie/routes/households/controller_mealplan.py
+index 3f0b8ce..034d2e3 100644
+--- a/mealie/routes/households/controller_mealplan.py
++++ b/mealie/routes/households/controller_mealplan.py
+@@ -15,6 +15,8 @@ from mealie.routes._base.permissions import not_found
+ from mealie.schema import mapper
+ from mealie.schema.meal_plan import PlanEntryCreate, PlanEntryOut, PlanEntrySave, PlanEntryUpdate
+ from mealie.schema.meal_plan.new_meal import (
++    PlanEntryCopyCreate,
++    PlanEntryCopyOut,
+     PlanEntryPagination,
+     PlanEntryReorderUpdate,
+     PlanEntryType,
+@@ -24,6 +26,7 @@ from mealie.schema.meal_plan.plan_rules import PlanRulesDay
+ from mealie.schema.recipe.recipe import RecipeOut
+ from mealie.schema.response.pagination import OrderDirection, PaginationQuery
+ from mealie.services.event_bus_service.event_types import (
++    EventMealplanBulkData,
+     EventMealplanData,
+     EventOperation,
+     EventTypes,
+@@ -235,6 +238,38 @@ class GroupMealplanController(BaseCrudController):
+                 detail="Meal plan entries changed. Refresh and try again.",
+             ) from None
+ 
++    @router.post("/copy", response_model=PlanEntryCopyOut, status_code=201)
++    def copy(self, data: PlanEntryCopyCreate):
++        """
++        Copies the days `startDate` through `endDate` of the household's meal plan so that the first
++        day lands on `targetStartDate`.
++        """
++        try:
++            result = self.repo.copy(data, self.user.id)
++        except Exception as ex:
++            self.mixins.handle_exception(ex)
++
++        # one notification for the whole copy, rather than one per entry
++        if result.created:
++            self.publish_event(
++                event_type=EventTypes.mealplan_entry_created,
++                document_data=EventMealplanBulkData(
++                    mealplan_ids=[entry.id for entry in result.created],
++                    date=data.target_start_date,
++                    end_date=data.target_end_date,
++                ),
++                group_id=self.group_id,
++                household_id=self.household_id,
++                message=self.t(
++                    "notifications.mealplan-entries-copied",
++                    count=len(result.created),
++                    date=data.target_start_date,
++                    end_date=data.target_end_date,
++                ),
++            )
++
++        return result
++
+     @router.get("/{item_id}", response_model=PlanEntryOut)
+     def get_one(self, item_id: int):
+         return self.mixins.get_one(item_id)
+diff --git a/mealie/schema/meal_plan/__init__.py b/mealie/schema/meal_plan/__init__.py
+index cfa1360..2af28d8 100644
+--- a/mealie/schema/meal_plan/__init__.py
++++ b/mealie/schema/meal_plan/__init__.py
+@@ -1,6 +1,9 @@
+ # This file is auto-generated by gen_schema_exports.py
+ from .mealplan_ical import MealPlanICalTokenOut
+ from .new_meal import (
++    PlanEntryCopyCreate,
++    PlanEntryCopyMode,
++    PlanEntryCopyOut,
+     PlanEntryCreate,
+     PlanEntryOut,
+     PlanEntryPagination,
+@@ -13,6 +16,15 @@ from .new_meal import (
+ from .plan_rules import PlanRulesCreate, PlanRulesDay, PlanRulesOut, PlanRulesPagination, PlanRulesSave, PlanRulesType
+ 
+ __all__ = [
++    "PlanRulesCreate",
++    "PlanRulesDay",
++    "PlanRulesOut",
++    "PlanRulesPagination",
++    "PlanRulesSave",
++    "PlanRulesType",
++    "PlanEntryCopyCreate",
++    "PlanEntryCopyMode",
++    "PlanEntryCopyOut",
+     "PlanEntryCreate",
+     "PlanEntryOut",
+     "PlanEntryPagination",
+@@ -21,11 +33,5 @@ __all__ = [
+     "PlanEntryType",
+     "PlanEntryUpdate",
+     "RandomPlanEntryCreate",
+-    "PlanRulesCreate",
+-    "PlanRulesDay",
+-    "PlanRulesOut",
+-    "PlanRulesPagination",
+-    "PlanRulesSave",
+-    "PlanRulesType",
+     "MealPlanICalTokenOut",
+ ]
+diff --git a/mealie/schema/meal_plan/new_meal.py b/mealie/schema/meal_plan/new_meal.py
+index 13a0e07..65fde28 100644
+--- a/mealie/schema/meal_plan/new_meal.py
++++ b/mealie/schema/meal_plan/new_meal.py
+@@ -4,7 +4,7 @@ from enum import StrEnum
+ from typing import Annotated
+ from uuid import UUID
+ 
+-from pydantic import ConfigDict, Field, field_validator
++from pydantic import ConfigDict, Field, field_validator, model_validator
+ from pydantic_core.core_schema import ValidationInfo
+ from sqlalchemy.orm import selectinload
+ from sqlalchemy.orm.interfaces import LoaderOption
+@@ -30,6 +30,9 @@ class PlanEntryType(StrEnum):
+ WEEK_ENTRY_LENGTH = timedelta(days=6)
+ """How far `end_date` is from `date` on an entry planned for a week instead of a specific day"""
+ 
++MAX_COPY_RANGE_LENGTH = 31
++"""The most days, both ends included, that can be copied in one request"""
++
+ 
+ def validate_end_date(value: date | None, info: ValidationInfo) -> date | None:
+     """Only single-day entries (no `end_date`) and week entries are supported"""
+@@ -103,5 +106,46 @@ class PlanEntryOut(PlanEntryUpdate, MealieOutModel):
+         ]
+ 
+ 
++class PlanEntryCopyMode(StrEnum):
++    """What a copy does with entries already on the target days"""
++
++    append = "append"
++    replace = "replace"  # type: ignore[assignment]  # shadows str.replace, but the API value is fixed
++    skip = "skip"
++
++
++class PlanEntryCopyCreate(MealieModel):
++    start_date: date
++    end_date: date
++    """The last day to copy (included)"""
++    target_start_date: date
++    mode: PlanEntryCopyMode = PlanEntryCopyMode.append
++
++    @property
++    def target_end_date(self) -> date:
++        """The last day that is copied to (included)"""
++        return self.end_date + (self.target_start_date - self.start_date)
++
++    @model_validator(mode="after")
++    def validate_range(self):
++        span = (self.end_date - self.start_date).days
++        if span < 0:
++            raise ValueError("`end_date` must not be before `start_date`")
++        if span >= MAX_COPY_RANGE_LENGTH:
++            raise ValueError(f"at most {MAX_COPY_RANGE_LENGTH} days can be copied at once")
++
++        # a week entry starting on the last target day must still end on a representable date
++        if (date.max - self.target_start_date).days < span + WEEK_ENTRY_LENGTH.days:
++            raise ValueError("`target_start_date` is too late")
++
++        return self
++
++
++class PlanEntryCopyOut(MealieOutModel):
++    created: list[PlanEntryOut]
++    skipped_days: list[date]
++    """Target days that got no day entries because they already had some (mode `skip` only)"""
++
++
+ class PlanEntryPagination(PaginationBase):
+     items: list[PlanEntryOut]
+diff --git a/mealie/services/event_bus_service/event_types.py b/mealie/services/event_bus_service/event_types.py
+index 36176eb..c80c299 100644
+--- a/mealie/services/event_bus_service/event_types.py
++++ b/mealie/services/event_bus_service/event_types.py
+@@ -107,6 +107,14 @@ class EventMealplanData(EventDocumentDataBase):
+     recipe_slug: str | None = None
+ 
+ 
++class EventMealplanBulkData(EventDocumentDataBase):
++    document_type: EventDocumentType = EventDocumentType.mealplan
++    operation: EventOperation = EventOperation.create
++    mealplan_ids: list[int]
++    date: date
++    end_date: dt.date
++
++
+ class EventUserSignupData(EventDocumentDataBase):
+     document_type: EventDocumentType = EventDocumentType.user
+     operation: EventOperation = EventOperation.create
+diff --git a/tests/integration_tests/user_household_tests/test_group_mealplan_copy.py b/tests/integration_tests/user_household_tests/test_group_mealplan_copy.py
+new file mode 100644
+index 0000000..e863e29
+--- /dev/null
++++ b/tests/integration_tests/user_household_tests/test_group_mealplan_copy.py
+@@ -0,0 +1,417 @@
++from datetime import date, timedelta
++from uuid import UUID
++
++import pytest
++from fastapi.testclient import TestClient
++from sqlalchemy import event
++
++from mealie.db.models.household import GroupMealPlan
++from mealie.schema.recipe.recipe import RecipeDraft
++from mealie.services.event_bus_service.event_bus_service import EventBusService
++from mealie.services.event_bus_service.event_types import EventMealplanBulkData, EventOperation, EventTypes
++from tests.utils import api_routes
++from tests.utils.factories import random_string
++from tests.utils.fixture_schemas import TestUser
++
++# The users are shared by the whole module, so every test works in its own year to stay independent
++
++
++def day(start: date, offset: int) -> str:
++    return (start + timedelta(days=offset)).isoformat()
++
++
++def create_entry(
++    api_client: TestClient, user: TestUser, entry_date: str, title: str = "", week: bool = False, **fields
++) -> dict:
++    payload = {"date": entry_date, "entryType": "dinner", "title": title or random_string(), **fields}
++    if week:
++        payload["endDate"] = day(date.fromisoformat(entry_date), 6)
++
++    response = api_client.post(api_routes.households_mealplans, json=payload, headers=user.token)
++    assert response.status_code == 201
++    return response.json()
++
++
++def get_entries(api_client: TestClient, user: TestUser, start: str, end: str) -> list[dict]:
++    """Day and week entries in the range, ordered by date and position"""
++    response = api_client.get(
++        api_routes.households_mealplans,
++        params={"start_date": start, "end_date": end, "include_week_entries": True, "perPage": -1},
++        headers=user.token,
++    )
++    assert response.status_code == 200
++    return response.json()["items"]
++
++
++def titles_by_date(entries: list[dict]) -> dict[str, list[str]]:
++    result: dict[str, list[str]] = {}
++    for entry in entries:
++        result.setdefault(entry["date"], []).append(entry["title"])
++    return result
++
++
++def post_copy(api_client: TestClient, user: TestUser, start: str, end: str, target: str, mode: str | None = None):
++    payload = {"startDate": start, "endDate": end, "targetStartDate": target}
++    if mode:
++        payload["mode"] = mode
++
++    return api_client.post(api_routes.households_mealplans_copy, json=payload, headers=user.token)
++
++
++def copy_entries(
++    api_client: TestClient, user: TestUser, start: str, end: str, target: str, mode: str | None = None
++) -> dict:
++    response = post_copy(api_client, user, start, end, target, mode)
++    assert response.status_code == 201, response.text
++    return response.json()
++
++
++def test_copy_mealplan_contract(api_client: TestClient, unique_user: TestUser):
++    start = date(2101, 1, 10)
++    target = date(2101, 2, 10)
++    recipe = unique_user.repos.recipes.create(
++        RecipeDraft(user_id=unique_user.user_id, group_id=UUID(unique_user.group_id), name=random_string())
++    )
++    create_entry(api_client, unique_user, day(start, 1), "next day")
++    create_entry(api_client, unique_user, day(start, 0), "first", recipeId=str(recipe.id))
++    create_entry(api_client, unique_user, day(start, 0), "second")
++    create_entry(api_client, unique_user, day(start, 0), "week", week=True)
++
++    result = copy_entries(api_client, unique_user, day(start, 0), day(start, 1), day(target, 0))
++
++    assert set(result) == {"created", "skippedDays"}
++    assert result["skippedDays"] == []
++    assert [entry["title"] for entry in result["created"]] == ["first", "second", "week", "next day"]
++    assert result["created"][0]["recipe"]["id"] == str(recipe.id)
++    for entry in result["created"]:
++        response = api_client.get(api_routes.households_mealplans_item_id(entry["id"]), headers=unique_user.token)
++        assert response.status_code == 200
++        assert response.json() == entry
++
++    response = post_copy(api_client, unique_user, day(start, 0), day(start, 1), day(target, 0), "merge")
++    assert response.status_code == 422
++
++    empty = copy_entries(api_client, unique_user, day(start, 100), day(start, 101), day(target, 100))
++    assert empty == {"created": [], "skippedDays": []}
++
++
++def test_copy_mealplan_shifts_and_copies_all_fields(api_client: TestClient, user_tuple: list[TestUser]):
++    caller, housemate = user_tuple
++    start = date(2102, 3, 10)
++    end = start + timedelta(days=3)
++    recipe = caller.repos.recipes.create(
++        RecipeDraft(user_id=caller.user_id, group_id=UUID(caller.group_id), name=random_string())
++    )
++
++    sources = [
++        create_entry(
++            api_client,
++            caller,
++            day(start, 0),
++            "with recipe",
++            recipeId=str(recipe.id),
++            recipeScale=2.5,
++            entryType="lunch",
++        ),
++        create_entry(api_client, caller, day(end, 0), "with text", text="some text", entryType="side"),
++        create_entry(api_client, housemate, day(start, 1), "from a housemate"),
++    ]
++    create_entry(api_client, caller, day(start, -1), "before")
++    create_entry(api_client, caller, day(end, 1), "after")
++    before = get_entries(api_client, caller, day(start, -1), day(end, 1))
++
++    # both forwards into another month and backwards
++    for target in [date(2102, 7, 30), date(2102, 1, 5)]:
++        offset = target - start
++        created = copy_entries(api_client, caller, day(start, 0), day(end, 0), day(target, 0))["created"]
++
++        expected = sorted(sources, key=lambda entry: entry["date"])
++        assert len(created) == len(expected)
++        for copy, source in zip(created, expected, strict=True):
++            assert copy["id"] != source["id"]
++            assert copy["date"] == day(date.fromisoformat(source["date"]), offset.days)
++            assert copy["endDate"] is None
++            for field in ["entryType", "recipeId", "title", "text", "recipeScale"]:
++                assert copy[field] == source[field]
++            assert copy["userId"] == str(caller.user_id)
++            assert copy["groupId"] == str(caller.group_id)
++            assert copy["householdId"] == str(caller.household_id)
++
++    assert get_entries(api_client, caller, day(start, -1), day(end, 1)) == before
++
++
++def test_copy_mealplan_keeps_manual_order(api_client: TestClient, unique_user: TestUser):
++    start = date(2103, 1, 10)
++    target = day(start, 20)
++    breakfast = create_entry(api_client, unique_user, day(start, 0), "breakfast", entryType="breakfast")
++    dinner = create_entry(api_client, unique_user, day(start, 0), "dinner")
++    response = api_client.put(
++        api_routes.households_mealplans_reorder,
++        json=[{"date": day(start, 0), "entryIds": [dinner["id"], breakfast["id"]]}],
++        headers=unique_user.token,
++    )
++    assert response.status_code == 204
++
++    create_entry(api_client, unique_user, target, "old dessert", entryType="dessert")
++    create_entry(api_client, unique_user, target, "old lunch", entryType="lunch")
++    removed = create_entry(api_client, unique_user, target, "removed", entryType="drink")
++    create_entry(api_client, unique_user, target, "old side", entryType="side")
++    # leaves a gap in the positions
++    response = api_client.delete(api_routes.households_mealplans_item_id(removed["id"]), headers=unique_user.token)
++    assert response.status_code == 200
++    existing = get_entries(api_client, unique_user, target, target)
++
++    copy_entries(api_client, unique_user, day(start, 0), day(start, 0), target, "append")
++
++    entries = get_entries(api_client, unique_user, target, target)
++    assert entries[: len(existing)] == existing
++    assert [entry["title"] for entry in entries[len(existing) :]] == ["dinner", "breakfast"]
++    highest = max(entry["position"] for entry in existing)
++    assert [entry["position"] for entry in entries[len(existing) :]] == [highest + 1, highest + 2]
++
++
++def test_copy_mealplan_replace(api_client: TestClient, unique_user: TestUser):
++    start = date(2104, 1, 10)
++    target = date(2104, 2, 10)
++    create_entry(api_client, unique_user, day(start, 0), "source")
++    create_entry(api_client, unique_user, day(target, 0), "old 1")
++    create_entry(api_client, unique_user, day(target, 1), "old 2")
++    create_entry(api_client, unique_user, day(target, 1), "old week", week=True)
++    create_entry(api_client, unique_user, day(target, -1), "week before", week=True)
++    create_entry(api_client, unique_user, day(target, 2), "after")
++
++    result = copy_entries(api_client, unique_user, day(start, 0), day(start, 1), day(target, 0), "replace")
++
++    assert result["skippedDays"] == []
++    assert titles_by_date(get_entries(api_client, unique_user, day(target, 0), day(target, 2))) == {
++        day(target, -1): ["week before"],
++        day(target, 0): ["source"],
++        day(target, 2): ["after"],
++    }
++
++    # the target days are cleared even when there is nothing to copy
++    empty_source = day(start, 50)
++    result = copy_entries(api_client, unique_user, empty_source, empty_source, day(target, 0), "replace")
++
++    assert result == {"created": [], "skippedDays": []}
++    assert "source" not in [
++        entry["title"] for entry in get_entries(api_client, unique_user, day(target, 0), "2104-03-01")
++    ]
++
++
++def test_copy_mealplan_skip(api_client: TestClient, unique_user: TestUser):
++    start = date(2105, 1, 10)
++    target = date(2105, 2, 10)
++    create_entry(api_client, unique_user, day(start, 0), "source 1")
++    create_entry(api_client, unique_user, day(start, 1), "source 2a")
++    create_entry(api_client, unique_user, day(start, 1), "source 2b")
++    create_entry(api_client, unique_user, day(target, 0), "old 1")
++    create_entry(api_client, unique_user, day(target, 2), "old 3a")
++    create_entry(api_client, unique_user, day(target, 2), "old 3b")
++    occupied_before = [
++        entry
++        for entry in get_entries(api_client, unique_user, day(target, 0), day(target, 2))
++        if entry["title"].startswith("old")
++    ]
++
++    result = copy_entries(api_client, unique_user, day(start, 0), day(start, 2), day(target, 0), "skip")
++
++    assert result["skippedDays"] == [day(target, 0), day(target, 2)]
++    assert [entry["title"] for entry in result["created"]] == ["source 2a", "source 2b"]
++    entries = get_entries(api_client, unique_user, day(target, 0), day(target, 2))
++    assert [entry for entry in entries if entry["title"].startswith("old")] == occupied_before
++    assert titles_by_date(entries)[day(target, 1)] == ["source 2a", "source 2b"]
++
++
++def test_copy_mealplan_week_entries(api_client: TestClient, unique_user: TestUser):
++    start = date(2106, 1, 10)
++    target = date(2106, 3, 10)
++    create_entry(api_client, unique_user, day(start, -1), "week before", week=True)
++    create_entry(api_client, unique_user, day(start, 1), "last day week", week=True)
++
++    created = copy_entries(api_client, unique_user, day(start, 0), day(start, 1), day(target, 0))["created"]
++
++    assert [(entry["title"], entry["date"], entry["endDate"]) for entry in created] == [
++        ("last day week", day(target, 1), day(target, 7))
++    ]
++
++    # append: the week list is ordered separately from the day list
++    create_entry(api_client, unique_user, day(start, 1), "day entry")
++    create_entry(api_client, unique_user, day(target, 1), "old day entry")
++    create_entry(api_client, unique_user, day(target, 1), "old day entry 2")
++    created = copy_entries(api_client, unique_user, day(start, 0), day(start, 1), day(target, 0))["created"]
++    assert [(entry["title"], entry["position"]) for entry in created] == [("day entry", 2), ("last day week", 1)]
++
++    # skip: a week entry doesn't occupy the day, and a day entry doesn't occupy the week
++    week_only = date(2106, 5, 10)
++    create_entry(api_client, unique_user, day(week_only, 1), "old week", week=True)
++    result = copy_entries(api_client, unique_user, day(start, 0), day(start, 1), day(week_only, 0), "skip")
++    assert result["skippedDays"] == []
++    assert [entry["title"] for entry in result["created"]] == ["day entry"]
++
++    day_only = date(2106, 7, 10)
++    create_entry(api_client, unique_user, day(day_only, 1), "old day")
++    result = copy_entries(api_client, unique_user, day(start, 0), day(start, 1), day(day_only, 0), "skip")
++    assert result["skippedDays"] == [day(day_only, 1)]
++    assert [entry["title"] for entry in result["created"]] == ["last day week"]
++
++
++def test_copy_mealplan_range_validation(api_client: TestClient, unique_user: TestUser):
++    start = date(2107, 1, 10)
++    target = day(start, 100)
++    create_entry(api_client, unique_user, day(start, 0), "source")
++    before = get_entries(api_client, unique_user, day(start, -10), day(start, 200))
++
++    for end, target_start in [
++        (day(start, -1), target),
++        (day(start, 31), target),
++        (day(start, 0), "9999-12-31"),
++        (day(start, 1), "9999-12-25"),
++    ]:
++        response = post_copy(api_client, unique_user, day(start, 0), end, target_start, "replace")
++        assert response.status_code == 422
++
++    assert get_entries(api_client, unique_user, day(start, -10), day(start, 200)) == before
++
++    copy_entries(api_client, unique_user, day(start, 0), day(start, 0), target)
++    copy_entries(api_client, unique_user, day(start, 0), day(start, 30), target)
++    # the latest target for which a week entry would still end on a valid date
++    copy_entries(api_client, unique_user, day(start, 1), day(start, 1), "9999-12-25")
++
++
++def test_copy_mealplan_overlapping_ranges(api_client: TestClient, unique_user: TestUser):
++    def set_up(start: date) -> None:
++        for offset in range(3):
++            create_entry(api_client, unique_user, day(start, offset), f"t{offset + 1}")
++
++    def run(start: date, mode: str, target_offset: int = 1) -> tuple[dict, list[list[str]]]:
++        result = copy_entries(api_client, unique_user, day(start, 0), day(start, 2), day(start, target_offset), mode)
++        titles = titles_by_date(get_entries(api_client, unique_user, day(start, 0), day(start, 3)))
++        return result, [titles.get(day(start, offset), []) for offset in range(4)]
++
++    start = date(2108, 1, 10)
++    set_up(start)
++    assert run(start, "replace")[1] == [["t1"], ["t1"], ["t2"], ["t3"]]
++
++    start = date(2108, 3, 10)
++    set_up(start)
++    assert run(start, "append")[1] == [["t1"], ["t2", "t1"], ["t3", "t2"], ["t3"]]
++
++    start = date(2108, 5, 10)
++    set_up(start)
++    result, titles = run(start, "skip")
++    assert titles == [["t1"], ["t2"], ["t3"], ["t3"]]
++    assert result["skippedDays"] == [day(start, 1), day(start, 2)]
++
++    # onto itself
++    start = date(2108, 7, 10)
++    set_up(start)
++    assert run(start, "append", 0)[1] == [["t1", "t1"], ["t2", "t2"], ["t3", "t3"], []]
++    result, titles = run(start, "replace", 0)
++    assert len(result["created"]) == 6
++    assert titles == [["t1", "t1"], ["t2", "t2"], ["t3", "t3"], []]
++    result, _ = run(start, "skip", 0)
++    assert result["created"] == []
++    assert result["skippedDays"] == [day(start, offset) for offset in range(3)]
++
++
++def test_copy_mealplan_is_atomic(api_client: TestClient, unique_user: TestUser):
++    start = date(2109, 1, 10)
++    target = date(2109, 2, 10)
++    create_entry(api_client, unique_user, day(start, 0), "source 1")
++    create_entry(api_client, unique_user, day(start, 1), "source 2")
++    create_entry(api_client, unique_user, day(target, 0), "old 1")
++    create_entry(api_client, unique_user, day(target, 1), "old 2")
++    create_entry(api_client, unique_user, day(target, 1), "old week", week=True)
++    before = get_entries(api_client, unique_user, day(start, 0), day(target, 1))
++
++    inserts = 0
++
++    def fail_on_second_insert(*_):
++        nonlocal inserts
++        inserts += 1
++        if inserts == 2:
++            raise RuntimeError("insert failed")
++
++    event.listen(GroupMealPlan, "before_insert", fail_on_second_insert)
++    try:
++        response = post_copy(api_client, unique_user, day(start, 0), day(start, 1), day(target, 0), "replace")
++    finally:
++        event.remove(GroupMealPlan, "before_insert", fail_on_second_insert)
++
++    assert inserts == 2
++    assert response.status_code >= 400
++    assert get_entries(api_client, unique_user, day(start, 0), day(target, 1)) == before
++
++
++def test_copy_mealplan_is_household_scoped(api_client: TestClient, unique_user: TestUser, h2_user: TestUser):
++    start = date(2110, 1, 10)
++    target = date(2110, 2, 10)
++    create_entry(api_client, unique_user, day(start, 0), "mine")
++    create_entry(api_client, h2_user, day(start, 0), "theirs source")
++    create_entry(api_client, h2_user, day(start, 0), "theirs source week", week=True)
++    create_entry(api_client, h2_user, day(target, 0), "theirs target")
++    create_entry(api_client, h2_user, day(target, 0), "theirs target week", week=True)
++    theirs = get_entries(api_client, h2_user, day(start, 0), day(target, 1))
++
++    result = copy_entries(api_client, unique_user, day(start, 0), day(start, 1), day(target, 0), "replace")
++
++    assert [entry["title"] for entry in result["created"]] == ["mine"]
++    assert get_entries(api_client, h2_user, day(start, 0), day(target, 1)) == theirs
++
++
++def test_copy_mealplan_sends_one_notification(
++    api_client: TestClient, unique_user: TestUser, monkeypatch: pytest.MonkeyPatch
++):
++    start = date(2111, 1, 10)
++    target = date(2111, 2, 10)
++    create_entry(api_client, unique_user, day(start, 0), "source 1")
++    create_entry(api_client, unique_user, day(start, 1), "source 2")
++    create_entry(api_client, unique_user, day(start, 1), "source week", week=True)
++    create_entry(api_client, unique_user, day(target, 0), "old 1")
++    create_entry(api_client, unique_user, day(target, 1), "old 2")
++
++    calls: list[dict] = []
++    monkeypatch.setattr(EventBusService, "dispatch", lambda _, **kwargs: calls.append(kwargs))
++
++    # the last target day has no entries of its own
++    result = copy_entries(api_client, unique_user, day(start, 0), day(start, 2), day(target, 0), "replace")
++
++    assert len(calls) == 1
++    call = calls[0]
++    assert call["event_type"] is EventTypes.mealplan_entry_created
++    assert str(call["group_id"]) == str(unique_user.group_id)
++    assert str(call["household_id"]) == str(unique_user.household_id)
++    assert call["document_data"] == EventMealplanBulkData(
++        operation=EventOperation.create,
++        mealplan_ids=[entry["id"] for entry in result["created"]],
++        date=target,
++        end_date=target + timedelta(days=2),
++    )
++    assert call["message"] == "3 meal plan entries copied for 2111-02-10 to 2111-02-12"
++
++    # nothing to copy, even though entries are removed
++    empty_source = day(start, 50)
++    result = copy_entries(api_client, unique_user, empty_source, empty_source, day(target, 0), "replace")
++    assert result["created"] == []
++
++    # everything is skipped
++    result = copy_entries(api_client, unique_user, day(start, 0), day(start, 0), day(target, 1), "skip")
++    assert result["created"] == []
++    assert len(calls) == 1
++
++    # a failed copy
++    def fail_insert(*_):
++        raise RuntimeError("insert failed")
++
++    event.listen(GroupMealPlan, "before_insert", fail_insert)
++    try:
++        response = post_copy(api_client, unique_user, day(start, 0), day(start, 0), day(target, 20))
++    finally:
++        event.remove(GroupMealPlan, "before_insert", fail_insert)
++    assert response.status_code >= 400
++    assert len(calls) == 1
++
++    copy_entries(api_client, unique_user, day(start, 0), day(start, 0), day(target, 30))
++    assert len(calls) == 2
++    assert calls[1]["message"] == "1 meal plan entry copied for 2111-03-12 to 2111-03-12"
+diff --git a/tests/utils/api_routes/__init__.py b/tests/utils/api_routes/__init__.py
+index 1d25985..30f6e98 100644
+--- a/tests/utils/api_routes/__init__.py
++++ b/tests/utils/api_routes/__init__.py
+@@ -107,6 +107,8 @@ households_invitations_email = "/api/households/invitations/email"
+ """`/api/households/invitations/email`"""
+ households_mealplans = "/api/households/mealplans"
+ """`/api/households/mealplans`"""
++households_mealplans_copy = "/api/households/mealplans/copy"
++"""`/api/households/mealplans/copy`"""
+ households_mealplans_ical = "/api/households/mealplans/ical"
+ """`/api/households/mealplans/ical`"""
+ households_mealplans_random = "/api/households/mealplans/random"

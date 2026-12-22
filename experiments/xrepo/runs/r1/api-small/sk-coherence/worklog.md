@@ -1,0 +1,6 @@
+# Work log: ursus-coherence review of 55be98c..5432dce
+
+1. **Verification strings are not runnable as written** (minor). Behavior nodes hold `uv run pytest X -- the test must assert: ...` in one string. Wanted the command and the claimed assertions as separate fields. Did: cut each string at ` -- ` in a script.
+2. **Before/after check says nothing for a from-scratch change** (minor). Skill step 3 / minimalism.md#2 ask to revert sources to the base; at 55be98c there is no package, so every test fails at import by construction. Wanted a stated fallback. Did: did not run it, relied on mutation checks.
+3. **Verdict rule is unclear when behaviour agrees but verifications are weak** (major). Skill step 5 gives coherent/incoherent/unsure and "block only on incoherent", but not whether `weak-verification` alone makes a change incoherent. Wanted a severity rule per finding kind. Did: called it incoherent where a node claims assertions that its test does not make, and said the runtime behaviour matches.
+4. **`affected` step brings nothing for a code-only change** (minor). No node changed, so no node is required by step 2; with platform constrainers it lists nearly the whole graph. Did: ran it for a few nodes and moved on.

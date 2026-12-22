@@ -1,0 +1,1413 @@
+diff --git a/.gitignore b/.gitignore
+new file mode 100644
+index 0000000..444979f
+--- /dev/null
++++ b/.gitignore
+@@ -0,0 +1,5 @@
++__pycache__/
++.venv/
++.pytest_cache/
++.ruff_cache/
++*.db
+diff --git a/.python-version b/.python-version
+new file mode 100644
+index 0000000..24ee5b1
+--- /dev/null
++++ b/.python-version
+@@ -0,0 +1 @@
++3.13
+diff --git a/kitpool/__init__.py b/kitpool/__init__.py
+new file mode 100644
+index 0000000..39d59ca
+--- /dev/null
++++ b/kitpool/__init__.py
+@@ -0,0 +1 @@
++"""kitpool: equipment lending service."""
+diff --git a/kitpool/auth.py b/kitpool/auth.py
+new file mode 100644
+index 0000000..7d0b1b4
+--- /dev/null
++++ b/kitpool/auth.py
+@@ -0,0 +1,21 @@
++"""Staff key check for data-changing endpoints."""
++
++import hmac
++import os
++from typing import Annotated
++
++from fastapi import Header, Request
++
++from kitpool.errors import ApiError
++
++
++def require_staff_key(
++    request: Request,
++    x_staff_key: Annotated[str | None, Header()] = None,
++) -> None:
++    """Route dependency: use in `dependencies=` of every POST endpoint."""
++    # Starlette decodes headers as latin-1, so this recovers the bytes sent.
++    given = (x_staff_key or "").encode("latin-1")
++    expected = os.fsencode(request.app.state.staff_key)
++    if not hmac.compare_digest(given, expected):
++        raise ApiError("unauthorized", "A valid X-Staff-Key header is required.")
+diff --git a/kitpool/db.py b/kitpool/db.py
+new file mode 100644
+index 0000000..ac9ae6b
+--- /dev/null
++++ b/kitpool/db.py
+@@ -0,0 +1,55 @@
++"""SQLite access. Every caller gets its own connection and closes it."""
++
++import sqlite3
++from collections.abc import Iterator
++from contextlib import contextmanager
++
++SCHEMA = """
++CREATE TABLE IF NOT EXISTS equipment(
++    id INTEGER PRIMARY KEY AUTOINCREMENT,
++    name TEXT NOT NULL,
++    category TEXT NOT NULL,
++    daily_fee_cents INTEGER NOT NULL,
++    retired INTEGER NOT NULL DEFAULT 0
++);
++CREATE TABLE IF NOT EXISTS loans(
++    id INTEGER PRIMARY KEY AUTOINCREMENT,
++    equipment_id INTEGER NOT NULL REFERENCES equipment(id),
++    member_email TEXT NOT NULL,
++    start TEXT NOT NULL,
++    due TEXT NOT NULL,
++    returned_on TEXT,
++    charge_cents INTEGER
++);
++"""
++
++
++@contextmanager
++def connect(path: str) -> Iterator[sqlite3.Connection]:
++    """Open a connection in autocommit mode (5 s busy timeout) and close it."""
++    conn = sqlite3.connect(path, timeout=5.0, isolation_level=None)
++    conn.row_factory = sqlite3.Row
++    try:
++        yield conn
++    finally:
++        conn.close()
++
++
++@contextmanager
++def transaction(path: str) -> Iterator[sqlite3.Connection]:
++    """Run state checks and writes under one write lock; roll back on error."""
++    with connect(path) as conn:
++        conn.execute("BEGIN IMMEDIATE")
++        try:
++            yield conn
++            conn.execute("COMMIT")
++        except BaseException:
++            if conn.in_transaction:
++                conn.execute("ROLLBACK")
++            raise
++
++
++def create_tables(path: str) -> None:
++    """Create missing tables, leaving existing data untouched."""
++    with connect(path) as conn:
++        conn.executescript(SCHEMA)
+diff --git a/kitpool/equipment.py b/kitpool/equipment.py
+new file mode 100644
+index 0000000..db1bcb6
+--- /dev/null
++++ b/kitpool/equipment.py
+@@ -0,0 +1,97 @@
++"""Equipment endpoints."""
++
++import sqlite3
++from typing import Annotated
++
++from fastapi import APIRouter, Depends, Path, Request
++from pydantic import BaseModel, BeforeValidator, Field, StringConstraints
++
++from kitpool.auth import require_staff_key
++from kitpool.db import connect, transaction
++from kitpool.errors import ApiError
++
++MAX_ID = 2**63 - 1
++MAX_FEE_CENTS = 1_000_000_000
++
++router = APIRouter()
++
++Label = Annotated[
++    str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)
++]
++
++
++def _digits_only(value: str) -> str:
++    # Plain `int` parsing would also accept "1.0", "+1" and "1_0".
++    if not (value.isascii() and value.isdigit()):
++        raise ValueError("id must be an integer")
++    return value
++
++
++PathId = Annotated[int, Path(ge=1, le=MAX_ID), BeforeValidator(_digits_only)]
++
++
++class NewEquipment(BaseModel):
++    name: Label
++    category: Label
++    daily_fee_cents: Annotated[int, Field(strict=True, ge=0, le=MAX_FEE_CENTS)]
++
++
++class Equipment(BaseModel):
++    id: int
++    name: str
++    category: str
++    daily_fee_cents: int
++    retired: bool
++
++
++def _to_equipment(row: sqlite3.Row) -> Equipment:
++    return Equipment.model_validate(dict(row))
++
++
++def _fetch(conn: sqlite3.Connection, equipment_id: int) -> sqlite3.Row | None:
++    return conn.execute(
++        "SELECT * FROM equipment WHERE id = ?", (equipment_id,)
++    ).fetchone()
++
++
++@router.post(
++    "/equipment",
++    status_code=201,
++    dependencies=[Depends(require_staff_key)],
++)
++def add_equipment(body: NewEquipment, request: Request) -> Equipment:
++    with transaction(request.app.state.db_path) as conn:
++        row = conn.execute(
++            "INSERT INTO equipment(name, category, daily_fee_cents)"
++            " VALUES (?, ?, ?) RETURNING *",
++            (body.name, body.category, body.daily_fee_cents),
++        ).fetchall()[0]
++    return _to_equipment(row)
++
++
++@router.get("/equipment")
++def list_equipment(request: Request, category: str | None = None) -> list[Equipment]:
++    query = "SELECT * FROM equipment"
++    parameters: tuple[str, ...] = ()
++    if category is not None:
++        query += " WHERE category = ?"
++        parameters = (category,)
++    with connect(request.app.state.db_path) as conn:
++        rows = conn.execute(query + " ORDER BY id", parameters).fetchall()
++    return [_to_equipment(row) for row in rows]
++
++
++@router.post(
++    "/equipment/{id}/retire",
++    dependencies=[Depends(require_staff_key)],
++)
++def retire_equipment(
++    equipment_id: Annotated[PathId, Path(alias="id")], request: Request
++) -> Equipment:
++    with transaction(request.app.state.db_path) as conn:
++        if _fetch(conn, equipment_id) is None:
++            raise ApiError("not_found", "No such equipment.")
++        conn.execute("UPDATE equipment SET retired = 1 WHERE id = ?", (equipment_id,))
++        row = _fetch(conn, equipment_id)
++        assert row is not None
++    return _to_equipment(row)
+diff --git a/kitpool/errors.py b/kitpool/errors.py
+new file mode 100644
+index 0000000..a3782b0
+--- /dev/null
++++ b/kitpool/errors.py
+@@ -0,0 +1,63 @@
++"""One error shape for every error: {"error": {"code", "message"}}."""
++
++from fastapi import FastAPI, Request
++from fastapi.exceptions import RequestValidationError
++from fastapi.responses import JSONResponse
++from starlette.exceptions import HTTPException
++
++STATUS_BY_CODE = {
++    "unauthorized": 401,
++    "not_found": 404,
++    "invalid": 422,
++    "overlap": 409,
++    "loan_limit": 409,
++    "already_returned": 409,
++    "retired": 409,
++    "internal": 500,
++}
++
++
++class ApiError(Exception):
++    """Raise to answer a request with one of the codes in STATUS_BY_CODE."""
++
++    def __init__(self, code: str, message: str) -> None:
++        super().__init__(message)
++        self.code = code
++        self.message = message
++
++
++def _response(code: str, message: str) -> JSONResponse:
++    return JSONResponse(
++        {"error": {"code": code, "message": message}},
++        status_code=STATUS_BY_CODE[code],
++    )
++
++
++async def _api_error(request: Request, exc: ApiError) -> JSONResponse:
++    return _response(exc.code, exc.message)
++
++
++async def _validation_error(
++    request: Request, exc: RequestValidationError
++) -> JSONResponse:
++    return _response("invalid", "The request is not valid.")
++
++
++async def _http_error(request: Request, exc: HTTPException) -> JSONResponse:
++    # Raised by the framework: 400 unreadable body, 404 route, 405 method.
++    if exc.status_code == 400:
++        return _response("invalid", "The request body could not be read.")
++    if exc.status_code in (404, 405):
++        return _response("not_found", "Not found.")
++    return _response("internal", "Internal server error.")
++
++
++async def _unhandled_error(request: Request, exc: Exception) -> JSONResponse:
++    return _response("internal", "Internal server error.")
++
++
++def install_error_handlers(app: FastAPI) -> None:
++    app.exception_handler(ApiError)(_api_error)
++    app.exception_handler(RequestValidationError)(_validation_error)
++    app.exception_handler(HTTPException)(_http_error)
++    app.exception_handler(Exception)(_unhandled_error)
+diff --git a/kitpool/loans.py b/kitpool/loans.py
+new file mode 100644
+index 0000000..7503934
+--- /dev/null
++++ b/kitpool/loans.py
+@@ -0,0 +1,184 @@
++"""Loan endpoints and the rules for recording and returning a loan."""
++
++import re
++import sqlite3
++from datetime import date
++from typing import Annotated, Self
++
++from fastapi import APIRouter, Depends, Path, Request
++from pydantic import BaseModel, BeforeValidator, Field, model_validator
++
++from kitpool.auth import require_staff_key
++from kitpool.db import connect, transaction
++from kitpool.equipment import MAX_ID, PathId
++from kitpool.errors import ApiError
++from kitpool.members import Email
++
++MAX_LOAN_DAYS = 14
++MAX_OPEN_LOANS = 3
++
++router = APIRouter()
++
++
++def _parse_day(value: object) -> date:
++    # Pydantic's own date type would also accept numbers and datetime strings.
++    if not (
++        isinstance(value, str) and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value)
++    ):
++        raise ValueError("date must be a YYYY-MM-DD string")
++    return date.fromisoformat(value)
++
++
++Day = Annotated[date, BeforeValidator(_parse_day)]
++
++
++class NewLoan(BaseModel):
++    equipment_id: Annotated[int, Field(strict=True, ge=1, le=MAX_ID)]
++    member_email: Email
++    start: Day
++    due: Day
++
++    @model_validator(mode="after")
++    def _check_length(self) -> Self:
++        if not 1 <= (self.due - self.start).days <= MAX_LOAN_DAYS:
++            raise ValueError(f"a loan lasts 1 to {MAX_LOAN_DAYS} days")
++        return self
++
++
++class LoanReturn(BaseModel):
++    returned_on: Day
++
++
++class Loan(BaseModel):
++    id: int
++    equipment_id: int
++    member_email: str
++    start: date
++    due: date
++    returned_on: date | None
++    charge_cents: int | None
++
++
++def _is_taken(conn: sqlite3.Connection, loan: NewLoan) -> bool:
++    """Tell whether another loan holds the equipment at some time in [start, due).
++
++    A loan takes [start, end), where end is returned_on, or due while it is open.
++    An overdue open loan has no end. An empty range takes nothing.
++    """
++    row = conn.execute(
++        """
++        SELECT 1 FROM loans
++        WHERE equipment_id = :equipment_id
++          AND start < :due
++          AND CASE
++                WHEN returned_on IS NOT NULL
++                    THEN returned_on > start AND returned_on > :start
++                WHEN due < :today THEN 1
++                ELSE due > start AND due > :start
++              END
++        LIMIT 1
++        """,
++        {
++            "equipment_id": loan.equipment_id,
++            "start": loan.start.isoformat(),
++            "due": loan.due.isoformat(),
++            "today": date.today().isoformat(),  # noqa: DTZ011 - server's local day
++        },
++    ).fetchone()
++    return row is not None
++
++
++def _charge_cents(daily_fee_cents: int, start: date, due: date, returned: date) -> int:
++    """Price a returned loan: the full period, plus late days at 1.5 times the fee."""
++    late_fee_cents = (3 * daily_fee_cents + 1) // 2  # rounded up, per day
++    late_days = max(0, (returned - due).days)
++    return daily_fee_cents * (due - start).days + late_days * late_fee_cents
++
++
++def _open_loan_count(conn: sqlite3.Connection, member_email: str) -> int:
++    return conn.execute(
++        "SELECT COUNT(*) FROM loans WHERE member_email = ? AND returned_on IS NULL",
++        (member_email,),
++    ).fetchone()[0]
++
++
++@router.post(
++    "/loans",
++    status_code=201,
++    dependencies=[Depends(require_staff_key)],
++)
++def record_loan(body: NewLoan, request: Request) -> Loan:
++    # The order of the checks is part of the contract: the first failure wins.
++    with transaction(request.app.state.db_path) as conn:
++        item = conn.execute(
++            "SELECT retired FROM equipment WHERE id = ?", (body.equipment_id,)
++        ).fetchone()
++        if item is None:
++            raise ApiError("not_found", "No such equipment.")
++        if item["retired"]:
++            raise ApiError("retired", "This equipment is retired.")
++        if _is_taken(conn, body):
++            raise ApiError("overlap", "The equipment is taken on these dates.")
++        if _open_loan_count(conn, body.member_email) >= MAX_OPEN_LOANS:
++            raise ApiError(
++                "loan_limit", f"This member already has {MAX_OPEN_LOANS} open loans."
++            )
++        row = conn.execute(
++            "INSERT INTO loans(equipment_id, member_email, start, due)"
++            " VALUES (?, ?, ?, ?) RETURNING *",
++            (
++                body.equipment_id,
++                body.member_email,
++                body.start.isoformat(),
++                body.due.isoformat(),
++            ),
++        ).fetchall()[0]
++    return Loan.model_validate(dict(row))
++
++
++@router.post(
++    "/loans/{id}/return",
++    dependencies=[Depends(require_staff_key)],
++)
++def return_loan(
++    loan_id: Annotated[PathId, Path(alias="id")], body: LoanReturn, request: Request
++) -> Loan:
++    # The order of the checks is part of the contract: the first failure wins.
++    with transaction(request.app.state.db_path) as conn:
++        loan = conn.execute(
++            "SELECT loans.*, equipment.daily_fee_cents FROM loans"
++            " JOIN equipment ON equipment.id = loans.equipment_id"
++            " WHERE loans.id = ?",
++            (loan_id,),
++        ).fetchone()
++        if loan is None:
++            raise ApiError("not_found", "No such loan.")
++        if loan["returned_on"] is not None:
++            raise ApiError("already_returned", "This loan is already returned.")
++        start = date.fromisoformat(loan["start"])
++        if body.returned_on < start:
++            raise ApiError("invalid", "A loan cannot be returned before it starts.")
++        charge = _charge_cents(
++            loan["daily_fee_cents"],
++            start,
++            date.fromisoformat(loan["due"]),
++            body.returned_on,
++        )
++        row = conn.execute(
++            "UPDATE loans SET returned_on = ?, charge_cents = ?"
++            " WHERE id = ? RETURNING *",
++            (body.returned_on.isoformat(), charge, loan_id),
++        ).fetchall()[0]
++    return Loan.model_validate(dict(row))
++
++
++@router.get("/loans/overdue")
++def list_overdue_loans(request: Request) -> list[Loan]:
++    today = date.today()  # noqa: DTZ011 - server's local day
++    with connect(request.app.state.db_path) as conn:
++        rows = conn.execute(
++            "SELECT * FROM loans WHERE returned_on IS NULL AND due < ?"
++            " ORDER BY due, id",
++            (today.isoformat(),),
++        ).fetchall()
++    return [Loan.model_validate(dict(row)) for row in rows]
+diff --git a/kitpool/main.py b/kitpool/main.py
+new file mode 100644
+index 0000000..5c5cb3c
+--- /dev/null
++++ b/kitpool/main.py
+@@ -0,0 +1,41 @@
++"""Application object: `uvicorn kitpool.main:app`."""
++
++import os
++from collections.abc import AsyncIterator
++from contextlib import asynccontextmanager
++
++from fastapi import FastAPI
++
++from kitpool import equipment, loans, statements
++from kitpool.db import create_tables
++from kitpool.errors import install_error_handlers
++
++
++def _required_env(name: str) -> str:
++    value = os.environ.get(name)
++    if not value:
++        raise RuntimeError(f"Environment variable {name} must be set and not empty.")
++    return value
++
++
++@asynccontextmanager
++async def lifespan(app: FastAPI) -> AsyncIterator[None]:
++    app.state.db_path = _required_env("KITPOOL_DB")
++    app.state.staff_key = _required_env("KITPOOL_STAFF_KEY")
++    create_tables(app.state.db_path)
++    yield
++
++
++# No generated docs routes and no slash redirects: only the named endpoints exist.
++app = FastAPI(
++    title="kitpool",
++    lifespan=lifespan,
++    docs_url=None,
++    redoc_url=None,
++    openapi_url=None,
++    redirect_slashes=False,
++)
++install_error_handlers(app)
++app.include_router(equipment.router)
++app.include_router(loans.router)
++app.include_router(statements.router)
+diff --git a/kitpool/members.py b/kitpool/members.py
+new file mode 100644
+index 0000000..df2773b
+--- /dev/null
++++ b/kitpool/members.py
+@@ -0,0 +1,27 @@
++"""A member is an email address, ignoring capitalisation (there is no registry)."""
++
++from typing import Annotated
++
++from pydantic import AfterValidator
++
++MAX_EMAIL_LENGTH = 254
++
++
++def normalise_email(value: str) -> str:
++    """Return the form to store and compare; raise ValueError if not an email."""
++    email = value.strip().lower()
++    local, _, domain = email.partition("@")
++    if (
++        len(email) > MAX_EMAIL_LENGTH
++        or email.count("@") != 1
++        or not local
++        or not domain
++        or any(char.isspace() for char in email)
++    ):
++        raise ValueError("not an email address")
++    # A lone surrogate (from a JSON escape) cannot be stored: UnicodeEncodeError.
++    email.encode()
++    return email
++
++
++Email = Annotated[str, AfterValidator(normalise_email)]
+diff --git a/kitpool/statements.py b/kitpool/statements.py
+new file mode 100644
+index 0000000..cca8e85
+--- /dev/null
++++ b/kitpool/statements.py
+@@ -0,0 +1,39 @@
++"""Member statement: what a member has out and what they have been charged."""
++
++from fastapi import APIRouter, Request
++from pydantic import BaseModel
++from starlette.convertors import StringConvertor, register_url_convertor
++
++from kitpool.db import connect
++from kitpool.loans import Loan
++from kitpool.members import Email
++
++
++class _EmailConvertor(StringConvertor):
++    # An email may hold "/" (which `{email}` would not match, even as %2F), and
++    # surrounding line breaks are stripped (which `{email:path}` would not match).
++    regex = r"[\s\S]*"
++
++
++register_url_convertor("email", _EmailConvertor())
++
++router = APIRouter()
++
++
++class Statement(BaseModel):
++    open_loans: list[Loan]
++    total_charged_cents: int
++
++
++@router.get("/members/{email:email}/statement")
++def member_statement(email: Email, request: Request) -> Statement:
++    # One query, so that both figures describe the same moment.
++    with connect(request.app.state.db_path) as conn:
++        rows = conn.execute(
++            "SELECT * FROM loans WHERE member_email = ? ORDER BY id", (email,)
++        ).fetchall()
++    loans = [Loan.model_validate(dict(row)) for row in rows]
++    return Statement(
++        open_loans=[loan for loan in loans if loan.returned_on is None],
++        total_charged_cents=sum(loan.charge_cents or 0 for loan in loans),
++    )
+diff --git a/pyproject.toml b/pyproject.toml
+new file mode 100644
+index 0000000..2a542f8
+--- /dev/null
++++ b/pyproject.toml
+@@ -0,0 +1,18 @@
++[project]
++name = "kitpool"
++version = "0.1.0"
++description = "Equipment lending service"
++requires-python = ">=3.13"
++dependencies = [
++    "fastapi>=0.168.4",
++    "uvicorn>=0.58.0",
++]
++
++[tool.pytest.ini_options]
++pythonpath = ["."]
++
++[dependency-groups]
++dev = [
++    "httpx2>=2.18.1",
++    "pytest>=9.2.0",
++]
+diff --git a/tests/conftest.py b/tests/conftest.py
+new file mode 100644
+index 0000000..549bda9
+--- /dev/null
++++ b/tests/conftest.py
+@@ -0,0 +1,25 @@
++import pytest
++from fastapi.testclient import TestClient
++
++from kitpool.main import app
++
++STAFF_KEY = "test-staff-key"
++
++
++@pytest.fixture
++def db_path(tmp_path, monkeypatch):
++    path = tmp_path / "kitpool.db"
++    monkeypatch.setenv("KITPOOL_DB", str(path))
++    monkeypatch.setenv("KITPOOL_STAFF_KEY", STAFF_KEY)
++    return path
++
++
++@pytest.fixture
++def client(db_path):
++    with TestClient(app) as client:
++        yield client
++
++
++@pytest.fixture
++def staff():
++    return {"X-Staff-Key": STAFF_KEY}
+diff --git a/tests/test_equipment.py b/tests/test_equipment.py
+new file mode 100644
+index 0000000..caed0a1
+--- /dev/null
++++ b/tests/test_equipment.py
+@@ -0,0 +1,81 @@
++import sqlite3
++from contextlib import closing
++from datetime import date, timedelta
++
++
++def add(client, staff, name="Tent", category="camping", fee: object = 500):
++    body = {"name": name, "category": category, "daily_fee_cents": fee}
++    return client.post("/equipment", json=body, headers=staff)
++
++
++def test_add_equipment(client, staff):
++    response = add(client, staff)
++    assert response.status_code == 201
++    assert response.json() == {
++        "id": 1,
++        "name": "Tent",
++        "category": "camping",
++        "daily_fee_cents": 500,
++        "retired": False,
++    }
++    assert response.json()["retired"] is False
++    free = add(client, staff, fee=0)
++    assert free.status_code == 201
++    assert free.json()["daily_fee_cents"] == 0
++    bad_fees: tuple[object, ...] = (-1, 1.5, "5")
++    for fee in bad_fees:
++        response = add(client, staff, fee=fee)
++        assert response.status_code == 422
++        assert response.json()["error"]["code"] == "invalid"
++
++
++def test_list_and_filter_equipment(client, staff):
++    assert client.get("/equipment").json() == []
++    tent = add(client, staff, "Tent", "camping").json()
++    drill = add(client, staff, "Drill", "tools").json()
++    stove = add(client, staff, "Stove", " camping ").json()
++    tent = client.post(f"/equipment/{tent['id']}/retire", headers=staff).json()
++    assert tent["retired"] is True
++
++    response = client.get("/equipment")
++    assert response.status_code == 200
++    assert response.json() == [tent, drill, stove]
++
++    def listed(category):
++        return client.get("/equipment", params={"category": category}).json()
++
++    assert listed("camping") == [tent, stove]
++    assert listed("tools") == [drill]
++    for unknown in ("Camping", "camp", " camping", "", "boats", "' OR 1=1 --"):
++        assert listed(unknown) == []
++
++
++def test_retire_equipment(client, staff, db_path):
++    item = add(client, staff).json()
++    other = add(client, staff, "Drill", "tools").json()
++    start = date.today() + timedelta(days=1)  # noqa: DTZ011
++    with closing(sqlite3.connect(db_path)) as conn, conn:
++        conn.execute(
++            "INSERT INTO loans(equipment_id, member_email, start, due)"
++            " VALUES (?, ?, ?, ?)",
++            (
++                item["id"],
++                "member@example.com",
++                start.isoformat(),
++                (start + timedelta(days=2)).isoformat(),
++            ),
++        )
++        loans = conn.execute("SELECT * FROM loans").fetchall()
++
++    for _ in range(2):
++        response = client.post(f"/equipment/{item['id']}/retire", headers=staff)
++        assert response.status_code == 200
++        assert response.json() == {**item, "retired": True}
++
++    response = client.post("/equipment/999/retire", headers=staff)
++    assert response.status_code == 404
++    assert response.json()["error"]["code"] == "not_found"
++
++    assert client.get("/equipment").json() == [{**item, "retired": True}, other]
++    with closing(sqlite3.connect(db_path)) as conn:
++        assert conn.execute("SELECT * FROM loans").fetchall() == loans
+diff --git a/tests/test_loans.py b/tests/test_loans.py
+new file mode 100644
+index 0000000..de3fe9a
+--- /dev/null
++++ b/tests/test_loans.py
+@@ -0,0 +1,201 @@
++import sqlite3
++import time
++from concurrent.futures import ThreadPoolExecutor
++from contextlib import closing
++from datetime import date, timedelta
++
++import pytest
++
++
++def day(offset):
++    """The date `offset` days from today, as the API writes it."""
++    today = date.today()  # noqa: DTZ011 - the server's local day
++    return (today + timedelta(days=offset)).isoformat()
++
++
++def add_item(client, staff):
++    body = {"name": "Tent", "category": "camping", "daily_fee_cents": 500}
++    return client.post("/equipment", json=body, headers=staff).json()["id"]
++
++
++def lend(client, staff, item, start, due, email="member@example.com"):
++    """POST a loan whose start and due are given in days from today."""
++    body = {
++        "equipment_id": item,
++        "member_email": email,
++        "start": day(start),
++        "due": day(due),
++    }
++    return client.post("/loans", json=body, headers=staff)
++
++
++def assert_refused(response, status, code):
++    assert response.status_code == status, response.text
++    assert response.json()["error"]["code"] == code
++
++
++def stored_loans(db_path):
++    with closing(sqlite3.connect(db_path)) as conn:
++        return conn.execute("SELECT * FROM loans ORDER BY id").fetchall()
++
++
++def set_returned(db_path, loan_id, offset):
++    with closing(sqlite3.connect(db_path)) as conn, conn:
++        conn.execute(
++            "UPDATE loans SET returned_on = ? WHERE id = ?", (day(offset), loan_id)
++        )
++
++
++def test_record_loan(client, staff, db_path):
++    item = add_item(client, staff)
++    response = lend(client, staff, item, 1, 2, " Ada@Example.COM ")
++    assert response.status_code == 201
++    assert response.json() == {
++        "id": 1,
++        "equipment_id": item,
++        "member_email": "ada@example.com",
++        "start": day(1),
++        "due": day(2),
++        "returned_on": None,
++        "charge_cents": None,
++    }
++    assert stored_loans(db_path) == [
++        (1, item, "ada@example.com", day(1), day(2), None, None)
++    ]
++    assert lend(client, staff, item, 10, 24).status_code == 201  # 14 days
++    for start, due in ((30, 30), (31, 30), (30, 45)):  # 0, negative, 15 days
++        assert_refused(lend(client, staff, item, start, due), 422, "invalid")
++
++    body = {
++        "equipment_id": item,
++        "member_email": "ada@example.com",
++        "start": day(30),
++        "due": day(31),
++    }
++    for field in ("start", "due"):
++        changed = {**body, field: f"{body[field]}T00:00:00"}
++        response = client.post("/loans", json=changed, headers=staff)
++        assert_refused(response, 422, "invalid")
++    assert_refused(lend(client, staff, 999, 30, 31), 404, "not_found")
++    assert_refused(lend(client, staff, 999, 30, 45), 422, "invalid")
++    assert len(stored_loans(db_path)) == 2
++
++
++def test_overlap_rejected(client, staff, db_path):
++    item = add_item(client, staff)
++    other = add_item(client, staff)
++    assert lend(client, staff, item, 10, 15).status_code == 201
++    before = stored_loans(db_path)
++    # Partial on either side, contained, containing and identical.
++    for start, due in ((8, 11), (14, 17), (11, 13), (9, 16), (10, 15)):
++        response = lend(client, staff, item, start, due, "b@example.com")
++        assert_refused(response, 409, "overlap")
++    assert stored_loans(db_path) == before
++
++    assert lend(client, staff, item, 15, 17, "b@example.com").status_code == 201
++    assert lend(client, staff, item, 8, 10, "c@example.com").status_code == 201
++    assert lend(client, staff, other, 10, 15, "d@example.com").status_code == 201
++
++
++def test_overdue_loan_blocks_later_loans(client, staff):
++    late = add_item(client, staff)
++    assert lend(client, staff, late, -10, -5).status_code == 201
++    for start, due in ((0, 1), (1000, 1001), (-5, -3)):
++        assert_refused(lend(client, staff, late, start, due), 409, "overlap")
++    # A loan that ends by the time the late one started does not conflict.
++    assert lend(client, staff, late, -12, -10).status_code == 201
++
++    due_today = add_item(client, staff)
++    assert lend(client, staff, due_today, -3, 0).status_code == 201
++    response = lend(client, staff, due_today, 0, 1, "b@example.com")
++    assert response.status_code == 201
++
++
++def test_returned_loan_frees_from_return_date(client, staff, db_path):
++    early = add_item(client, staff)
++    loan = lend(client, staff, early, 5, 15).json()["id"]
++    set_returned(db_path, loan, 8)
++    assert_refused(lend(client, staff, early, 7, 9), 409, "overlap")
++    assert lend(client, staff, early, 8, 10).status_code == 201
++
++    late = add_item(client, staff)
++    loan = lend(client, staff, late, -10, -7).json()["id"]
++    set_returned(db_path, loan, -2)
++    assert_refused(lend(client, staff, late, -4, -1), 409, "overlap")
++    assert_refused(lend(client, staff, late, -3, 1), 409, "overlap")
++    assert lend(client, staff, late, -2, 1).status_code == 201
++
++    unused = add_item(client, staff)
++    loan = lend(client, staff, unused, 5, 10).json()["id"]
++    set_returned(db_path, loan, 5)
++    assert lend(client, staff, unused, 3, 8).status_code == 201  # spans day 5
++
++
++def test_loan_limit_ignores_email_case(client, staff, db_path):
++    items = [add_item(client, staff) for _ in range(5)]
++    # An overdue, a current and a future loan all count.
++    spellings = (
++        ("ada@example.com", -10, -5),
++        ("  ADA@Example.com", 0, 2),
++        ("Ada@EXAMPLE.COM\t\n", 20, 22),
++    )
++    for item, (email, start, due) in zip(items, spellings, strict=False):
++        response = lend(client, staff, item, start, due, email)
++        assert response.status_code == 201
++        assert response.json()["member_email"] == "ada@example.com"
++
++    before = stored_loans(db_path)
++    response = lend(client, staff, items[3], 1, 2, " aDa@example.com ")
++    assert_refused(response, 409, "loan_limit")
++    assert stored_loans(db_path) == before
++    # Overlap is checked before the limit.
++    response = lend(client, staff, items[2], 20, 22, "ada@example.com")
++    assert_refused(response, 409, "overlap")
++    assert lend(client, staff, items[3], 1, 2, "bob@example.com").status_code == 201
++
++    set_returned(db_path, 1, -1)
++    assert lend(client, staff, items[4], 1, 2, "ada@example.com").status_code == 201
++
++
++def test_retired_equipment_cannot_be_lent(client, staff, db_path):
++    item = add_item(client, staff)
++    for start, other in ((1, item), (11, add_item(client, staff)), (21, item)):
++        assert lend(client, staff, other, start, start + 2).status_code == 201
++    client.post(f"/equipment/{item}/retire", headers=staff)
++    before = stored_loans(db_path)
++    # Also over an existing loan, and with the member at the loan limit.
++    for start, due in ((1, 3), (30, 32)):
++        assert_refused(lend(client, staff, item, start, due), 409, "retired")
++    assert stored_loans(db_path) == before
++    assert before[0][1] == item
++
++
++def test_loan_checks_run_inside_write_transaction(client, staff, db_path):
++    item = add_item(client, staff)
++    with (
++        closing(sqlite3.connect(db_path, isolation_level=None)) as conn,
++        ThreadPoolExecutor(max_workers=1) as pool,
++    ):
++        conn.execute("BEGIN IMMEDIATE")
++        pending = pool.submit(lend, client, staff, item, 1, 3)
++        time.sleep(0.5)
++        assert not pending.done()
++        conn.execute(
++            "INSERT INTO loans(equipment_id, member_email, start, due)"
++            " VALUES (?, ?, ?, ?)",
++            (item, "other@example.com", day(1), day(3)),
++        )
++        conn.execute("COMMIT")
++        assert_refused(pending.result(timeout=10), 409, "overlap")
++    assert len(stored_loans(db_path)) == 1
++
++
++@pytest.mark.parametrize(
++    "email",
++    ["a@b", f"{'a' * 250}@b.c", "ÄDA+tag@Bücher.test", "straße@example.test"],
++)
++def test_email_accepted(client, staff, email):
++    item = add_item(client, staff)
++    response = lend(client, staff, item, 1, 2, f" {email} ")
++    assert response.status_code == 201
++    assert response.json()["member_email"] == email.lower()
+diff --git a/tests/test_members.py b/tests/test_members.py
+new file mode 100644
+index 0000000..f8927fa
+--- /dev/null
++++ b/tests/test_members.py
+@@ -0,0 +1,61 @@
++import pytest
++from test_loans import add_item, assert_refused, lend
++from test_returns import give_back
++
++
++def statement(client, email):
++    return client.get(f"/members/{email}/statement")
++
++
++def test_statement(client, staff):
++    def loan(start, due, email="ada@example.com"):
++        response = lend(client, staff, add_item(client, staff), start, due, email)
++        assert response.status_code == 201
++        return response.json()
++
++    # Fee 500: two days on time cost 1000; one day, one day late, costs 1250.
++    for returned, start, due in ((3, 1, 3), (3, 1, 2)):
++        done = loan(start, due)
++        assert give_back(client, staff, done["id"], returned).status_code == 200
++    other = loan(1, 2, "bob@example.com")
++    assert give_back(client, staff, other["id"], 2).status_code == 200
++    loan(1, 2, "bob@example.com")
++    current = loan(-1, 2)
++    future = loan(30, 33)
++
++    response = statement(client, "Ada@EXAMPLE.com")
++    assert response.status_code == 200
++    assert response.json() == {
++        "open_loans": [current, future],
++        "total_charged_cents": 2250,
++    }
++    assert statement(client, "nobody@example.com").json() == {
++        "open_loans": [],
++        "total_charged_cents": 0,
++    }
++    assert_refused(statement(client, "ada"), 422, "invalid")
++
++
++@pytest.mark.parametrize(
++    ("email", "in_path"),
++    [
++        ("a/b@example.com", "a/b@example.com"),
++        ("a/b@example.com", "a%2Fb@example.com"),
++        ("a?b#c%d@example.com", "a%3Fb%23c%25d@example.com"),
++        ("ada@example.com", "%20Ada@example.com%0A"),
++        ("ada@example.com", "%0Aada@example.com"),
++    ],
++)
++def test_statement_email_in_path(client, staff, email, in_path):
++    loan = lend(client, staff, add_item(client, staff), 1, 2, email).json()
++    response = statement(client, in_path)
++    assert response.status_code == 200, response.text
++    assert response.json()["open_loans"] == [loan]
++
++
++@pytest.mark.parametrize(
++    "in_path",
++    ["", "%20", "@b", "a@", "a@b@c", "a%20b@c", "a%0Ab@c", "a" * 251 + "@b.c"],
++)
++def test_statement_bad_email(client, in_path):
++    assert_refused(statement(client, in_path), 422, "invalid")
+diff --git a/tests/test_platform.py b/tests/test_platform.py
+new file mode 100644
+index 0000000..22bfb46
+--- /dev/null
++++ b/tests/test_platform.py
+@@ -0,0 +1,294 @@
++import json
++import os
++import sqlite3
++import subprocess
++import sys
++from contextlib import closing
++from pathlib import Path
++
++import pytest
++from fastapi.testclient import TestClient
++
++from kitpool.main import app
++
++VALID = {"name": "Tent", "category": "camping", "daily_fee_cents": 500}
++# Body validation precedes every state check, so these dates may be fixed.
++VALID_LOAN = {
++    "equipment_id": 1,
++    "member_email": "member@example.com",
++    "start": "2030-01-01",
++    "due": "2030-01-03",
++}
++
++
++def assert_error(response, status, code):
++    assert response.status_code == status, response.text
++    body = response.json()
++    assert set(body) == {"error"}
++    assert set(body["error"]) == {"code", "message"}
++    assert body["error"]["code"] == code
++    assert isinstance(body["error"]["message"], str) and body["error"]["message"]
++
++
++def test_startup_creates_tables_and_keeps_data(db_path, staff):
++    with TestClient(app) as client:
++        created = client.post("/equipment", json=VALID, headers=staff).json()
++    with closing(sqlite3.connect(db_path)) as conn:
++        columns = {
++            table: [row[1] for row in conn.execute(f"PRAGMA table_info({table})")]
++            for table in ("equipment", "loans")
++        }
++    assert columns == {
++        "equipment": ["id", "name", "category", "daily_fee_cents", "retired"],
++        "loans": [
++            "id",
++            "equipment_id",
++            "member_email",
++            "start",
++            "due",
++            "returned_on",
++            "charge_cents",
++        ],
++    }
++    with TestClient(app) as client:
++        assert client.get("/equipment").json() == [created]
++
++
++@pytest.mark.parametrize("name", ["KITPOOL_DB", "KITPOOL_STAFF_KEY"])
++@pytest.mark.parametrize("value", [None, ""])
++def test_startup_requires_env(db_path, monkeypatch, name, value):
++    if value is None:
++        monkeypatch.delenv(name)
++    else:
++        monkeypatch.setenv(name, value)
++    with pytest.raises(RuntimeError, match=name), TestClient(app):
++        pass
++
++
++def test_import_needs_no_env():
++    env = {k: v for k, v in os.environ.items() if not k.startswith("KITPOOL_")}
++    subprocess.run(
++        [sys.executable, "-c", "import kitpool.main"],
++        cwd=Path(__file__).parent.parent,
++        env=env,
++        check=True,
++    )
++
++
++def test_every_error_uses_envelope(db_path, staff, monkeypatch):
++    json_headers = {**staff, "Content-Type": "application/json"}
++    with TestClient(app, raise_server_exceptions=False) as client:
++        assert_error(client.post("/equipment", json=VALID), 401, "unauthorized")
++        assert_error(
++            client.post("/equipment/1/retire", headers=staff), 404, "not_found"
++        )
++        assert_error(client.post("/equipment", json={}, headers=staff), 422, "invalid")
++        for content in (b"{not json", b'{"name": "\xff"}', b"[" * 100_000):
++            assert_error(
++                client.post("/equipment", content=content, headers=json_headers),
++                422,
++                "invalid",
++            )
++        for path in ("/nope", "/equipment/", "/docs", "/openapi.json"):
++            assert_error(client.get(path), 404, "not_found")
++        assert_error(client.delete("/equipment"), 404, "not_found")
++        assert_error(client.get("/equipment/1/retire"), 404, "not_found")
++
++        def broken_connect(*args, **kwargs):
++            raise sqlite3.OperationalError("secret detail")
++
++        monkeypatch.setattr(sqlite3, "connect", broken_connect)
++        response = client.get("/equipment")
++        assert_error(response, 500, "internal")
++        assert "secret" not in response.text
++
++
++@pytest.mark.parametrize(
++    "change",
++    [
++        {"daily_fee_cents": value}
++        for value in (-1, 1_000_000_001, 10**30, 1.0, 1.5, "5", True, None)
++    ]
++    + [
++        {field: value}
++        for field in ("name", "category")
++        for value in ("", "   ", "x" * 201, 5, None, "\ud800")
++    ],
++)
++def test_strict_input_rejected(client, staff, change):
++    # ensure_ascii keeps the lone surrogate as a JSON escape.
++    response = client.post(
++        "/equipment",
++        content=json.dumps({**VALID, **change}),
++        headers={**staff, "Content-Type": "application/json"},
++    )
++    assert_error(response, 422, "invalid")
++    assert client.get("/equipment").json() == []
++
++
++@pytest.mark.parametrize("field", VALID)
++def test_missing_field_rejected(client, staff, field):
++    body = {k: v for k, v in VALID.items() if k != field}
++    assert_error(client.post("/equipment", json=body, headers=staff), 422, "invalid")
++
++
++@pytest.mark.parametrize(
++    "change",
++    [{"equipment_id": value} for value in (0, -1, 2**63, 10**30, 1.0, "1", True, None)]
++    + [
++        {"member_email": value}
++        for value in (
++            "",
++            "   ",
++            "ada",
++            "@b",
++            "a@",
++            "a@b@c",
++            "a b@c",
++            "a@b\u00a0c",
++            f"{'a' * 251}@b.c",
++            "\ud800@b",
++            5,
++            None,
++        )
++    ]
++    + [
++        {field: value}
++        for field in ("start", "due")
++        for value in (
++            "",
++            "   ",
++            0,
++            1893456000,
++            None,
++            "2030-01-02T00:00:00",
++            "2030-01-02\n",
++            " 2030-01-02",
++            "20300102",
++            "2030-1-2",
++            "2030-02-30",
++            "0000-01-01",
++            "\u0662030-01-02",
++            "\ud800",
++        )
++    ],
++)
++def test_strict_loan_input_rejected(client, staff, change):
++    client.post("/equipment", json=VALID, headers=staff)
++    response = client.post(
++        "/loans",
++        content=json.dumps({**VALID_LOAN, **change}),
++        headers={**staff, "Content-Type": "application/json"},
++    )
++    assert_error(response, 422, "invalid")
++
++
++@pytest.mark.parametrize("field", VALID_LOAN)
++def test_missing_loan_field_rejected(client, staff, field):
++    client.post("/equipment", json=VALID, headers=staff)
++    body = {k: v for k, v in VALID_LOAN.items() if k != field}
++    assert_error(client.post("/loans", json=body, headers=staff), 422, "invalid")
++
++
++@pytest.mark.parametrize(
++    "body",
++    [{}, {"returned_on": None}]
++    + [
++        {"returned_on": value}
++        for value in (
++            "",
++            "   ",
++            0,
++            1893456000,
++            "2030-01-02T00:00:00",
++            "2030-01-02\n",
++            "20300102",
++            "2030-02-30",
++            "\u0662030-01-02",
++            "\ud800",
++        )
++    ],
++)
++def test_strict_return_input_rejected(client, staff, body):
++    response = client.post(
++        "/loans/1/return",
++        content=json.dumps(body),
++        headers={**staff, "Content-Type": "application/json"},
++    )
++    assert_error(response, 422, "invalid")  # input shape wins over 404
++
++
++@pytest.mark.parametrize("loan_id", ["0", "-1", "1.0", "abc", "9223372036854775808"])
++def test_return_path_id_rejected(client, staff, loan_id):
++    body = {"returned_on": "2030-01-02"}
++    response = client.post(f"/loans/{loan_id}/return", json=body, headers=staff)
++    assert_error(response, 422, "invalid")
++
++
++@pytest.mark.parametrize(
++    "equipment_id",
++    ["0", "-1", "+1", "1.0", "1_0", "abc", "%201", "9223372036854775808", "9" * 40],
++)
++def test_path_id_rejected(client, staff, equipment_id):
++    client.post("/equipment", json=VALID, headers=staff)
++    response = client.post(f"/equipment/{equipment_id}/retire", headers=staff)
++    assert_error(response, 422, "invalid")
++    assert client.get("/equipment").json()[0]["retired"] is False
++
++
++def test_input_limits_accepted(client, staff):
++    body = {
++        "name": f"  {'x' * 200}  ",
++        "category": " c ",
++        "daily_fee_cents": 1_000_000_000,
++        "id": 99,
++        "retired": True,
++    }
++    response = client.post("/equipment", json=body, headers=staff)
++    assert response.status_code == 201
++    assert response.json() == {
++        "id": 1,
++        "name": "x" * 200,
++        "category": "c",
++        "daily_fee_cents": 1_000_000_000,
++        "retired": False,
++    }
++    response = client.post("/equipment/9223372036854775807/retire", headers=staff)
++    assert_error(response, 404, "not_found")
++
++
++def test_writes_require_staff_key(client, staff):
++    client.post("/equipment", json=VALID, headers=staff)
++    before = client.get("/equipment").json()
++    bad_headers = [
++        {},
++        {"X-Staff-Key": ""},
++        {"X-Staff-Key": "wrong"},
++        [(b"X-Staff-Key", "clé".encode())],
++    ]
++    for headers in bad_headers:
++        for path, body in (
++            ("/equipment", VALID),
++            ("/equipment", {}),  # 401 wins over body validation
++            ("/equipment/1/retire", None),
++            ("/equipment/999/retire", None),  # and over 404
++            ("/equipment/abc/retire", None),
++            ("/loans", VALID_LOAN),
++            ("/loans", {}),
++            ("/loans", {**VALID_LOAN, "equipment_id": 999}),
++            ("/loans/1/return", {"returned_on": "2030-01-02"}),
++            ("/loans/1/return", {}),
++            ("/loans/999/return", {"returned_on": "2030-01-02"}),
++            ("/loans/abc/return", None),
++        ):
++            response = client.post(path, json=body, headers=headers)
++            assert_error(response, 401, "unauthorized")
++    assert client.get("/equipment").json() == before
++
++
++def test_non_ascii_staff_key(db_path, monkeypatch):
++    monkeypatch.setenv("KITPOOL_STAFF_KEY", "clé")
++    with TestClient(app) as client:
++        headers = [(b"X-Staff-Key", "clé".encode())]
++        response = client.post("/equipment", json=VALID, headers=headers)
++    assert response.status_code == 201
+diff --git a/tests/test_returns.py b/tests/test_returns.py
+new file mode 100644
+index 0000000..6c7884c
+--- /dev/null
++++ b/tests/test_returns.py
+@@ -0,0 +1,91 @@
++from test_loans import add_item, assert_refused, day, lend, stored_loans
++
++
++def give_back(client, staff, loan_id, offset):
++    """POST a return whose date is given in days from today."""
++    return client.post(
++        f"/loans/{loan_id}/return", json={"returned_on": day(offset)}, headers=staff
++    )
++
++
++def add_priced_item(client, staff, fee):
++    body = {"name": "Tent", "category": "camping", "daily_fee_cents": fee}
++    return client.post("/equipment", json=body, headers=staff).json()["id"]
++
++
++def test_charge_rules(client, staff, db_path):
++    # Each loan runs from day 10 to day 13.
++    for returned, charge in (
++        (10, 999),  # on the start day
++        (11, 999),  # early
++        (13, 999),  # on time
++        (14, 1499),  # one day late
++        (15, 1999),  # two days late
++        (1000, 999 + 987 * 500),  # far after today
++    ):
++        item = add_priced_item(client, staff, 333)
++        email = f"m{returned}@example.com"
++        loan = lend(client, staff, item, 10, 13, email).json()
++        response = give_back(client, staff, loan["id"], returned)
++        assert response.status_code == 200
++        assert response.json() == {
++            **loan,
++            "returned_on": day(returned),
++            "charge_cents": charge,
++        }
++        assert stored_loans(db_path)[-1][5:] == (day(returned), charge)
++
++    item = add_priced_item(client, staff, 333)
++    loan_id = lend(client, staff, item, 10, 13).json()["id"]
++    for _ in range(2):
++        assert lend(client, staff, add_item(client, staff), 10, 13).status_code == 201
++    before = stored_loans(db_path)
++    assert_refused(give_back(client, staff, loan_id, 9), 422, "invalid")
++    assert_refused(give_back(client, staff, 999, 11), 404, "not_found")
++    assert stored_loans(db_path) == before
++
++    spare = add_item(client, staff)
++    assert_refused(lend(client, staff, spare, 20, 21), 409, "loan_limit")
++    assert give_back(client, staff, loan_id, 11).status_code == 200
++    assert lend(client, staff, item, 11, 13).status_code == 201
++
++
++def test_late_item_can_be_lent_after_return(client, staff):
++    item = add_item(client, staff)
++    loan_id = lend(client, staff, item, -10, -5).json()["id"]
++    assert_refused(lend(client, staff, item, 1, 3), 409, "overlap")
++    assert give_back(client, staff, loan_id, 0).status_code == 200
++    assert lend(client, staff, item, 0, 3).status_code == 201
++
++
++def test_second_return_rejected(client, staff, db_path):
++    item = add_item(client, staff)
++    loan_id = lend(client, staff, item, 10, 13).json()["id"]
++    assert give_back(client, staff, loan_id, 12).status_code == 200
++    before = stored_loans(db_path)
++    assert_refused(give_back(client, staff, loan_id, 20), 409, "already_returned")
++    # "Already returned" is checked before the date.
++    assert_refused(give_back(client, staff, loan_id, 9), 409, "already_returned")
++    assert stored_loans(db_path) == before
++
++
++def test_overdue_list(client, staff):
++    def loan(start, due):
++        item = add_item(client, staff)
++        email = f"m{item}@example.com"
++        response = lend(client, staff, item, start, due, email)
++        assert response.status_code == 201
++        return response.json()
++
++    assert client.get("/loans/overdue").json() == []
++    yesterday = loan(-5, -1)
++    loan(-5, 0)  # due today
++    loan(1, 3)  # future
++    returned = loan(-9, -4)
++    assert give_back(client, staff, returned["id"], -2).status_code == 200
++    oldest = loan(-10, -7)
++    also_yesterday = loan(-3, -1)
++
++    response = client.get("/loans/overdue")
++    assert response.status_code == 200
++    assert response.json() == [oldest, yesterday, also_yesterday]

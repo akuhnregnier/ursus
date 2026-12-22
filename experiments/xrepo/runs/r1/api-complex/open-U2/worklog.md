@@ -1,0 +1,2 @@
+## U2 (MPCOPY-09, DEC-MPCOPY-EVENT)
+- DEC-MPCOPY-EVENT: does not say what users of other locales get. From code (`mealie/pkgs/i18n/json_provider.py`): a key missing from a locale file renders as the key itself, with no en-US fallback, so until Crowdin adds it a non-en-US request sends "notifications.mealplan-entries-copied" as the message. Followed the spec and repo convention (en-US only) and changed nothing in the provider.

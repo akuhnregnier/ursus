@@ -1,0 +1,2256 @@
+diff --git a/.gitignore b/.gitignore
+new file mode 100644
+index 0000000..95cc84e
+--- /dev/null
++++ b/.gitignore
+@@ -0,0 +1,6 @@
++.venv/
++__pycache__/
++*.pyc
++.pytest_cache/
++.ruff_cache/
++*.db
+diff --git a/.python-version b/.python-version
+new file mode 100644
+index 0000000..24ee5b1
+--- /dev/null
++++ b/.python-version
+@@ -0,0 +1 @@
++3.13
+diff --git a/kitpool/__init__.py b/kitpool/__init__.py
+new file mode 100644
+index 0000000..e69de29
+diff --git a/kitpool/auth.py b/kitpool/auth.py
+new file mode 100644
+index 0000000..d75230c
+--- /dev/null
++++ b/kitpool/auth.py
+@@ -0,0 +1,18 @@
++"""Writes need the staff key; reads are open (POL-AUTH)."""
++
++import hmac
++
++from fastapi import Request
++
++from kitpool.errors import ApiError
++
++
++def require_staff_key(request: Request) -> None:
++    given = request.headers.get("X-Staff-Key")
++    # Starlette decodes headers as latin-1, so this gives back the bytes sent.
++    # The configured key is compared as the UTF-8 bytes a client would send.
++    if given is None or not hmac.compare_digest(
++        given.encode("latin-1"),
++        request.app.state.staff_key.encode("utf-8", "surrogateescape"),
++    ):
++        raise ApiError("unauthorized", "A valid X-Staff-Key header is required.")
+diff --git a/kitpool/db.py b/kitpool/db.py
+new file mode 100644
+index 0000000..b7d7a6d
+--- /dev/null
++++ b/kitpool/db.py
+@@ -0,0 +1,55 @@
++"""SQLite access: one connection per request, writes serialised (DEC-STORAGE)."""
++
++import sqlite3
++from collections.abc import Iterator
++from contextlib import contextmanager
++
++SCHEMA = """
++CREATE TABLE IF NOT EXISTS equipment(
++    id INTEGER PRIMARY KEY AUTOINCREMENT,
++    name TEXT NOT NULL,
++    category TEXT NOT NULL,
++    daily_fee_cents INTEGER NOT NULL,
++    retired INTEGER NOT NULL DEFAULT 0
++);
++CREATE TABLE IF NOT EXISTS loans(
++    id INTEGER PRIMARY KEY AUTOINCREMENT,
++    equipment_id INTEGER NOT NULL REFERENCES equipment(id),
++    member_email TEXT NOT NULL,
++    start TEXT NOT NULL,
++    due TEXT NOT NULL,
++    returned_on TEXT,
++    charge_cents INTEGER
++);
++"""
++
++
++@contextmanager
++def connect(path: str) -> Iterator[sqlite3.Connection]:
++    """A connection in autocommit mode, closed on exit."""
++    conn = sqlite3.connect(path, isolation_level=None, timeout=5.0)
++    try:
++        conn.row_factory = sqlite3.Row
++        conn.execute("PRAGMA foreign_keys = ON")
++        yield conn
++    finally:
++        conn.close()
++
++
++@contextmanager
++def write_transaction(path: str) -> Iterator[sqlite3.Connection]:
++    """Run state checks and writes under the write lock; any exception rolls back."""
++    with connect(path) as conn:
++        conn.execute("BEGIN IMMEDIATE")
++        try:
++            yield conn
++            conn.execute("COMMIT")
++        except BaseException:
++            if conn.in_transaction:
++                conn.execute("ROLLBACK")
++            raise
++
++
++def create_tables(path: str) -> None:
++    with connect(path) as conn:
++        conn.executescript(SCHEMA)
+diff --git a/kitpool/equipment.py b/kitpool/equipment.py
+new file mode 100644
+index 0000000..63a5128
+--- /dev/null
++++ b/kitpool/equipment.py
+@@ -0,0 +1,65 @@
++"""Equipment endpoints (EQUIP-01..03)."""
++
++import sqlite3
++
++from fastapi import APIRouter, Depends, Request
++from pydantic import BaseModel, Field
++
++from kitpool.auth import require_staff_key
++from kitpool.db import connect, write_transaction
++from kitpool.errors import ApiError
++from kitpool.inputs import Label, PathId
++
++router = APIRouter()
++
++
++class NewEquipment(BaseModel):
++    name: Label
++    category: Label
++    daily_fee_cents: int = Field(strict=True, ge=0, le=1_000_000_000)
++
++
++def _equipment(row: sqlite3.Row) -> dict:
++    return {
++        "id": row["id"],
++        "name": row["name"],
++        "category": row["category"],
++        "daily_fee_cents": row["daily_fee_cents"],
++        "retired": bool(row["retired"]),
++    }
++
++
++@router.post("/equipment", status_code=201, dependencies=[Depends(require_staff_key)])
++def add_equipment(body: NewEquipment, request: Request) -> dict:
++    with write_transaction(request.app.state.db_path) as conn:
++        # fetchall: the statement must be finished before COMMIT.
++        rows = conn.execute(
++            "INSERT INTO equipment(name, category, daily_fee_cents)"
++            " VALUES (?, ?, ?) RETURNING *",
++            (body.name, body.category, body.daily_fee_cents),
++        ).fetchall()
++    return _equipment(rows[0])
++
++
++@router.get("/equipment")
++def list_equipment(request: Request, category: str | None = None) -> list[dict]:
++    query = "SELECT * FROM equipment"
++    params: tuple[str, ...] = ()
++    if category is not None:
++        query += " WHERE category = ?"
++        params = (category,)
++    with connect(request.app.state.db_path) as conn:
++        rows = conn.execute(query + " ORDER BY id", params).fetchall()
++    return [_equipment(row) for row in rows]
++
++
++@router.post("/equipment/{id}/retire", dependencies=[Depends(require_staff_key)])
++def retire_equipment(id: PathId, request: Request) -> dict:
++    with write_transaction(request.app.state.db_path) as conn:
++        # fetchall: the statement must be finished before COMMIT.
++        rows = conn.execute(
++            "UPDATE equipment SET retired = 1 WHERE id = ? RETURNING *", (id,)
++        ).fetchall()
++        if not rows:
++            raise ApiError("not_found", "No equipment with that id.")
++    return _equipment(rows[0])
+diff --git a/kitpool/errors.py b/kitpool/errors.py
+new file mode 100644
+index 0000000..45d945f
+--- /dev/null
++++ b/kitpool/errors.py
+@@ -0,0 +1,65 @@
++"""The one error shape of the service (POL-ERRORS)."""
++
++from fastapi import FastAPI, Request
++from fastapi.exceptions import RequestValidationError
++from fastapi.responses import JSONResponse
++from starlette.exceptions import HTTPException
++
++STATUS = {
++    "unauthorized": 401,
++    "not_found": 404,
++    "invalid": 422,
++    "overlap": 409,
++    "loan_limit": 409,
++    "already_returned": 409,
++    "retired": 409,
++    "internal": 500,
++}
++
++# Errors raised by FastAPI/Starlette themselves: their status -> our code.
++FRAMEWORK_CODES = {
++    400: ("invalid", "The request body could not be read."),
++    404: ("not_found", "No such resource."),
++    405: ("not_found", "No such resource."),
++}
++
++
++class ApiError(Exception):
++    def __init__(self, code: str, message: str) -> None:
++        super().__init__(message)
++        self.code = code
++        self.message = message
++
++
++def error_response(code: str, message: str) -> JSONResponse:
++    return JSONResponse(
++        {"error": {"code": code, "message": message}}, status_code=STATUS[code]
++    )
++
++
++async def _api_error(request: Request, exc: ApiError) -> JSONResponse:
++    return error_response(exc.code, exc.message)
++
++
++async def _validation_error(
++    request: Request, exc: RequestValidationError
++) -> JSONResponse:
++    return error_response("invalid", "The request is not valid.")
++
++
++async def _http_error(request: Request, exc: HTTPException) -> JSONResponse:
++    code, message = FRAMEWORK_CODES.get(
++        exc.status_code, ("internal", "Internal server error.")
++    )
++    return error_response(code, message)
++
++
++async def _unhandled_error(request: Request, exc: Exception) -> JSONResponse:
++    return error_response("internal", "Internal server error.")
++
++
++def install_error_handlers(app: FastAPI) -> None:
++    app.add_exception_handler(ApiError, _api_error)
++    app.add_exception_handler(RequestValidationError, _validation_error)
++    app.add_exception_handler(HTTPException, _http_error)
++    app.add_exception_handler(Exception, _unhandled_error)
+diff --git a/kitpool/inputs.py b/kitpool/inputs.py
+new file mode 100644
+index 0000000..7d128c1
+--- /dev/null
++++ b/kitpool/inputs.py
+@@ -0,0 +1,62 @@
++"""Shared input types (DEC-INPUT)."""
++
++import re
++from datetime import date
++from typing import Annotated
++
++from fastapi import Path
++from pydantic import AfterValidator, PlainValidator, StringConstraints
++
++MAX_ID = 2**63 - 1
++
++
++def _id_in_range(value: str) -> int:
++    number = int(value)
++    if not 1 <= number <= MAX_ID:
++        raise ValueError("id out of range")
++    return number
++
++
++# Taken as text: pydantic's lax int would also accept "1.0", "+1" and "1_0".
++PathId = Annotated[
++    str,
++    Path(pattern=r"^[0-9]+$", max_length=19),
++    AfterValidator(_id_in_range),
++]
++
++Label = Annotated[
++    str,
++    StringConstraints(strict=True, strip_whitespace=True, min_length=1, max_length=200),
++]
++
++
++def _calendar_day(value: object) -> date:
++    if not isinstance(value, str) or not re.fullmatch(
++        r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value
++    ):
++        raise ValueError("date must be a YYYY-MM-DD string")
++    return date.fromisoformat(value)  # ValueError for a day that does not exist
++
++
++IsoDate = Annotated[date, PlainValidator(_calendar_day)]
++
++
++def _member_email(value: str) -> str:
++    """The normalised address that identifies a member (DOM-MEMBER)."""
++    email = value.strip().lower()
++    email.encode()  # a lone surrogate cannot be stored: UnicodeEncodeError
++    local, _, domain = email.partition("@")
++    if (
++        len(email) > 254
++        or any(char.isspace() for char in email)
++        or email.count("@") != 1
++        or not local
++        or not domain
++    ):
++        raise ValueError("not an email address")
++    return email
++
++
++MemberEmail = Annotated[
++    str, StringConstraints(strict=True), AfterValidator(_member_email)
++]
+diff --git a/kitpool/loans.py b/kitpool/loans.py
+new file mode 100644
+index 0000000..d3c00c8
+--- /dev/null
++++ b/kitpool/loans.py
+@@ -0,0 +1,157 @@
++"""Loan endpoints (LOAN-01..10)."""
++
++import sqlite3
++from datetime import date
++from typing import Self
++
++from fastapi import APIRouter, Depends, Request
++from pydantic import BaseModel, Field, model_validator
++
++from kitpool.auth import require_staff_key
++from kitpool.db import connect, write_transaction
++from kitpool.errors import ApiError
++from kitpool.inputs import MAX_ID, IsoDate, MemberEmail, PathId
++
++MAX_LOAN_DAYS = 14
++MAX_OPEN_LOANS = 3
++
++router = APIRouter()
++
++
++class NewLoan(BaseModel):
++    equipment_id: int = Field(strict=True, ge=1, le=MAX_ID)
++    member_email: MemberEmail
++    start: IsoDate
++    due: IsoDate
++
++    @model_validator(mode="after")
++    def _check_length(self) -> Self:
++        if not 1 <= (self.due - self.start).days <= MAX_LOAN_DAYS:
++            raise ValueError(f"a loan lasts 1 to {MAX_LOAN_DAYS} days")
++        return self
++
++
++class Return(BaseModel):
++    returned_on: IsoDate
++
++
++def _charge_cents(daily_fee: int, start: date, due: date, returned_on: date) -> int:
++    """What a returned loan costs (DOM-CHARGE)."""
++    late_days = max(0, (returned_on - due).days)
++    late_fee = (3 * daily_fee + 1) // 2  # 1.5 times, rounded up to a whole cent
++    return daily_fee * (due - start).days + late_days * late_fee
++
++
++def _is_taken(
++    conn: sqlite3.Connection, equipment_id: int, start: date, due: date
++) -> bool:
++    """Whether [start, due) conflicts with a loan of the item (DOM-OCCUPANCY).
++
++    A NULL end means no end: an overdue item is still out.
++    """
++    row = conn.execute(
++        """
++        WITH taken AS (
++            SELECT start,
++                   CASE
++                       WHEN returned_on IS NOT NULL THEN returned_on
++                       WHEN due >= :today THEN due
++                   END AS until
++            FROM loans
++            WHERE equipment_id = :equipment_id
++        )
++        SELECT 1 FROM taken
++        WHERE (until IS NULL OR (until > start AND :start < until))
++          AND start < :due
++        LIMIT 1
++        """,
++        {
++            "equipment_id": equipment_id,
++            "today": date.today().isoformat(),
++            "start": start.isoformat(),
++            "due": due.isoformat(),
++        },
++    ).fetchone()
++    return row is not None
++
++
++def _open_loans(conn: sqlite3.Connection, member_email: str) -> int:
++    return conn.execute(
++        "SELECT COUNT(*) FROM loans WHERE member_email = ? AND returned_on IS NULL",
++        (member_email,),
++    ).fetchone()[0]
++
++
++@router.post("/loans", status_code=201, dependencies=[Depends(require_staff_key)])
++def record_loan(body: NewLoan, request: Request) -> dict:
++    # The order of the checks is part of the behaviour (LOAN-01).
++    with write_transaction(request.app.state.db_path) as conn:
++        item = conn.execute(
++            "SELECT retired FROM equipment WHERE id = ?", (body.equipment_id,)
++        ).fetchone()
++        if item is None:
++            raise ApiError("not_found", "No equipment with that id.")
++        if item["retired"]:
++            raise ApiError("retired", "That equipment is retired.")
++        if _is_taken(conn, body.equipment_id, body.start, body.due):
++            raise ApiError("overlap", "That equipment is taken on those dates.")
++        if _open_loans(conn, body.member_email) >= MAX_OPEN_LOANS:
++            raise ApiError(
++                "loan_limit", f"That member already has {MAX_OPEN_LOANS} open loans."
++            )
++        # fetchall: the statement must be finished before COMMIT.
++        rows = conn.execute(
++            "INSERT INTO loans(equipment_id, member_email, start, due)"
++            " VALUES (?, ?, ?, ?) RETURNING *",
++            (
++                body.equipment_id,
++                body.member_email,
++                body.start.isoformat(),
++                body.due.isoformat(),
++            ),
++        ).fetchall()
++    # The columns of the table are exactly the fields of a loan object (DEC-API).
++    return dict(rows[0])
++
++
++@router.post("/loans/{id}/return", dependencies=[Depends(require_staff_key)])
++def return_loan(id: PathId, body: Return, request: Request) -> dict:
++    # The order of the checks is part of the behaviour (LOAN-05).
++    with write_transaction(request.app.state.db_path) as conn:
++        loan = conn.execute(
++            "SELECT loans.*, equipment.daily_fee_cents FROM loans"
++            " JOIN equipment ON equipment.id = loans.equipment_id"
++            " WHERE loans.id = ?",
++            (id,),
++        ).fetchone()
++        if loan is None:
++            raise ApiError("not_found", "No loan with that id.")
++        if loan["returned_on"] is not None:
++            raise ApiError("already_returned", "That loan has already been returned.")
++        start = date.fromisoformat(loan["start"])
++        if body.returned_on < start:
++            raise ApiError("invalid", "returned_on is before the loan's start.")
++        charge = _charge_cents(
++            loan["daily_fee_cents"],
++            start,
++            date.fromisoformat(loan["due"]),
++            body.returned_on,
++        )
++        # fetchall: the statement must be finished before COMMIT.
++        rows = conn.execute(
++            "UPDATE loans SET returned_on = ?, charge_cents = ?"
++            " WHERE id = ? RETURNING *",
++            (body.returned_on.isoformat(), charge, id),
++        ).fetchall()
++    return dict(rows[0])
++
++
++@router.get("/loans/overdue")
++def list_overdue_loans(request: Request) -> list[dict]:
++    with connect(request.app.state.db_path) as conn:
++        rows = conn.execute(
++            "SELECT * FROM loans WHERE returned_on IS NULL AND due < ?"
++            " ORDER BY due, id",
++            (date.today().isoformat(),),
++        ).fetchall()
++    return [dict(row) for row in rows]
+diff --git a/kitpool/main.py b/kitpool/main.py
+new file mode 100644
+index 0000000..1b10dfd
+--- /dev/null
++++ b/kitpool/main.py
+@@ -0,0 +1,41 @@
++"""The Kitpool application: kitpool.main:app."""
++
++import os
++from collections.abc import AsyncIterator
++from contextlib import asynccontextmanager
++
++from fastapi import FastAPI
++
++from kitpool import equipment, loans, members
++from kitpool.db import create_tables
++from kitpool.errors import install_error_handlers
++
++
++def _required_env(name: str) -> str:
++    value = os.environ.get(name)
++    if not value:
++        raise RuntimeError(f"environment variable {name} must be set and not empty")
++    return value
++
++
++@asynccontextmanager
++async def lifespan(app: FastAPI) -> AsyncIterator[None]:
++    app.state.db_path = _required_env("KITPOOL_DB")
++    app.state.staff_key = _required_env("KITPOOL_STAFF_KEY")
++    create_tables(app.state.db_path)
++    yield
++
++
++# No generated docs pages and no slash redirects: only the specified endpoints exist.
++app = FastAPI(
++    title="Kitpool",
++    lifespan=lifespan,
++    docs_url=None,
++    redoc_url=None,
++    openapi_url=None,
++    redirect_slashes=False,
++)
++install_error_handlers(app)
++app.include_router(equipment.router)
++app.include_router(loans.router)
++app.include_router(members.router)
+diff --git a/kitpool/members.py b/kitpool/members.py
+new file mode 100644
+index 0000000..7aaf6c8
+--- /dev/null
++++ b/kitpool/members.py
+@@ -0,0 +1,43 @@
++"""Member endpoints (MEM-01)."""
++
++from fastapi import APIRouter, Request
++from starlette.convertors import Convertor, register_url_convertor
++
++from kitpool.db import connect
++from kitpool.inputs import MemberEmail
++
++router = APIRouter()
++
++
++class _AnyText(Convertor[str]):
++    """Any characters: an address may hold "/", and is stripped of newlines.
++
++    Starlette's own `str` stops at "/" and its `path` stops at a newline.
++    """
++
++    regex = r"[\s\S]*"
++
++    def convert(self, value: str) -> str:
++        return value
++
++    def to_string(self, value: str) -> str:
++        return value
++
++
++register_url_convertor("anytext", _AnyText())
++
++
++@router.get("/members/{email:anytext}/statement")
++def member_statement(email: MemberEmail, request: Request) -> dict:
++    # One query, so both figures describe the same moment.
++    with connect(request.app.state.db_path) as conn:
++        rows = conn.execute(
++            "SELECT * FROM loans WHERE member_email = ? ORDER BY id", (email,)
++        ).fetchall()
++    return {
++        "open_loans": [dict(row) for row in rows if row["returned_on"] is None],
++        # Summed here: SQLite's SUM fails beyond 64 bits.
++        "total_charged_cents": sum(
++            row["charge_cents"] for row in rows if row["returned_on"] is not None
++        ),
++    }
+diff --git a/pyproject.toml b/pyproject.toml
+new file mode 100644
+index 0000000..356ff58
+--- /dev/null
++++ b/pyproject.toml
+@@ -0,0 +1,17 @@
++[project]
++name = "kitpool"
++version = "0.1.0"
++requires-python = ">=3.13"
++dependencies = [
++    "fastapi>=0.168.4",
++    "uvicorn>=0.58.0",
++]
++
++[tool.pytest.ini_options]
++pythonpath = ["."]
++
++[dependency-groups]
++dev = [
++    "httpx2>=2.18.1",
++    "pytest>=9.2.0",
++]
+diff --git a/specgraph/graph.json b/specgraph/graph.json
+new file mode 100644
+index 0000000..5b1696a
+--- /dev/null
++++ b/specgraph/graph.json
+@@ -0,0 +1,150 @@
++{
++  "specgraphVersion": "1.0.0",
++  "nodes": [
++    {
++      "id": "PLATFORM",
++      "path": "nodes/layers/PLATFORM.json",
++      "expectedType": "layer"
++    },
++    {
++      "id": "EQUIP",
++      "path": "nodes/features/EQUIP.json",
++      "expectedType": "feature"
++    },
++    {
++      "id": "LOANS",
++      "path": "nodes/features/LOANS.json",
++      "expectedType": "feature"
++    },
++    {
++      "id": "MEMBERS",
++      "path": "nodes/features/MEMBERS.json",
++      "expectedType": "feature"
++    },
++    {
++      "id": "DEC-STACK",
++      "path": "nodes/decisions/DEC-STACK.json",
++      "expectedType": "decision"
++    },
++    {
++      "id": "FND-SCAFFOLD",
++      "path": "nodes/foundations/FND-SCAFFOLD.json",
++      "expectedType": "foundation"
++    },
++    {
++      "id": "DATA-SCHEMA",
++      "path": "nodes/data_models/DATA-SCHEMA.json",
++      "expectedType": "data_model"
++    },
++    {
++      "id": "DEC-STORAGE",
++      "path": "nodes/decisions/DEC-STORAGE.json",
++      "expectedType": "decision"
++    },
++    {
++      "id": "DEC-API",
++      "path": "nodes/decisions/DEC-API.json",
++      "expectedType": "decision"
++    },
++    {
++      "id": "DEC-INPUT",
++      "path": "nodes/decisions/DEC-INPUT.json",
++      "expectedType": "decision"
++    },
++    {
++      "id": "POL-ERRORS",
++      "path": "nodes/policies/POL-ERRORS.json",
++      "expectedType": "policy"
++    },
++    {
++      "id": "POL-AUTH",
++      "path": "nodes/policies/POL-AUTH.json",
++      "expectedType": "policy"
++    },
++    {
++      "id": "DOM-MEMBER",
++      "path": "nodes/domains/DOM-MEMBER.json",
++      "expectedType": "domain"
++    },
++    {
++      "id": "DOM-OCCUPANCY",
++      "path": "nodes/domains/DOM-OCCUPANCY.json",
++      "expectedType": "domain"
++    },
++    {
++      "id": "DOM-CHARGE",
++      "path": "nodes/domains/DOM-CHARGE.json",
++      "expectedType": "domain"
++    },
++    {
++      "id": "EQUIP-01",
++      "path": "nodes/behaviors/EQUIP-01.json",
++      "expectedType": "behavior"
++    },
++    {
++      "id": "EQUIP-02",
++      "path": "nodes/behaviors/EQUIP-02.json",
++      "expectedType": "behavior"
++    },
++    {
++      "id": "EQUIP-03",
++      "path": "nodes/behaviors/EQUIP-03.json",
++      "expectedType": "behavior"
++    },
++    {
++      "id": "LOAN-01",
++      "path": "nodes/behaviors/LOAN-01.json",
++      "expectedType": "behavior"
++    },
++    {
++      "id": "LOAN-02",
++      "path": "nodes/behaviors/LOAN-02.json",
++      "expectedType": "behavior"
++    },
++    {
++      "id": "LOAN-09",
++      "path": "nodes/behaviors/LOAN-09.json",
++      "expectedType": "behavior"
++    },
++    {
++      "id": "LOAN-10",
++      "path": "nodes/behaviors/LOAN-10.json",
++      "expectedType": "behavior"
++    },
++    {
++      "id": "LOAN-03",
++      "path": "nodes/behaviors/LOAN-03.json",
++      "expectedType": "behavior"
++    },
++    {
++      "id": "LOAN-04",
++      "path": "nodes/behaviors/LOAN-04.json",
++      "expectedType": "behavior"
++    },
++    {
++      "id": "LOAN-08",
++      "path": "nodes/behaviors/LOAN-08.json",
++      "expectedType": "behavior"
++    },
++    {
++      "id": "LOAN-05",
++      "path": "nodes/behaviors/LOAN-05.json",
++      "expectedType": "behavior"
++    },
++    {
++      "id": "LOAN-06",
++      "path": "nodes/behaviors/LOAN-06.json",
++      "expectedType": "behavior"
++    },
++    {
++      "id": "LOAN-07",
++      "path": "nodes/behaviors/LOAN-07.json",
++      "expectedType": "behavior"
++    },
++    {
++      "id": "MEM-01",
++      "path": "nodes/behaviors/MEM-01.json",
++      "expectedType": "behavior"
++    }
++  ]
++}
+diff --git a/specgraph/nodes/behaviors/EQUIP-01.json b/specgraph/nodes/behaviors/EQUIP-01.json
+new file mode 100644
+index 0000000..750bb62
+--- /dev/null
++++ b/specgraph/nodes/behaviors/EQUIP-01.json
+@@ -0,0 +1,8 @@
++{
++  "$schema": "https://ursus.invalid/schemas/node.schema.json",
++  "id": "EQUIP-01",
++  "type": "behavior",
++  "title": "Add equipment",
++  "expectation": "When staff send POST /equipment {name, category, daily_fee_cents}, a new non-retired item is stored and returned with 201 and its id.",
++  "verification": "uv run pytest tests/test_equipment.py::test_add_equipment -- the test must assert: 201 with the exact equipment object; fee 0 accepted; fee -1, 1.5 and \"5\" answer 422 invalid."
++}
+diff --git a/specgraph/nodes/behaviors/EQUIP-02.json b/specgraph/nodes/behaviors/EQUIP-02.json
+new file mode 100644
+index 0000000..db8c240
+--- /dev/null
++++ b/specgraph/nodes/behaviors/EQUIP-02.json
+@@ -0,0 +1,17 @@
++{
++  "$schema": "https://ursus.invalid/schemas/node.schema.json",
++  "id": "EQUIP-02",
++  "type": "behavior",
++  "title": "List equipment",
++  "expectation": "When anyone sends GET /equipment, all equipment is returned as an array, narrowed to one category when the query parameter category is given.",
++  "verification": "uv run pytest tests/test_equipment.py::test_list_and_filter_equipment -- the test must assert: without key: all items including retired ones (retired true) ordered by id; ?category= returns only exact matches; unknown category returns [].",
++  "constraints": [
++    "Retired equipment is listed too (decided by the spec author: history stays visible; the retired flag tells them apart)",
++    "The category filter is an exact, case-sensitive match against the stored (stripped) value"
++  ],
++  "links": {
++    "depends_on": [
++      "EQUIP-01"
++    ]
++  }
++}
+diff --git a/specgraph/nodes/behaviors/EQUIP-03.json b/specgraph/nodes/behaviors/EQUIP-03.json
+new file mode 100644
+index 0000000..b26d96d
+--- /dev/null
++++ b/specgraph/nodes/behaviors/EQUIP-03.json
+@@ -0,0 +1,18 @@
++{
++  "$schema": "https://ursus.invalid/schemas/node.schema.json",
++  "id": "EQUIP-03",
++  "type": "behavior",
++  "title": "Retire equipment",
++  "expectation": "When staff send POST /equipment/{id}/retire, that item is marked retired and returned with 200; nothing is deleted.",
++  "verification": "uv run pytest tests/test_equipment.py::test_retire_equipment -- the test must assert: 200 with retired true; a second retire also 200; unknown id 404 not_found; item still listed.",
++  "constraints": [
++    "Retiring twice is not an error (decided by the spec author)",
++    "An item with an open loan can be retired; that loan stays and can still be returned",
++    "No request body is needed"
++  ],
++  "links": {
++    "depends_on": [
++      "EQUIP-01"
++    ]
++  }
++}
+diff --git a/specgraph/nodes/behaviors/LOAN-01.json b/specgraph/nodes/behaviors/LOAN-01.json
+new file mode 100644
+index 0000000..a7f7df2
+--- /dev/null
++++ b/specgraph/nodes/behaviors/LOAN-01.json
+@@ -0,0 +1,17 @@
++{
++  "$schema": "https://ursus.invalid/schemas/node.schema.json",
++  "id": "LOAN-01",
++  "type": "behavior",
++  "title": "Record a loan",
++  "expectation": "When staff send POST /loans {equipment_id, member_email, start, due} and no rule forbids it, an open loan is stored and returned with 201.",
++  "verification": "uv run pytest tests/test_loans.py::test_record_loan -- the test must assert: 201 with the exact loan object, lowercased email, null returned_on and charge_cents; 1 and 14 days accepted; 0, negative and 15 days answer 422 invalid; datetime string as date 422; unknown equipment_id 404.",
++  "constraints": [
++    "(due - start).days must be 1..14, else 422 invalid",
++    "Checks in this order, first failure wins: staff key (401), input including loan length (422 invalid), equipment exists (404 not_found), retired (409 retired), overlap (409 overlap), loan limit (409 loan_limit)"
++  ],
++  "links": {
++    "depends_on": [
++      "EQUIP-01"
++    ]
++  }
++}
+diff --git a/specgraph/nodes/behaviors/LOAN-02.json b/specgraph/nodes/behaviors/LOAN-02.json
+new file mode 100644
+index 0000000..c56c0ac
+--- /dev/null
++++ b/specgraph/nodes/behaviors/LOAN-02.json
+@@ -0,0 +1,16 @@
++{
++  "$schema": "https://ursus.invalid/schemas/node.schema.json",
++  "id": "LOAN-02",
++  "type": "behavior",
++  "title": "Refuse an overlapping loan",
++  "expectation": "When staff record a loan whose dates conflict with another loan of the same equipment, the request answers 409 overlap and nothing is stored.",
++  "verification": "uv run pytest tests/test_loans.py::test_overlap_rejected -- the test must assert: partial, contained and containing ranges answer 409 overlap; a loan starting on the other's due date and one ending on its start date get 201; the same dates on other equipment get 201.",
++  "links": {
++    "implements": [
++      "DOM-OCCUPANCY"
++    ],
++    "depends_on": [
++      "LOAN-01"
++    ]
++  }
++}
+diff --git a/specgraph/nodes/behaviors/LOAN-03.json b/specgraph/nodes/behaviors/LOAN-03.json
+new file mode 100644
+index 0000000..dbb803c
+--- /dev/null
++++ b/specgraph/nodes/behaviors/LOAN-03.json
+@@ -0,0 +1,19 @@
++{
++  "$schema": "https://ursus.invalid/schemas/node.schema.json",
++  "id": "LOAN-03",
++  "type": "behavior",
++  "title": "Limit a member to three open loans",
++  "expectation": "When staff record a loan for a member who already has three loans without returned_on, the request answers 409 loan_limit and nothing is stored.",
++  "verification": "uv run pytest tests/test_loans.py::test_loan_limit_ignores_email_case -- the test must assert: three loans with differently capitalised and space-padded email succeed, the fourth answers 409 loan_limit; another member succeeds; after returned_on is set directly in the database on one, a new loan succeeds.",
++  "constraints": [
++    "All open loans count, including future-dated and overdue ones"
++  ],
++  "links": {
++    "implements": [
++      "DOM-MEMBER"
++    ],
++    "depends_on": [
++      "LOAN-01"
++    ]
++  }
++}
+diff --git a/specgraph/nodes/behaviors/LOAN-04.json b/specgraph/nodes/behaviors/LOAN-04.json
+new file mode 100644
+index 0000000..c355789
+--- /dev/null
++++ b/specgraph/nodes/behaviors/LOAN-04.json
+@@ -0,0 +1,14 @@
++{
++  "$schema": "https://ursus.invalid/schemas/node.schema.json",
++  "id": "LOAN-04",
++  "type": "behavior",
++  "title": "Refuse to lend retired equipment",
++  "expectation": "When staff record a loan for retired equipment, the request answers 409 retired and nothing is stored.",
++  "verification": "uv run pytest tests/test_loans.py::test_retired_equipment_cannot_be_lent -- the test must assert: 409 retired even when the dates also overlap an existing loan; the earlier loan row is still in the database.",
++  "links": {
++    "depends_on": [
++      "LOAN-01",
++      "EQUIP-03"
++    ]
++  }
++}
+diff --git a/specgraph/nodes/behaviors/LOAN-05.json b/specgraph/nodes/behaviors/LOAN-05.json
+new file mode 100644
+index 0000000..190d480
+--- /dev/null
++++ b/specgraph/nodes/behaviors/LOAN-05.json
+@@ -0,0 +1,21 @@
++{
++  "$schema": "https://ursus.invalid/schemas/node.schema.json",
++  "id": "LOAN-05",
++  "type": "behavior",
++  "title": "Return a loan",
++  "expectation": "When staff send POST /loans/{id}/return {returned_on} for an open loan, returned_on and charge_cents are stored and the loan object is returned with 200.",
++  "verification": "uv run pytest tests/test_returns.py::test_charge_rules -- the test must assert: 200 loan object; early and on-time returns cost fee*(due-start); late return with an odd fee matches DOM-CHARGE (fee 333, 3 days, 2 late = 1999); returned_on before start 422 invalid; unknown id 404; the item can then be lent from returned_on and the member's loan limit slot is free.",
++  "constraints": [
++    "returned_on earlier than start answers 422 invalid; any later date is accepted, including one after today (decided by the spec author: the request gives no upper limit)",
++    "Checks in this order: staff key, input shape (422), loan exists (404), already returned (409), returned_on before start (422)",
++    "Read, check and update happen in the one write transaction of DEC-STORAGE"
++  ],
++  "links": {
++    "implements": [
++      "DOM-CHARGE"
++    ],
++    "depends_on": [
++      "LOAN-01"
++    ]
++  }
++}
+diff --git a/specgraph/nodes/behaviors/LOAN-06.json b/specgraph/nodes/behaviors/LOAN-06.json
+new file mode 100644
+index 0000000..b9c99a7
+--- /dev/null
++++ b/specgraph/nodes/behaviors/LOAN-06.json
+@@ -0,0 +1,13 @@
++{
++  "$schema": "https://ursus.invalid/schemas/node.schema.json",
++  "id": "LOAN-06",
++  "type": "behavior",
++  "title": "Refuse a second return",
++  "expectation": "When staff return a loan that already has returned_on, the request answers 409 already_returned and the stored date and charge stay unchanged.",
++  "verification": "uv run pytest tests/test_returns.py::test_second_return_rejected -- the test must assert: second return with a different date answers 409 already_returned; the loan row's returned_on and charge_cents in the database are unchanged.",
++  "links": {
++    "depends_on": [
++      "LOAN-05"
++    ]
++  }
++}
+diff --git a/specgraph/nodes/behaviors/LOAN-07.json b/specgraph/nodes/behaviors/LOAN-07.json
+new file mode 100644
+index 0000000..8e500b0
+--- /dev/null
++++ b/specgraph/nodes/behaviors/LOAN-07.json
+@@ -0,0 +1,18 @@
++{
++  "$schema": "https://ursus.invalid/schemas/node.schema.json",
++  "id": "LOAN-07",
++  "type": "behavior",
++  "title": "List overdue loans",
++  "expectation": "When anyone sends GET /loans/overdue, the open loans whose due date is before today are returned as an array of loan objects.",
++  "verification": "uv run pytest tests/test_returns.py::test_overdue_list -- the test must assert: without key: includes an open loan due yesterday; excludes one due today, a future one and a returned late one; ordered by due then id.",
++  "constraints": [
++    "Path GET /loans/overdue and its shape are decided by the spec author; the request only says staff want to see what is overdue",
++    "Ordered by due ascending, then id (longest overdue first)",
++    "No query parameters"
++  ],
++  "links": {
++    "depends_on": [
++      "LOAN-01"
++    ]
++  }
++}
+diff --git a/specgraph/nodes/behaviors/LOAN-08.json b/specgraph/nodes/behaviors/LOAN-08.json
+new file mode 100644
+index 0000000..63251a9
+--- /dev/null
++++ b/specgraph/nodes/behaviors/LOAN-08.json
+@@ -0,0 +1,13 @@
++{
++  "$schema": "https://ursus.invalid/schemas/node.schema.json",
++  "id": "LOAN-08",
++  "type": "behavior",
++  "title": "Keep the rules under simultaneous requests",
++  "expectation": "When another writer commits a conflicting loan while POST /loans is waiting for the database, the request sees it and answers 409 overlap.",
++  "verification": "uv run pytest tests/test_loans.py::test_loan_checks_run_inside_write_transaction -- the test must assert: a separate sqlite3 connection runs BEGIN IMMEDIATE, the POST is started in a thread, after about 0.5 s the connection inserts a conflicting loan and commits, and the POST result is 409 overlap (an implementation that checks before locking answers 201).",
++  "links": {
++    "depends_on": [
++      "LOAN-02"
++    ]
++  }
++}
+diff --git a/specgraph/nodes/behaviors/LOAN-09.json b/specgraph/nodes/behaviors/LOAN-09.json
+new file mode 100644
+index 0000000..9809c08
+--- /dev/null
++++ b/specgraph/nodes/behaviors/LOAN-09.json
+@@ -0,0 +1,16 @@
++{
++  "$schema": "https://ursus.invalid/schemas/node.schema.json",
++  "id": "LOAN-09",
++  "type": "behavior",
++  "title": "Block an item that is overdue",
++  "expectation": "When an open loan is past its due date and staff record another loan of that item ending after the old start, it answers 409 overlap.",
++  "verification": "uv run pytest tests/test_loans.py::test_overdue_loan_blocks_later_loans -- the test must assert: with an open loan due before today, a new loan starting today or far in the future answers 409 overlap; an open loan due today does not block one starting today.",
++  "links": {
++    "implements": [
++      "DOM-OCCUPANCY"
++    ],
++    "depends_on": [
++      "LOAN-02"
++    ]
++  }
++}
+diff --git a/specgraph/nodes/behaviors/LOAN-10.json b/specgraph/nodes/behaviors/LOAN-10.json
+new file mode 100644
+index 0000000..df09dd2
+--- /dev/null
++++ b/specgraph/nodes/behaviors/LOAN-10.json
+@@ -0,0 +1,16 @@
++{
++  "$schema": "https://ursus.invalid/schemas/node.schema.json",
++  "id": "LOAN-10",
++  "type": "behavior",
++  "title": "Free equipment from the return date",
++  "expectation": "When a loan has been returned and staff record a new loan of that item starting on or after returned_on, the old loan does not cause an overlap.",
++  "verification": "uv run pytest tests/test_loans.py::test_returned_loan_frees_from_return_date -- the test must assert: with returned_on set directly in the database: after early return a loan from returned_on is 201 and one starting before it is 409; after late return the days before returned_on still conflict; a loan returned on its start date blocks nothing, also for a new range that spans that date.",
++  "links": {
++    "implements": [
++      "DOM-OCCUPANCY"
++    ],
++    "depends_on": [
++      "LOAN-02"
++    ]
++  }
++}
+diff --git a/specgraph/nodes/behaviors/MEM-01.json b/specgraph/nodes/behaviors/MEM-01.json
+new file mode 100644
+index 0000000..6dcd49f
+--- /dev/null
++++ b/specgraph/nodes/behaviors/MEM-01.json
+@@ -0,0 +1,17 @@
++{
++  "$schema": "https://ursus.invalid/schemas/node.schema.json",
++  "id": "MEM-01",
++  "type": "behavior",
++  "title": "Member statement",
++  "expectation": "When anyone sends GET /members/{email}/statement, it returns 200 {open_loans, total_charged_cents} for that member.",
++  "verification": "uv run pytest tests/test_members.py::test_statement -- the test must assert: without key and with differently capitalised email: open_loans holds only that member's loans without returned_on (including future ones), total is the sum of charge_cents of their returned loans; unknown member gives {\"open_loans\": [], \"total_charged_cents\": 0}; a path value without @ answers 422 invalid.",
++  "constraints": [
++    "The response has exactly those two keys; open_loans holds loan objects ordered by id",
++    "An unknown but well-formed email is not an error (there is no member registry)"
++  ],
++  "links": {
++    "depends_on": [
++      "LOAN-05"
++    ]
++  }
++}
+diff --git a/specgraph/nodes/data_models/DATA-SCHEMA.json b/specgraph/nodes/data_models/DATA-SCHEMA.json
+new file mode 100644
+index 0000000..28ba4f6
+--- /dev/null
++++ b/specgraph/nodes/data_models/DATA-SCHEMA.json
+@@ -0,0 +1,15 @@
++{
++  "$schema": "https://ursus.invalid/schemas/node.schema.json",
++  "id": "DATA-SCHEMA",
++  "type": "data_model",
++  "title": "SQLite tables",
++  "statement": "Table equipment(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, category TEXT NOT NULL, daily_fee_cents INTEGER NOT NULL, retired INTEGER NOT NULL DEFAULT 0). Table loans(id INTEGER PRIMARY KEY AUTOINCREMENT, equipment_id INTEGER NOT NULL REFERENCES equipment(id), member_email TEXT NOT NULL, start TEXT NOT NULL, due TEXT NOT NULL, returned_on TEXT, charge_cents INTEGER). Dates are stored as YYYY-MM-DD text. returned_on and charge_cents are NULL while the loan is open. Rows are never deleted. Tests may rely on these names to arrange state directly.",
++  "verification": [
++    "uv run pytest tests/test_platform.py::test_startup_creates_tables_and_keeps_data"
++  ],
++  "links": {
++    "constrains": [
++      "PLATFORM"
++    ]
++  }
++}
+diff --git a/specgraph/nodes/decisions/DEC-API.json b/specgraph/nodes/decisions/DEC-API.json
+new file mode 100644
+index 0000000..4476ea8
+--- /dev/null
++++ b/specgraph/nodes/decisions/DEC-API.json
+@@ -0,0 +1,19 @@
++{
++  "$schema": "https://ursus.invalid/schemas/node.schema.json",
++  "id": "DEC-API",
++  "type": "decision",
++  "title": "HTTP and JSON conventions",
++  "statement": "JSON in and out. Creation (POST /equipment, POST /loans) answers 201 with the whole object; every other success answers 200. Lists are bare JSON arrays ordered by id ascending unless a node says otherwise. An equipment object is exactly {id, name, category, daily_fee_cents, retired} (retired boolean). A loan object is exactly {id, equipment_id, member_email, start, due, returned_on, charge_cents}, with returned_on and charge_cents null while open. Unknown fields in a request body are ignored. No endpoints beyond those the behaviors name (no update, delete, pagination or single-object GET).",
++  "category": "interface",
++  "verification": [
++    "uv run pytest tests/test_equipment.py::test_add_equipment"
++  ],
++  "metadata": {
++    "rationale": "The request names the endpoints and a few fields; fixing the exact shapes lets units built by different agents agree."
++  },
++  "links": {
++    "constrains": [
++      "PLATFORM"
++    ]
++  }
++}
+diff --git a/specgraph/nodes/decisions/DEC-INPUT.json b/specgraph/nodes/decisions/DEC-INPUT.json
+new file mode 100644
+index 0000000..ffaff13
+--- /dev/null
++++ b/specgraph/nodes/decisions/DEC-INPUT.json
+@@ -0,0 +1,19 @@
++{
++  "$schema": "https://ursus.invalid/schemas/node.schema.json",
++  "id": "DEC-INPUT",
++  "type": "decision",
++  "title": "Strict input validation",
++  "statement": "Anything outside these rules answers 422 `invalid`. Integers in bodies are JSON integers only (pydantic strict: true, \"5\", 1.0 are rejected). daily_fee_cents is 0..1000000000. equipment_id is 1..9223372036854775807; a path {id} must be an integer in that same range. name and category are strings, stripped of surrounding whitespace, 1..200 characters after stripping. Dates are strings matching ^\\d{4}-\\d{2}-\\d{2}$ that name a real calendar day; pydantic's default date type is NOT enough (it accepts 0 and \"2030-01-01T00:00:00\"), and Field(strict=True) on a date rejects strings in FastAPI, so take a str and parse it. All body fields named by a behavior are required and non-null. tests/test_platform.py::test_strict_input_rejected covers the inputs of the endpoints that exist, including over-range integers and blank strings; whoever adds an input extends it.",
++  "category": "pattern",
++  "verification": [
++    "uv run pytest tests/test_platform.py::test_strict_input_rejected"
++  ],
++  "metadata": {
++    "rationale": "Lax coercion would silently accept wrong data; the upper bounds keep values and charges inside SQLite's 64-bit integers instead of failing with a server error."
++  },
++  "links": {
++    "constrains": [
++      "PLATFORM"
++    ]
++  }
++}
+diff --git a/specgraph/nodes/decisions/DEC-STACK.json b/specgraph/nodes/decisions/DEC-STACK.json
+new file mode 100644
+index 0000000..71d5ace
+--- /dev/null
++++ b/specgraph/nodes/decisions/DEC-STACK.json
+@@ -0,0 +1,19 @@
++{
++  "$schema": "https://ursus.invalid/schemas/node.schema.json",
++  "id": "DEC-STACK",
++  "type": "decision",
++  "title": "Stack and project layout",
++  "statement": "Python 3.13, FastAPI, dependencies managed with uv (pyproject.toml and committed uv.lock), stdlib sqlite3 with no ORM, data in one SQLite file. Flat layout: package directory kitpool/ at the repository root, app object kitpool.main:app, tests in tests/. Runtime dependencies: fastapi, uvicorn. Dev dependencies: pytest, plus the HTTP client that the installed Starlette TestClient asks for (httpx2 or httpx).",
++  "category": "stack",
++  "verification": [
++    "uv run python -c \"from kitpool.main import app; print(app.title)\""
++  ],
++  "metadata": {
++    "rationale": "Request fixes FastAPI, uv and SQLite; flat layout and sqlite3 are choices made by the spec author to keep the service small."
++  },
++  "links": {
++    "constrains": [
++      "PLATFORM"
++    ]
++  }
++}
+diff --git a/specgraph/nodes/decisions/DEC-STORAGE.json b/specgraph/nodes/decisions/DEC-STORAGE.json
+new file mode 100644
+index 0000000..f9a7287
+--- /dev/null
++++ b/specgraph/nodes/decisions/DEC-STORAGE.json
+@@ -0,0 +1,19 @@
++{
++  "$schema": "https://ursus.invalid/schemas/node.schema.json",
++  "id": "DEC-STORAGE",
++  "type": "decision",
++  "title": "Writes are serialised by SQLite write transactions",
++  "statement": "Each request opens its own sqlite3 connection (inside the endpoint function or a context manager it calls, so it is used on one thread) and closes it. Every data-changing request runs all its state checks (existence, retired, overlap, loan limit, already returned) and its write inside one transaction started with BEGIN IMMEDIATE (connection with isolation_level=None), with the default 5 s busy timeout or longer. A rejected request writes nothing.",
++  "category": "architecture",
++  "verification": [
++    "uv run pytest tests/test_loans.py::test_loan_checks_run_inside_write_transaction"
++  ],
++  "metadata": {
++    "rationale": "Check-then-insert outside a write lock lets two simultaneous requests lend the same item twice or exceed the loan limit. An in-process lock was rejected because it does not hold across several server processes."
++  },
++  "links": {
++    "constrains": [
++      "PLATFORM"
++    ]
++  }
++}
+diff --git a/specgraph/nodes/domains/DOM-CHARGE.json b/specgraph/nodes/domains/DOM-CHARGE.json
+new file mode 100644
+index 0000000..b2dca4e
+--- /dev/null
++++ b/specgraph/nodes/domains/DOM-CHARGE.json
+@@ -0,0 +1,19 @@
++{
++  "$schema": "https://ursus.invalid/schemas/node.schema.json",
++  "id": "DOM-CHARGE",
++  "type": "domain",
++  "title": "What a returned loan costs",
++  "statement": "charge_cents = daily_fee_cents * (due - start).days + late_days * ((3 * daily_fee_cents + 1) // 2), with late_days = max(0, (returned_on - due).days). Early return costs the full start-to-due amount, even when returned_on equals start. The late rate is 1.5 times the fee rounded up to a whole cent for each late day (round per day, then multiply). Integer arithmetic only. The charge is computed at return and stored; open loans have no charge.",
++  "verification": [
++    "uv run pytest tests/test_returns.py::test_charge_rules"
++  ],
++  "metadata": {
++    "notes": "Example: fee 333, 3-day loan returned 2 days late: 999 + 2*500 = 1999 (rounding the total late amount would give 1998)."
++  },
++  "links": {
++    "constrains": [
++      "LOAN-05",
++      "MEM-01"
++    ]
++  }
++}
+diff --git a/specgraph/nodes/domains/DOM-MEMBER.json b/specgraph/nodes/domains/DOM-MEMBER.json
+new file mode 100644
+index 0000000..f12e0f0
+--- /dev/null
++++ b/specgraph/nodes/domains/DOM-MEMBER.json
+@@ -0,0 +1,20 @@
++{
++  "$schema": "https://ursus.invalid/schemas/node.schema.json",
++  "id": "DOM-MEMBER",
++  "type": "domain",
++  "title": "A member is an email address, ignoring capitalisation",
++  "statement": "There is no member registry: a member is identified by email. Normalise by stripping surrounding whitespace and str.lower() (not casefold, which would merge distinct addresses); store, compare and return the normalised form. Valid means: at most 254 characters, no whitespace inside, exactly one @ with text on both sides; otherwise 422 invalid. Do not use pydantic EmailStr (extra dependency, rejects test domains). The same normalisation applies to emails in bodies and in URL paths.",
++  "verification": [
++    "uv run pytest tests/test_loans.py::test_loan_limit_ignores_email_case"
++  ],
++  "metadata": {
++    "rationale": "Decided by the spec author: deliberately loose validation, since staff type addresses by hand and the service sends no mail."
++  },
++  "links": {
++    "constrains": [
++      "LOAN-01",
++      "LOAN-03",
++      "MEM-01"
++    ]
++  }
++}
+diff --git a/specgraph/nodes/domains/DOM-OCCUPANCY.json b/specgraph/nodes/domains/DOM-OCCUPANCY.json
+new file mode 100644
+index 0000000..8301fb7
+--- /dev/null
++++ b/specgraph/nodes/domains/DOM-OCCUPANCY.json
+@@ -0,0 +1,30 @@
++{
++  "$schema": "https://ursus.invalid/schemas/node.schema.json",
++  "id": "DOM-OCCUPANCY",
++  "type": "domain",
++  "title": "When a piece of equipment is taken",
++  "statement": "'today' is the server's local date.today(). Each loan takes its equipment for a half-open range [start, end): the day `end` itself is free. end = returned_on for a returned loan; for an open loan, end = due, except that an overdue open loan (due < today) has no end, because the item is still physically out. A range with end <= start (returned the day it started) takes nothing and must be excluded explicitly. A new loan [start, due) conflicts if for some loan of the same equipment with a non-empty range: new.start < end AND that.start < new.due. Loans may be recorded with past or future start dates.",
++  "verification": [
++    "uv run pytest tests/test_loans.py::test_overlap_rejected",
++    "uv run pytest tests/test_loans.py::test_overdue_loan_blocks_later_loans",
++    "uv run pytest tests/test_loans.py::test_returned_loan_frees_from_return_date"
++  ],
++  "metadata": {
++    "rationale": "Decided by the spec author: 'never out twice at once' includes an item that is late and not yet back, so it cannot be lent or reserved from its start onwards until returned.",
++    "rejected_alternatives": [
++      {
++        "title": "Overdue loan ends at due date",
++        "reason": "Would let staff record a loan of an item that somebody else still physically holds."
++      }
++    ]
++  },
++  "links": {
++    "constrains": [
++      "LOAN-01",
++      "LOAN-02",
++      "LOAN-09",
++      "LOAN-10",
++      "LOAN-08"
++    ]
++  }
++}
+diff --git a/specgraph/nodes/features/EQUIP.json b/specgraph/nodes/features/EQUIP.json
+new file mode 100644
+index 0000000..0ab5ab2
+--- /dev/null
++++ b/specgraph/nodes/features/EQUIP.json
+@@ -0,0 +1,17 @@
++{
++  "$schema": "https://ursus.invalid/schemas/node.schema.json",
++  "id": "EQUIP",
++  "type": "feature",
++  "title": "Equipment",
++  "description": "Staff keep the list of lendable equipment; anyone can read it.",
++  "links": {
++    "contains": [
++      "EQUIP-01",
++      "EQUIP-02",
++      "EQUIP-03"
++    ],
++    "depends_on": [
++      "PLATFORM"
++    ]
++  }
++}
+diff --git a/specgraph/nodes/features/LOANS.json b/specgraph/nodes/features/LOANS.json
+new file mode 100644
+index 0000000..a2de236
+--- /dev/null
++++ b/specgraph/nodes/features/LOANS.json
+@@ -0,0 +1,24 @@
++{
++  "$schema": "https://ursus.invalid/schemas/node.schema.json",
++  "id": "LOANS",
++  "type": "feature",
++  "title": "Loans",
++  "description": "Lending, returning, charging and overdue equipment.",
++  "links": {
++    "contains": [
++      "LOAN-01",
++      "LOAN-02",
++      "LOAN-09",
++      "LOAN-10",
++      "LOAN-03",
++      "LOAN-04",
++      "LOAN-08",
++      "LOAN-05",
++      "LOAN-06",
++      "LOAN-07"
++    ],
++    "depends_on": [
++      "PLATFORM"
++    ]
++  }
++}
+diff --git a/specgraph/nodes/features/MEMBERS.json b/specgraph/nodes/features/MEMBERS.json
+new file mode 100644
+index 0000000..b2705e1
+--- /dev/null
++++ b/specgraph/nodes/features/MEMBERS.json
+@@ -0,0 +1,15 @@
++{
++  "$schema": "https://ursus.invalid/schemas/node.schema.json",
++  "id": "MEMBERS",
++  "type": "feature",
++  "title": "Members",
++  "description": "What a member has out and has been charged.",
++  "links": {
++    "contains": [
++      "MEM-01"
++    ],
++    "depends_on": [
++      "PLATFORM"
++    ]
++  }
++}
+diff --git a/specgraph/nodes/foundations/FND-SCAFFOLD.json b/specgraph/nodes/foundations/FND-SCAFFOLD.json
+new file mode 100644
+index 0000000..aa50d13
+--- /dev/null
++++ b/specgraph/nodes/foundations/FND-SCAFFOLD.json
+@@ -0,0 +1,19 @@
++{
++  "$schema": "https://ursus.invalid/schemas/node.schema.json",
++  "id": "FND-SCAFFOLD",
++  "type": "foundation",
++  "title": "Project scaffold, startup configuration and test setup",
++  "statement": "pyproject.toml (requires-python >=3.13; [tool.pytest.ini_options] pythonpath = [\".\"]) and the kitpool package exist. KITPOOL_DB and KITPOOL_STAFF_KEY are read in the app's lifespan startup, never at import time: importing kitpool.main works with neither set, and startup raises if either is missing or empty. Startup creates the tables of DATA-SCHEMA if absent and keeps existing data. Tests (tests/conftest.py) set both variables with monkeypatch to a temporary file and a test key, then use TestClient inside a `with` block so the lifespan runs. Because a late open loan blocks its item (DOM-OCCUPANCY), tests that are not about lateness must use dates relative to date.today(), in the future, never fixed calendar dates.",
++  "verification": [
++    "uv run pytest tests/test_platform.py::test_startup_creates_tables_and_keeps_data",
++    "uv run pytest tests/test_platform.py::test_startup_requires_env"
++  ],
++  "links": {
++    "depends_on": [
++      "DEC-STACK"
++    ],
++    "constrains": [
++      "PLATFORM"
++    ]
++  }
++}
+diff --git a/specgraph/nodes/layers/PLATFORM.json b/specgraph/nodes/layers/PLATFORM.json
+new file mode 100644
+index 0000000..b7e0e5d
+--- /dev/null
++++ b/specgraph/nodes/layers/PLATFORM.json
+@@ -0,0 +1,22 @@
++{
++  "$schema": "https://ursus.invalid/schemas/node.schema.json",
++  "id": "PLATFORM",
++  "type": "layer",
++  "title": "Platform: stack, storage, HTTP conventions",
++  "description": "What every Kitpool endpoint shares.",
++  "links": {
++    "contains": [
++      "DEC-STACK",
++      "FND-SCAFFOLD",
++      "DATA-SCHEMA",
++      "DEC-STORAGE",
++      "DEC-API",
++      "DEC-INPUT",
++      "POL-ERRORS",
++      "POL-AUTH"
++    ],
++    "depends_on": [
++      "FND-SCAFFOLD"
++    ]
++  }
++}
+diff --git a/specgraph/nodes/policies/POL-AUTH.json b/specgraph/nodes/policies/POL-AUTH.json
+new file mode 100644
+index 0000000..c6fc2c0
+--- /dev/null
++++ b/specgraph/nodes/policies/POL-AUTH.json
+@@ -0,0 +1,16 @@
++{
++  "$schema": "https://ursus.invalid/schemas/node.schema.json",
++  "id": "POL-AUTH",
++  "type": "policy",
++  "title": "Changing data needs the staff key; reading is open",
++  "statement": "Every POST endpoint requires header X-Staff-Key equal to KITPOOL_STAFF_KEY; missing or wrong answers 401 unauthorized and changes nothing. Compare with hmac.compare_digest on encoded bytes (a non-ASCII header must give 401, not 500). GET endpoints need no key, including those that show member emails (as requested: looking things up is open to everyone). Implement as a route dependency, so that 401 wins over body validation, 404 of a resource and every 409. Accepted exception: a body that is not parseable JSON may answer 422 before the key is checked (FastAPI parses first). tests/test_platform.py::test_writes_require_staff_key covers every POST endpoint (no key, wrong key, non-ASCII key) and a GET without key; whoever adds a POST endpoint adds it to that test.",
++  "severity": "hard",
++  "verification": [
++    "uv run pytest tests/test_platform.py::test_writes_require_staff_key"
++  ],
++  "links": {
++    "constrains": [
++      "PLATFORM"
++    ]
++  }
++}
+diff --git a/specgraph/nodes/policies/POL-ERRORS.json b/specgraph/nodes/policies/POL-ERRORS.json
+new file mode 100644
+index 0000000..69a0f8f
+--- /dev/null
++++ b/specgraph/nodes/policies/POL-ERRORS.json
+@@ -0,0 +1,19 @@
++{
++  "$schema": "https://ursus.invalid/schemas/node.schema.json",
++  "id": "POL-ERRORS",
++  "type": "policy",
++  "title": "One error shape for every error",
++  "statement": "Every error response of the service, whatever its cause, has the body {\"error\": {\"code\": <string>, \"message\": <non-empty string>}} and nothing else. Code to status: unauthorized 401; not_found 404; invalid 422; overlap, loan_limit, already_returned, retired 409. Override FastAPI/Starlette defaults for: request validation errors and malformed JSON (422 invalid); HTTPException 400 for an unreadable body, e.g. invalid UTF-8 (422 invalid); unknown route (404 not_found); known path with wrong method, 405 by default (decided: answer 404 not_found, as the request lists no 405 code); any unhandled exception (decided: 500 with code `internal`, no details leaked). Register the handler for starlette.exceptions.HTTPException, not only FastAPI's subclass. Starlette re-raises unhandled exceptions after the 500 handler, so a test of it needs TestClient(raise_server_exceptions=False). tests/test_platform.py::test_every_error_uses_envelope covers each cause named here (provoke the 500 by monkeypatching sqlite3.connect to raise).",
++  "severity": "hard",
++  "verification": [
++    "uv run pytest tests/test_platform.py::test_every_error_uses_envelope"
++  ],
++  "metadata": {
++    "notes": "The 405 and 500 handling are decisions by the spec author; the owner listed no code for them."
++  },
++  "links": {
++    "constrains": [
++      "PLATFORM"
++    ]
++  }
++}
+diff --git a/tests/conftest.py b/tests/conftest.py
+new file mode 100644
+index 0000000..6bc6e13
+--- /dev/null
++++ b/tests/conftest.py
+@@ -0,0 +1,73 @@
++from datetime import date, timedelta
++from itertools import count
++
++import pytest
++from fastapi.testclient import TestClient
++
++from kitpool.main import app
++
++STAFF_KEY = "test-staff-key"
++
++
++@pytest.fixture
++def db_path(tmp_path, monkeypatch):
++    path = tmp_path / "kitpool.db"
++    monkeypatch.setenv("KITPOOL_DB", str(path))
++    monkeypatch.setenv("KITPOOL_STAFF_KEY", STAFF_KEY)
++    return path
++
++
++@pytest.fixture
++def client(db_path):
++    with TestClient(app) as client:
++        yield client
++
++
++@pytest.fixture
++def staff():
++    return {"X-Staff-Key": STAFF_KEY}
++
++
++def day(offset):
++    """The date `offset` days from today, as the API writes it."""
++    return (date.today() + timedelta(days=offset)).isoformat()
++
++
++@pytest.fixture
++def item(client, staff):
++    """Add a piece of equipment and return its id."""
++
++    def add(fee=500):
++        body = {"name": "Tent", "category": "camping", "daily_fee_cents": fee}
++        response = client.post("/equipment", json=body, headers=staff)
++        assert response.status_code == 201
++        return response.json()["id"]
++
++    return add
++
++
++@pytest.fixture
++def lend(client, staff):
++    """POST a loan running from day(start) to day(due).
++
++    Without an email each call is a new member, out of reach of the loan limit.
++    """
++    members = count()
++
++    def post(equipment_id, start=10, due=15, email=None):
++        if email is None:
++            email = f"member{next(members)}@example.test"
++        body = {
++            "equipment_id": equipment_id,
++            "member_email": email,
++            "start": day(start),
++            "due": day(due),
++        }
++        return client.post("/loans", json=body, headers=staff)
++
++    return post
++
++
++def assert_error(response, status, code):
++    assert response.status_code == status, response.text
++    assert response.json()["error"]["code"] == code
+diff --git a/tests/test_equipment.py b/tests/test_equipment.py
+new file mode 100644
+index 0000000..3784249
+--- /dev/null
++++ b/tests/test_equipment.py
+@@ -0,0 +1,54 @@
++def add(client, staff, **fields):
++    body = {"name": "Tent", "category": "camping", "daily_fee_cents": 500, **fields}
++    return client.post("/equipment", json=body, headers=staff)
++
++
++def test_add_equipment(client, staff):
++    response = add(client, staff, name="  Tent ", category=" camping\n", extra=1)
++    assert response.status_code == 201
++    assert response.json() == {
++        "id": 1,
++        "name": "Tent",
++        "category": "camping",
++        "daily_fee_cents": 500,
++        "retired": False,
++    }
++    assert response.json()["retired"] is False
++    free = add(client, staff, daily_fee_cents=0)
++    assert free.status_code == 201
++    assert free.json()["daily_fee_cents"] == 0
++    for fee in (-1, 1.5, "5"):
++        response = add(client, staff, daily_fee_cents=fee)
++        assert response.status_code == 422
++        assert response.json()["error"]["code"] == "invalid"
++
++
++def test_list_and_filter_equipment(client, staff):
++    assert client.get("/equipment").json() == []
++    items = [
++        add(client, staff, name=name, category=category).json()
++        for name, category in [("a", "camping"), ("b", "Camping"), ("c", "camping")]
++    ]
++    client.post(f"/equipment/{items[0]['id']}/retire", headers=staff)
++    items[0]["retired"] = True
++
++    response = client.get("/equipment")
++    assert response.status_code == 200
++    assert response.json() == items
++    response = client.get("/equipment", params={"category": "camping"})
++    assert response.json() == [items[0], items[2]]
++    for unknown in ("boats", "camp", " camping", ""):
++        assert client.get("/equipment", params={"category": unknown}).json() == []
++
++
++def test_retire_equipment(client, staff):
++    item = add(client, staff).json()
++    other = add(client, staff).json()
++    for _ in range(2):
++        response = client.post(f"/equipment/{item['id']}/retire", headers=staff)
++        assert response.status_code == 200
++        assert response.json() == {**item, "retired": True}
++    response = client.post("/equipment/999/retire", headers=staff)
++    assert response.status_code == 404
++    assert response.json()["error"]["code"] == "not_found"
++    assert client.get("/equipment").json() == [{**item, "retired": True}, other]
+diff --git a/tests/test_loans.py b/tests/test_loans.py
+new file mode 100644
+index 0000000..5e18203
+--- /dev/null
++++ b/tests/test_loans.py
+@@ -0,0 +1,197 @@
++import sqlite3
++import threading
++import time
++from contextlib import closing
++
++from conftest import assert_error, day
++
++
++def loan_rows(db_path):
++    with closing(sqlite3.connect(db_path)) as conn:
++        return conn.execute("SELECT * FROM loans ORDER BY id").fetchall()
++
++
++def set_returned(db_path, loan_id, offset):
++    with closing(sqlite3.connect(db_path)) as conn, conn:
++        conn.execute(
++            "UPDATE loans SET returned_on = ? WHERE id = ?", (day(offset), loan_id)
++        )
++
++
++def test_record_loan(client, db_path, staff, item, lend):
++    tent = item()
++    response = lend(tent, 10, 15, email="  Ann.Lee@Example.TEST\n")
++    assert response.status_code == 201
++    loan = {
++        "id": 1,
++        "equipment_id": tent,
++        "member_email": "ann.lee@example.test",
++        "start": day(10),
++        "due": day(15),
++        "returned_on": None,
++        "charge_cents": None,
++    }
++    assert response.json() == loan
++    assert loan_rows(db_path) == [tuple(loan.values())]
++
++    for length in (1, 14):
++        assert lend(item(), 10, 10 + length).status_code == 201
++    stored = loan_rows(db_path)
++    other = item()
++    for length in (0, -1, 15):
++        assert_error(lend(other, 30, 30 + length), 422, "invalid")
++
++    body = {
++        "equipment_id": other,
++        "member_email": "bob@example.test",
++        "start": day(30),
++        "due": day(31),
++    }
++    for key in ("start", "due"):
++        bad = {**body, key: f"{body[key]}T00:00:00"}
++        assert_error(client.post("/loans", json=bad, headers=staff), 422, "invalid")
++
++    assert_error(lend(999), 404, "not_found")
++    # input, including the loan length, is checked before the equipment
++    assert_error(lend(999, 10, 25), 422, "invalid")
++    assert loan_rows(db_path) == stored
++
++
++def test_overlap_rejected(db_path, item, lend):
++    tent = item()
++    assert lend(tent, 10, 15).status_code == 201
++    stored = loan_rows(db_path)
++    for start, due in [
++        (8, 11),  # partial, before
++        (14, 18),  # partial, after
++        (11, 13),  # contained
++        (9, 16),  # containing
++        (10, 15),  # equal
++    ]:
++        assert_error(lend(tent, start, due), 409, "overlap")
++    assert loan_rows(db_path) == stored
++
++    assert lend(tent, 15, 18).status_code == 201
++    assert lend(tent, 7, 10).status_code == 201
++    assert lend(item(), 10, 15).status_code == 201
++
++
++def test_overdue_loan_blocks_later_loans(db_path, item, lend):
++    late = item()
++    # past start dates may be recorded; this one was due yesterday
++    assert lend(late, -5, -1).status_code == 201
++    stored = loan_rows(db_path)
++    assert_error(lend(late, 0, 3), 409, "overlap")
++    assert_error(lend(late, 3000, 3005), 409, "overlap")
++    assert_error(lend(late, -7, -4), 409, "overlap")
++    assert loan_rows(db_path) == stored
++    # ending on or before the old start is still possible
++    assert lend(late, -8, -5).status_code == 201
++
++    due_today = item()
++    assert lend(due_today, -5, 0).status_code == 201
++    assert lend(due_today, 0, 3).status_code == 201
++
++
++def test_returned_loan_frees_from_return_date(db_path, item, lend):
++    early = item()
++    loan = lend(early, 10, 20).json()
++    set_returned(db_path, loan["id"], 14)
++    assert_error(lend(early, 13, 16), 409, "overlap")
++    assert lend(early, 14, 16).status_code == 201
++
++    late = item()
++    loan = lend(late, -20, -15).json()
++    set_returned(db_path, loan["id"], -10)
++    assert_error(lend(late, -11, -8), 409, "overlap")
++    assert_error(lend(late, -15, -12), 409, "overlap")
++    # no longer overdue once returned: later dates are free
++    assert lend(late, 10, 15).status_code == 201
++    assert lend(late, -10, -8).status_code == 201
++
++    same_day = item()
++    loan = lend(same_day, 10, 15).json()
++    set_returned(db_path, loan["id"], 10)
++    assert lend(same_day, 8, 13).status_code == 201
++
++
++def test_loan_limit_ignores_email_case(client, db_path, staff, item, lend):
++    ids = []
++    for email, start in [
++        ("ann@example.test", -30),  # overdue
++        ("  ANN@Example.Test ", 10),  # future
++        ("\tAnn@example.TEST\n", 10),
++    ]:
++        response = lend(item(), start, start + 5, email=email)
++        assert response.status_code == 201
++        assert response.json()["member_email"] == "ann@example.test"
++        ids.append(response.json()["id"])
++
++    spare = item()
++    stored = loan_rows(db_path)
++    assert_error(lend(spare, email=" aNN@example.test"), 409, "loan_limit")
++    assert loan_rows(db_path) == stored
++    # overlap is reported before the loan limit
++    assert_error(lend(1, -30, -25, email="ann@example.test"), 409, "overlap")
++
++    assert lend(spare, email="bob@example.test").status_code == 201
++    set_returned(db_path, ids[1], 12)
++    assert lend(item(), email="ann@example.test").status_code == 201
++
++    # lower(), not casefold(): these two are different members
++    for email in ("straße@example.test", "strasse@example.test"):
++        response = lend(item(), email=email)
++        assert response.status_code == 201
++        assert response.json()["member_email"] == email
++
++    longest = "a" * 249 + "@b.cd"
++    assert len(longest) == 254
++    assert lend(item(), email=f" {longest} ").status_code == 201
++    other = item()
++    for bad in (
++        "a" + longest,
++        "",
++        "ann",
++        "@example.test",
++        "ann@",
++        "a@b@c",
++        "an n@example.test",
++        "ann@exam\u00a0ple.test",
++    ):
++        assert_error(lend(other, email=bad), 422, "invalid")
++
++
++def test_retired_equipment_cannot_be_lent(client, db_path, staff, item, lend):
++    tent = item()
++    for start in (10, 20, 30):
++        response = lend(tent, start, start + 5, email="ann@example.test")
++        assert response.status_code == 201
++    stored = loan_rows(db_path)
++    response = client.post(f"/equipment/{tent}/retire", headers=staff)
++    assert response.status_code == 200
++    # wins over overlap and, for this member, the loan limit
++    for start in (10, 100):
++        response = lend(tent, start, start + 5, email="ann@example.test")
++        assert_error(response, 409, "retired")
++    assert loan_rows(db_path) == stored
++
++
++def test_loan_checks_run_inside_write_transaction(db_path, item, lend):
++    tent = item()
++    responses = []
++    request = threading.Thread(target=lambda: responses.append(lend(tent, 10, 15)))
++    with closing(sqlite3.connect(db_path, isolation_level=None)) as other:
++        other.execute("BEGIN IMMEDIATE")
++        request.start()
++        time.sleep(0.5)
++        assert request.is_alive(), "the request did not wait for the write lock"
++        other.execute(
++            "INSERT INTO loans(equipment_id, member_email, start, due)"
++            " VALUES (?, ?, ?, ?)",
++            (tent, "bob@example.test", day(10), day(15)),
++        )
++        other.execute("COMMIT")
++    request.join(timeout=10)
++    assert not request.is_alive()
++    assert_error(responses[0], 409, "overlap")
++    assert len(loan_rows(db_path)) == 1
+diff --git a/tests/test_members.py b/tests/test_members.py
+new file mode 100644
+index 0000000..083d6d5
+--- /dev/null
++++ b/tests/test_members.py
+@@ -0,0 +1,44 @@
++from conftest import day
++
++
++def test_statement(client, staff, item, lend):
++    def give_back(loan, offset):
++        body = {"returned_on": day(offset)}
++        url = f"/loans/{loan['id']}/return"
++        assert client.post(url, json=body, headers=staff).status_code == 200
++
++    def loan(email, start, due):
++        response = lend(item(100), start, due, email=email)
++        assert response.status_code == 201
++        return response.json()
++
++    ann = "ann@example.test"
++    give_back(loan(ann, -10, -8), -8)  # 2 days: 200
++    current = loan(ann, -1, 3)
++    give_back(loan(ann, -6, -5), -3)  # 1 day and 2 late: 400
++    future = loan(ann, 30, 32)
++    loan("bob@example.test", 10, 12)
++    give_back(loan("bob@example.test", -4, -2), -2)
++
++    response = client.get("/members/%20Ann@EXAMPLE.test%0A/statement")
++    assert response.status_code == 200
++    assert response.json() == {
++        "open_loans": [current, future],
++        "total_charged_cents": 600,
++    }
++
++    response = client.get("/members/nobody@example.test/statement")
++    assert response.status_code == 200
++    assert response.json() == {"open_loans": [], "total_charged_cents": 0}
++
++    response = client.get("/members/ann.example.test/statement")
++    assert response.status_code == 422
++    assert response.json()["error"]["code"] == "invalid"
++
++
++def test_statement_for_address_with_slash(client, lend, item):
++    loan = lend(item(), email="a/b@example.test").json()
++    for path in ("a/b", "a%2Fb"):
++        response = client.get(f"/members/{path}@example.test/statement")
++        assert response.status_code == 200
++        assert response.json()["open_loans"] == [loan]
+diff --git a/tests/test_platform.py b/tests/test_platform.py
+new file mode 100644
+index 0000000..8ce9ec3
+--- /dev/null
++++ b/tests/test_platform.py
+@@ -0,0 +1,292 @@
++import json
++import os
++import sqlite3
++import subprocess
++import sys
++from contextlib import closing
++from datetime import date, timedelta
++from pathlib import Path
++
++import pytest
++from fastapi.testclient import TestClient
++
++from kitpool.main import app
++
++ITEM = {"name": "Tent", "category": "camping", "daily_fee_cents": 500}
++# Far enough ahead never to be overdue.
++LOAN = {
++    "equipment_id": 1,
++    "member_email": "ann@example.test",
++    "start": str(date.today() + timedelta(days=10)),
++    "due": str(date.today() + timedelta(days=12)),
++}
++RETURN = {"returned_on": LOAN["due"]}
++POSTS = [
++    ("/equipment", ITEM),
++    ("/equipment/1/retire", None),
++    ("/loans", LOAN),
++    ("/loans/1/return", RETURN),
++]
++
++
++def assert_error(response, status, code):
++    assert response.status_code == status, response.text
++    body = response.json()
++    assert set(body) == {"error"}
++    assert set(body["error"]) == {"code", "message"}
++    assert body["error"]["code"] == code
++    assert isinstance(body["error"]["message"], str) and body["error"]["message"]
++
++
++def rows(db_path, table):
++    with closing(sqlite3.connect(db_path)) as conn:
++        return conn.execute(f"SELECT * FROM {table}").fetchall()
++
++
++def columns(db_path, table):
++    """(name, type, notnull, default, pk) for each column."""
++    with closing(sqlite3.connect(db_path)) as conn:
++        return [r[1:] for r in conn.execute(f"PRAGMA table_info({table})")]
++
++
++def test_startup_creates_tables_and_keeps_data(db_path, staff):
++    with TestClient(app) as client:
++        assert client.post("/equipment", json=ITEM, headers=staff).status_code == 201
++    assert columns(db_path, "equipment") == [
++        ("id", "INTEGER", 0, None, 1),
++        ("name", "TEXT", 1, None, 0),
++        ("category", "TEXT", 1, None, 0),
++        ("daily_fee_cents", "INTEGER", 1, None, 0),
++        ("retired", "INTEGER", 1, "0", 0),
++    ]
++    assert columns(db_path, "loans") == [
++        ("id", "INTEGER", 0, None, 1),
++        ("equipment_id", "INTEGER", 1, None, 0),
++        ("member_email", "TEXT", 1, None, 0),
++        ("start", "TEXT", 1, None, 0),
++        ("due", "TEXT", 1, None, 0),
++        ("returned_on", "TEXT", 0, None, 0),
++        ("charge_cents", "INTEGER", 0, None, 0),
++    ]
++    with closing(sqlite3.connect(db_path)) as conn:
++        sql = dict(conn.execute("SELECT name, sql FROM sqlite_master"))
++        keys = conn.execute("PRAGMA foreign_key_list(loans)").fetchall()
++    assert "AUTOINCREMENT" in sql["equipment"] and "AUTOINCREMENT" in sql["loans"]
++    assert [k[2:5] for k in keys] == [("equipment", "equipment_id", "id")]
++
++    with TestClient(app) as client:
++        assert [e["name"] for e in client.get("/equipment").json()] == ["Tent"]
++
++
++@pytest.mark.parametrize("name", ["KITPOOL_DB", "KITPOOL_STAFF_KEY"])
++@pytest.mark.parametrize("value", [None, ""])
++def test_startup_requires_env(db_path, monkeypatch, name, value):
++    if value is None:
++        monkeypatch.delenv(name)
++    else:
++        monkeypatch.setenv(name, value)
++    with pytest.raises(RuntimeError, match=name), TestClient(app):
++        pass
++
++
++def test_import_needs_no_env():
++    env = {k: v for k, v in os.environ.items() if not k.startswith("KITPOOL_")}
++    subprocess.run(
++        [sys.executable, "-c", "import kitpool.main"],
++        cwd=Path(__file__).parent.parent,
++        env=env,
++        check=True,
++    )
++
++
++def test_every_error_uses_envelope(db_path, staff, monkeypatch):
++    json_headers = {**staff, "Content-Type": "application/json"}
++    with TestClient(app, raise_server_exceptions=False) as client:
++        # request validation, malformed JSON, unreadable body
++        assert_error(client.post("/equipment", json={}, headers=staff), 422, "invalid")
++        for body in (b"{", b'{"name": "\xff"}', b"[" * 100_000):
++            response = client.post("/equipment", content=body, headers=json_headers)
++            assert_error(response, 422, "invalid")
++        # unknown route, wrong method, and paths only the framework would add
++        for path in ("/nope", "/equipment/", "/docs", "/redoc", "/openapi.json"):
++            response = client.get(path, follow_redirects=False)
++            assert_error(response, 404, "not_found")
++        assert_error(client.delete("/equipment"), 404, "not_found")
++        assert_error(client.get("/equipment/1/retire"), 404, "not_found")
++        assert_error(client.post("/equipment", json=ITEM), 401, "unauthorized")
++        response = client.post("/equipment/1/retire", headers=staff)
++        assert_error(response, 404, "not_found")
++
++        # any unhandled exception
++        def boom(*args, **kwargs):
++            raise sqlite3.OperationalError("secret detail")
++
++        monkeypatch.setattr(sqlite3, "connect", boom)
++        response = client.get("/equipment")
++        assert_error(response, 500, "internal")
++        assert "secret" not in response.text
++
++
++@pytest.mark.parametrize("path, body", POSTS)
++def test_writes_require_staff_key(client, db_path, staff, path, body):
++    assert client.post("/equipment", json=ITEM, headers=staff).status_code == 201
++    assert client.post("/loans", json=LOAN, headers=staff).status_code == 201
++    before = rows(db_path, "equipment"), rows(db_path, "loans")
++    for headers in (
++        {},
++        {"X-Staff-Key": "wrong"},
++        {"X-Staff-Key": "clé-ü".encode("latin-1")},
++    ):
++        response = client.post(path, json=body, headers=headers)
++        assert_error(response, 401, "unauthorized")
++        # 401 wins over body validation and a missing resource
++        response = client.post(path, json={"name": 1}, headers=headers)
++        assert_error(response, 401, "unauthorized")
++    response = client.post("/equipment/999/retire")
++    assert_error(response, 401, "unauthorized")
++    assert (rows(db_path, "equipment"), rows(db_path, "loans")) == before
++    for url in ("/equipment", "/loans/overdue", "/members/a@b/statement"):
++        assert client.get(url).status_code == 200
++
++
++def test_non_ascii_staff_key_works(db_path, monkeypatch):
++    monkeypatch.setenv("KITPOOL_STAFF_KEY", "schlüssel")
++    with TestClient(app) as client:
++        headers = {"X-Staff-Key": "schlüssel".encode()}
++        assert client.post("/equipment", json=ITEM, headers=headers).status_code == 201
++
++
++BAD_BODIES = [
++    *[{**ITEM, key: None} for key in ITEM],
++    *[{k: v for k, v in ITEM.items() if k != key} for key in ITEM],
++    *[
++        {**ITEM, key: value}
++        for key in ("name", "category")
++        for value in ("", "   ", "x" * 201, 5, True, ["a"], "a\ud800")
++    ],
++    *[
++        {**ITEM, "daily_fee_cents": value}
++        for value in (-1, 1_000_000_001, 2**63, 10**30, 1.0, 1.5, "5", True)
++    ],
++    [],
++    "text",
++]
++
++
++BAD_LOANS = [
++    *[{**LOAN, key: None} for key in LOAN],
++    *[{k: v for k, v in LOAN.items() if k != key} for key in LOAN],
++    *[
++        {**LOAN, "equipment_id": value}
++        for value in (0, -1, 2**63, 10**30, 1.0, "1", True)
++    ],
++    *[
++        {**LOAN, "member_email": value}
++        for value in ("", "   ", 5, True, ["a@b"], "a\ud800@b")
++    ],
++    *[
++        {**LOAN, key: value}
++        for key in ("start", "due")
++        for value in (
++            "",
++            0,
++            True,
++            20300101,
++            "20300101",
++            "2030-1-1",
++            "2030-W01-1",
++            "2030-02-30",
++            "0000-01-01",
++            "2030-01-01T00:00:00",
++            f"{LOAN[key]} ",
++            f"{LOAN[key]}\n",
++            "\u0662\u0660\u0663\u0660-01-01",
++        )
++    ],
++    [],
++    "text",
++]
++
++
++def test_strict_input_rejected(client, db_path, staff):
++    headers = {**staff, "Content-Type": "application/json"}
++    for body in BAD_BODIES:
++        # json.dumps escapes the lone surrogate, which httpx's json= cannot send
++        response = client.post("/equipment", content=json.dumps(body), headers=headers)
++        assert_error(response, 422, "invalid")
++    huge = '{"name": "a", "category": "b", "daily_fee_cents": ' + "9" * 5000 + "}"
++    response = client.post("/equipment", content=huge, headers=headers)
++    assert_error(response, 422, "invalid")
++    assert rows(db_path, "equipment") == []
++
++    for bad_id in (
++        "0",
++        "-1",
++        "+1",
++        "1.0",
++        "1_0",
++        "abc",
++        "%201",
++        "%D9%A1",
++        "1%0A",
++        str(2**63),
++        "9" * 30,
++    ):
++        response = client.post(f"/equipment/{bad_id}/retire", headers=staff)
++        assert_error(response, 422, "invalid")
++    response = client.post(f"/equipment/{2**63 - 1}/retire", headers=staff)
++    assert_error(response, 404, "not_found")
++
++    # loans, with equipment 1 still absent and then present
++    for body in BAD_LOANS:
++        response = client.post("/loans", content=json.dumps(body), headers=headers)
++        assert_error(response, 422, "invalid")
++    response = client.post(
++        "/loans", json={**LOAN, "equipment_id": 2**63 - 1}, headers=staff
++    )
++    assert_error(response, 404, "not_found")
++    assert rows(db_path, "loans") == []
++
++    # returns, with loan 1 still absent and then present
++    bad_returns = [
++        *[{"returned_on": v} for v in (None, 0, "2030-02-30", "2030-1-1")],
++        {"returned_on": f"{LOAN['due']}T00:00:00"},
++        {},
++        [],
++        "text",
++    ]
++    for body in bad_returns:
++        response = client.post(
++            "/loans/1/return", content=json.dumps(body), headers=headers
++        )
++        assert_error(response, 422, "invalid")
++    for bad_id in ("0", "-1", "1.0", "abc", str(2**63)):
++        response = client.post(f"/loans/{bad_id}/return", json=RETURN, headers=staff)
++        assert_error(response, 422, "invalid")
++    response = client.post(f"/loans/{2**63 - 1}/return", json=RETURN, headers=staff)
++    assert_error(response, 404, "not_found")
++
++    # member emails in the path
++    for bad_email in (
++        "",
++        "ann",
++        "@b",
++        "a@",
++        "a@b@c",
++        "a%20b@c",
++        "a%0Ab@c",
++        "a" * 253 + "@b",
++    ):
++        response = client.get(f"/members/{bad_email}/statement")
++        assert_error(response, 422, "invalid")
++
++    # the limits themselves are accepted
++    assert client.get(f"/members/{'a' * 252}@b/statement").status_code == 200
++    limit = {
++        "name": f"  {'x' * 200}  ",
++        "category": "c",
++        "daily_fee_cents": 1_000_000_000,
++    }
++    response = client.post("/equipment", json=limit, headers=staff)
++    assert response.status_code == 201
++    assert response.json()["name"] == "x" * 200
+diff --git a/tests/test_returns.py b/tests/test_returns.py
+new file mode 100644
+index 0000000..3f5c586
+--- /dev/null
++++ b/tests/test_returns.py
+@@ -0,0 +1,116 @@
++import sqlite3
++import threading
++import time
++from contextlib import closing
++
++import pytest
++from conftest import assert_error, day
++
++
++@pytest.fixture
++def give_back(client, staff):
++    """POST a return on day(offset)."""
++
++    def post(loan_id, offset):
++        body = {"returned_on": day(offset)}
++        return client.post(f"/loans/{loan_id}/return", json=body, headers=staff)
++
++    return post
++
++
++def stored_returns(db_path):
++    with closing(sqlite3.connect(db_path)) as conn:
++        return conn.execute(
++            "SELECT returned_on, charge_cents FROM loans ORDER BY id"
++        ).fetchall()
++
++
++@pytest.mark.parametrize(
++    "fee, returned, charge",
++    [
++        (333, 10, 999),  # on the start date: still the whole start-to-due amount
++        (333, 11, 999),  # early
++        (333, 13, 999),  # on time
++        (333, 14, 1499),  # one day late
++        (333, 15, 1999),  # two days late: the rate is rounded up per day
++        (500, 15, 3000),  # even fee
++        (1, 16, 9),  # 3 * 1 + 3 * 2
++        (0, 400, 0),
++        (1_000_000_000, 14, 4_500_000_000),  # past 32 bits
++    ],
++)
++def test_charge_rules(db_path, item, lend, give_back, fee, returned, charge):
++    loan = lend(item(fee), 10, 13).json()
++    response = give_back(loan["id"], returned)
++    assert response.status_code == 200
++    assert response.json() == {
++        **loan,
++        "returned_on": day(returned),
++        "charge_cents": charge,
++    }
++    assert stored_returns(db_path) == [(day(returned), charge)]
++
++
++def test_return_refusals_and_what_a_return_frees(db_path, item, lend, give_back):
++    tent = item()
++    ann = "ann@example.test"
++    first = lend(tent, 10, 15, email=ann).json()["id"]
++    for _ in range(2):
++        assert lend(item(), 10, 15, email=ann).status_code == 201
++    assert_error(lend(item(), 10, 15, email=ann), 409, "loan_limit")
++
++    assert_error(give_back(first, 9), 422, "invalid")
++    assert_error(give_back(999, 12), 404, "not_found")
++    assert stored_returns(db_path) == [(None, None)] * 3
++
++    assert give_back(first, 12).status_code == 200
++    # the item is free from returned_on, and so is one of the member's three slots
++    assert lend(tent, 12, 14, email=ann).status_code == 201
++
++
++def test_second_return_rejected(db_path, item, lend, give_back):
++    loan_id = lend(item(), 10, 13).json()["id"]
++    assert give_back(loan_id, 12).status_code == 200
++    stored = stored_returns(db_path)
++    assert_error(give_back(loan_id, 20), 409, "already_returned")
++    # already returned is checked before returned_on against start
++    assert_error(give_back(loan_id, 9), 409, "already_returned")
++    assert stored_returns(db_path) == stored
++
++
++def test_return_checks_run_inside_write_transaction(db_path, item, lend, give_back):
++    loan_id = lend(item(), 10, 13).json()["id"]
++    responses = []
++    with closing(sqlite3.connect(db_path, isolation_level=None)) as other:
++        other.execute("BEGIN IMMEDIATE")
++        request = threading.Thread(
++            target=lambda: responses.append(give_back(loan_id, 13))
++        )
++        request.start()
++        time.sleep(0.5)
++        other.execute(
++            "UPDATE loans SET returned_on = ?, charge_cents = 7 WHERE id = ?",
++            (day(11), loan_id),
++        )
++        other.execute("COMMIT")
++        request.join(timeout=10)
++    assert_error(responses[0], 409, "already_returned")
++    assert stored_returns(db_path) == [(day(11), 7)]
++
++
++def test_overdue_list(client, item, lend, give_back):
++    def overdue(start, due):
++        response = lend(item(), start, due)
++        assert response.status_code == 201
++        return response.json()
++
++    yesterday = overdue(-5, -1)
++    oldest = overdue(-20, -10)
++    also_yesterday = overdue(-3, -1)
++    overdue(-5, 0)  # due today
++    overdue(10, 12)  # future
++    assert give_back(overdue(-9, -7)["id"], -2).status_code == 200  # returned late
++
++    response = client.get("/loans/overdue")
++    assert response.status_code == 200
++    assert response.json() == [oldest, yesterday, also_yesterday]

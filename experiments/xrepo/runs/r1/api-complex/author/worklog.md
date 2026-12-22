@@ -1,0 +1,6 @@
+# Work log
+- (minor) Started a graph in an existing repo: `ursus -g specgraph new ...` failed with "not a specgraph: expected graph.json". No `init` command and the skill does not say how to start. Wanted `ursus init`. Wrote `specgraph/graph.json` by hand from docs examples/minimal.md.
+- (minor, repo tooling) `dev/code-generation/main.py schema` needs PRODUCTION set, and reorders nine `schema/*/__init__.py` files on a clean tree. Recorded in the graph so implementers keep only the meal_plan diff.
+- (major) `ursus context` on a behavior prints only the `statement` of each inherited constrainer, not its `constraints[]` strings, and does not follow `implements` (so the API contract was absent from the behavior briefs). The docs (cli.md, "its constraint text") did not make this clear. Wanted the full normative text. Worked around it by listing the domain, policy, decision and api_contract ids in each unit's `nodes`.
+- (minor) A decision that records a product choice has no fitting `category` (architecture/stack/pattern/interface). Used `interface`.
+- (minor, workstation) git commit failed: the configured SSH signing program /tmp/code-sign does not exist. Committed with --no-gpg-sign; git config unchanged. The commit is unsigned.
