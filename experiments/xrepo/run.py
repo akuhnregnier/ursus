@@ -123,7 +123,7 @@ class Case:
             print(f"{time.strftime('%H:%M:%S')} {s.n} {stage}: start", flush=True)
             with open(d / "stream.jsonl", "wb") as o, open(d / "stderr.log", "wb") as e:
                 try:
-                    subprocess.run(cmd, input=prompt.encode(), stdout=o, stderr=e, cwd=outside or "/", env=s.env(tree), timeout=4500)
+                    subprocess.run(cmd, input=prompt.encode(), stdout=o, stderr=e, cwd=outside or "/", env=s.env(tree), timeout=7200)
                 except subprocess.TimeoutExpired: print(f"{s.n} {stage}: TIMEOUT", flush=True)
         shutil.copytree(log, d, dirs_exist_ok=True)  # agents may leave folders there
         if (calls / "u").exists(): shutil.copy(calls / "u", d / "ursus-calls.jsonl")
