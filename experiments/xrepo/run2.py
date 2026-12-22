@@ -39,10 +39,10 @@ class Flow(R.Case):
         w = s.opaque(name); shutil.rmtree(w, ignore_errors=True); w.mkdir()
         (s.ws).mkdir(parents=True, exist_ok=True)
         g = "git -c user.name=Dev -c user.email=dev@localhost -c commit.gpgsign=false"
+        if s.c.get("db"): sh(f"su postgres -c 'psql -c \"drop database if exists {s.db(name)}\" -c \"create database {s.db(name)}\"'", "/", os.environ)
         if source: shutil.rmtree(w); sh(f"git clone -q {source} {w}", "/", os.environ)
         else:
             if s.c.get("repo"): sh(f"git -C {SRC/s.c['repo']} archive {s.c['rev']} | tar x -C {w}", "/", os.environ)
-            if s.c.get("db"): sh(f"su postgres -c 'psql -c \"drop database if exists {s.db(name)}\" -c \"create database {s.db(name)}\"'", "/", os.environ)
             sh("git init -q -b main", w, os.environ)
             if s.change:
                 pre = "sed -i -E 's#https://registry.npmmirror.com/#https://registry.yarnpkg.com/#' apps/react-vite/yarn.lock; " if s.c["base"] == "ui-medium" else ""
