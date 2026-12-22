@@ -125,7 +125,7 @@ class Case:
                 try:
                     subprocess.run(cmd, input=prompt.encode(), stdout=o, stderr=e, cwd=outside or "/", env=s.env(tree), timeout=4500)
                 except subprocess.TimeoutExpired: print(f"{s.n} {stage}: TIMEOUT", flush=True)
-        for f in log.iterdir(): shutil.copy(f, d / f.name)
+        shutil.copytree(log, d, dirs_exist_ok=True)  # agents may leave folders there
         if (calls / "u").exists(): shutil.copy(calls / "u", d / "ursus-calls.jsonl")
         r = render(d)
         print(f"{time.strftime('%H:%M:%S')} {s.n} {stage}: {r}", flush=True)
