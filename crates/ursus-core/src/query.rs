@@ -199,6 +199,12 @@ pub fn body(n: &crate::model::Node) -> String {
         .to_owned()
 }
 
+fn strings(node: &Value, field: &str) -> Vec<String> {
+    let list = node.get(field).and_then(Value::as_array);
+    let texts = list.into_iter().flatten().filter_map(Value::as_str);
+    texts.map(str::to_owned).collect()
+}
+
 /// One effective constraint of a node. `text` is set for the node's own `constraints[]` strings; otherwise
 /// `body` is the constraining node's normative text. `title` is for display only (not serialised).
 #[derive(Clone, Debug, Serialize)]
@@ -216,12 +222,14 @@ pub struct ConstraintView {
     /// Node ids from the source to the node (`[node]` for own text), see `EffectiveConstraint::path`.
     pub path: Vec<String>,
     pub body: Option<String>,
+    /// The constraining node's own `constraints[]`, which bind as much as its `body` (empty for own text).
+    pub constraints: Vec<String>,
     #[serde(skip)]
     pub title: String,
 }
 
 /// The single derivation of a node's effective constraints with origin, layer and source path, as ids and
-/// text ready to render (`ursus context`, sgui). Panics if `i` is out of range.
+/// text ready to render (viewers; `context` builds on it). Panics if `i` is out of range.
 pub fn constraints_of(g: &Graph, i: usize) -> Vec<ConstraintView> {
     let ids = |v: &[usize]| -> Vec<String> { v.iter().map(|&l| g.nodes[l].id.clone()).collect() };
     effective_constraints(g, i)
@@ -241,6 +249,10 @@ pub fn constraints_of(g: &Graph, i: usize) -> Vec<ConstraintView> {
             layer: c.via_layer.map(|l| g.nodes[l].id.clone()),
             path: ids(&c.path),
             body: c.text.is_none().then(|| body(&g.nodes[c.source])),
+            constraints: match &c.text {
+                Some(_) => vec![],
+                None => strings(&g.nodes[c.source].data, "constraints"),
+            },
             text: c.text,
             title: g.nodes[c.source].label.clone(),
         })
@@ -248,86 +260,232 @@ pub fn constraints_of(g: &Graph, i: usize) -> Vec<ConstraintView> {
 }
 
 /// A node reached from the subject, `hops` away.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 pub struct Reached {
     pub id: String,
     pub hops: usize,
-    #[serde(skip)]
     pub title: String,
 }
 
-/// Dependency entry serialised with its body.
-#[derive(Clone, Debug, Serialize)]
-pub struct Dependency {
-    pub id: String,
-    pub hops: usize,
-    pub body: String,
-    #[serde(skip)]
-    pub title: String,
-}
-
-#[derive(Clone, Debug, Serialize)]
-pub struct LayerDecision {
-    pub id: String,
-    pub distance: usize,
-    pub via_layers: Vec<String>,
-    #[serde(skip)]
-    pub title: String,
-    #[serde(skip)]
-    pub body: String,
-}
-
-/// Everything an agent needs to implement a node (`ursus context`).
-#[derive(Clone, Debug, Serialize)]
-pub struct Context {
-    pub node: Value,
-    pub constraints: Vec<ConstraintView>,
-    /// Transitive `contains` ancestors, nearest first.
-    pub ancestors: Vec<Reached>,
-    /// Transitive `depends_on` targets, nearest first.
-    pub dependencies: Vec<Dependency>,
-    pub layer_decisions: Vec<LayerDecision>,
-}
-
-/// `ursus context`: effective constraints, `contains` ancestors, transitive dependencies and
-/// layer-propagated decisions of node `i`. Panics if `i` is out of range.
-pub fn context(g: &Graph, i: usize) -> Context {
-    let ids = |v: &[usize]| -> Vec<String> { v.iter().map(|&l| g.nodes[l].id.clone()).collect() };
-    let constraints = constraints_of(g, i);
-    let ancestors = reachable(g, i, &["contains".into()], Direction::In, None)
-        .into_iter()
+fn reached(g: &Graph, v: impl IntoIterator<Item = (usize, usize)>) -> Vec<Reached> {
+    v.into_iter()
         .map(|(j, hops)| Reached {
             id: g.nodes[j].id.clone(),
             hops,
             title: g.nodes[j].label.clone(),
         })
-        .collect();
-    let dependencies = reachable(g, i, &["depends_on".into()], Direction::Out, None)
-        .into_iter()
-        .map(|(j, hops)| Dependency {
-            id: g.nodes[j].id.clone(),
-            hops,
-            body: body(&g.nodes[j]),
-            title: g.nodes[j].label.clone(),
-        })
-        .collect();
-    let layer_decisions = propagated_decisions(g, i)
-        .into_iter()
-        .map(|d| LayerDecision {
-            id: g.nodes[d.decision].id.clone(),
-            distance: d.distance,
-            via_layers: ids(&d.via_layers),
-            title: g.nodes[d.decision].label.clone(),
-            body: body(&g.nodes[d.decision]),
-        })
-        .collect();
-    Context {
-        node: g.nodes[i].data.clone(),
-        constraints,
-        ancestors,
-        dependencies,
-        layer_decisions,
+        .collect()
+}
+
+/// A node whose text binds the subject.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct Rule {
+    pub id: String,
+    /// `direct`, `inherited`, `layer` or `direct+layer` as in [`ConstraintView`]; `layer-decision` for a
+    /// decision that arrives through a layer without constraining anything.
+    pub origin: &'static str,
+    /// Node ids from the rule to the subject (empty for a `layer-decision`).
+    pub path: Vec<String>,
+    pub via_layers: Vec<String>,
+}
+
+/// One requested node of a [`Brief`]: the node itself and which other nodes matter to it, by id.
+#[derive(Clone, Debug, Serialize)]
+pub struct Context {
+    pub node: Value,
+    pub rules: Vec<Rule>,
+    /// Transitive `implements` targets, nearest first.
+    pub implements: Vec<Reached>,
+    /// Transitive `depends_on` targets, nearest first.
+    pub depends_on: Vec<Reached>,
+    /// Transitive `contains` ancestors, nearest first.
+    pub within: Vec<Reached>,
+    /// Direct `contains` members.
+    pub contains: Vec<Reached>,
+}
+
+/// A group around the requested nodes.
+#[derive(Clone, Debug, Serialize)]
+pub struct Group {
+    pub node: Value,
+    /// Direct members of a requested node's parent that are not in the brief: they exist, but are other work.
+    pub others: Vec<Reached>,
+}
+
+/// Everything needed to implement the requested nodes (`ursus context`), each node's text exactly once.
+#[derive(Clone, Debug, Serialize)]
+pub struct Brief {
+    pub nodes: Vec<Context>,
+    /// Rules and `implements` targets in full, `depends_on` targets without `verification` and `metadata`
+    /// (relied on, not to be built or verified here).
+    pub referenced: Vec<Value>,
+    pub groups: Vec<Group>,
+    /// Nodes named in the text above whose own text is not included.
+    pub mentioned: Vec<Reached>,
+}
+
+/// The requested nodes, each with its transitive `contains` closure when `subtree` is set, in graph order per
+/// requested node and without duplicates.
+pub fn select(g: &Graph, ids: &[usize], subtree: bool) -> Vec<usize> {
+    let mut out = Vec::new();
+    for &i in ids {
+        let v = if subtree {
+            group_subgraph(g, i)
+        } else {
+            vec![i]
+        };
+        for j in v {
+            if !out.contains(&j) {
+                out.push(j);
+            }
+        }
     }
+    out
+}
+
+/// `ursus context`: the brief for implementing the nodes `wanted`. Panics if an index is out of range.
+pub fn context(g: &Graph, wanted: &[usize]) -> Brief {
+    let at = |id: &str| g.index_of(id).expect("id taken from the graph");
+    let follow = |i, edge: &str, dir| reachable(g, i, &[edge.to_owned()], dir, None);
+    let members = |i| reachable(g, i, &["contains".into()], Direction::Out, Some(1));
+    let nodes: Vec<Context> = wanted
+        .iter()
+        .map(|&i| {
+            let mut rules: Vec<Rule> = constraints_of(g, i)
+                .into_iter()
+                .filter(|c| c.text.is_none() && c.source != g.nodes[i].id)
+                .map(|c| Rule {
+                    id: c.source,
+                    origin: c.origin,
+                    path: c.path,
+                    via_layers: c.via_layers,
+                })
+                .collect();
+            for d in propagated_decisions(g, i) {
+                let id = &g.nodes[d.decision].id;
+                if d.decision != i && !rules.iter().any(|r| r.id == *id) {
+                    rules.push(Rule {
+                        id: id.clone(),
+                        origin: "layer-decision",
+                        path: vec![],
+                        via_layers: d
+                            .via_layers
+                            .iter()
+                            .map(|&l| g.nodes[l].id.clone())
+                            .collect(),
+                    });
+                }
+            }
+            Context {
+                node: g.nodes[i].data.clone(),
+                rules,
+                implements: reached(g, follow(i, "implements", Direction::Out)),
+                depends_on: reached(g, follow(i, "depends_on", Direction::Out)),
+                within: reached(g, follow(i, "contains", Direction::In)),
+                contains: reached(g, members(i)),
+            }
+        })
+        .collect();
+
+    let push = |v: &mut Vec<usize>, id: &str| {
+        let j = at(id);
+        if !wanted.contains(&j) && !v.contains(&j) {
+            v.push(j);
+        }
+    };
+    let (mut binding, mut relied, mut around) = (vec![], vec![], vec![]);
+    for c in &nodes {
+        c.rules.iter().for_each(|r| push(&mut binding, &r.id));
+        c.implements.iter().for_each(|r| push(&mut binding, &r.id));
+        c.depends_on.iter().for_each(|r| push(&mut relied, &r.id));
+        c.within.iter().for_each(|r| push(&mut around, &r.id));
+    }
+    relied.retain(|j| !binding.contains(j));
+    around.retain(|j| !binding.contains(j) && !relied.contains(j));
+    let parents: Vec<&str> = nodes
+        .iter()
+        .flat_map(|c| &c.within)
+        .filter(|r| r.hops == 1)
+        .map(|r| r.id.as_str())
+        .collect();
+    let groups: Vec<Group> = around
+        .iter()
+        .map(|&j| {
+            let mut others = members(j);
+            others.retain(|(k, _)| {
+                let seen = [wanted, &binding, &relied, &around];
+                parents.contains(&g.nodes[j].id.as_str()) && !seen.iter().any(|v| v.contains(k))
+            });
+            Group {
+                node: g.nodes[j].data.clone(),
+                others: reached(g, others),
+            }
+        })
+        .collect();
+    let referenced: Vec<Value> = binding
+        .iter()
+        .map(|&j| g.nodes[j].data.clone())
+        .chain(relied.iter().map(|&j| {
+            let mut d = g.nodes[j].data.clone();
+            if let Some(o) = d.as_object_mut() {
+                o.shift_remove("verification");
+                o.shift_remove("metadata");
+            }
+            d
+        }))
+        .collect();
+
+    let mut known: Vec<usize> = [wanted, &binding, &relied, &around].concat();
+    known.extend(groups.iter().flat_map(|x| &x.others).map(|r| at(&r.id)));
+    let mut mentioned = vec![];
+    let printed = nodes.iter().map(|c| &c.node);
+    for n in printed
+        .chain(&referenced)
+        .chain(groups.iter().map(|x| &x.node))
+    {
+        for j in named_nodes(g, n) {
+            if !known.contains(&j) {
+                known.push(j);
+                mentioned.push((j, 0));
+            }
+        }
+    }
+    Brief {
+        nodes,
+        referenced,
+        groups,
+        mentioned: reached(g, mentioned),
+    }
+}
+
+/// Nodes whose id stands in the text fields of `node` (not in its links). Only ids with a `-` count: a plain
+/// capitalised word is too often just a word.
+fn named_nodes(g: &Graph, node: &Value) -> Vec<usize> {
+    fn walk(v: &Value, f: &mut impl FnMut(&str)) {
+        match v {
+            Value::String(s) => f(s),
+            Value::Array(a) => a.iter().for_each(|x| walk(x, f)),
+            Value::Object(o) => o.values().for_each(|x| walk(x, f)),
+            _ => {}
+        }
+    }
+    let mut out = vec![];
+    for (_, v) in node
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(k, _)| *k != "links")
+    {
+        walk(v, &mut |s| {
+            out.extend(
+                s.split(|c: char| !c.is_ascii_alphanumeric() && c != '-')
+                    .map(|w| w.trim_matches('-'))
+                    .filter(|w| w.contains('-'))
+                    .filter_map(|w| g.index_of(w)),
+            );
+        });
+    }
+    out
 }
 
 /// Nodes whose spec changes when node `X` changes (`ursus affected`).
@@ -337,27 +495,27 @@ pub struct Affected {
     pub constrained: Vec<Reached>,
     /// `X` is a decision propagated to these through layers, nearest first; `hops` = layer distance.
     pub decided: Vec<Reached>,
+    /// Transitive `implements` sources of `X` (what realises a contract or domain), nearest first.
+    pub implementers: Vec<Reached>,
     /// Transitive `depends_on` dependents of `X`, nearest first; `hops` = dependency depth.
     pub dependents: Vec<Reached>,
 }
 
 /// What must be revisited after a change to node `i`. Panics if `i` is out of range.
 pub fn affected(g: &Graph, i: usize) -> Affected {
-    let reached = |v: Vec<(usize, usize)>| -> Vec<Reached> {
-        v.into_iter()
-            .map(|(j, hops)| Reached {
-                id: g.nodes[j].id.clone(),
-                hops,
-                title: g.nodes[j].label.clone(),
-            })
-            .collect()
-    };
     let (constrained, decided) = affected_by(g, i);
-    let others = |v: Vec<(usize, usize)>| v.into_iter().filter(|&(j, _)| j != i).collect();
+    let others = |v: Vec<(usize, usize)>| v.into_iter().filter(move |&(j, _)| j != i);
     Affected {
-        constrained: reached(others(constrained)),
-        decided: reached(others(decided)),
-        dependents: reached(reachable(g, i, &["depends_on".into()], Direction::In, None)),
+        constrained: reached(g, others(constrained)),
+        decided: reached(g, others(decided)),
+        implementers: reached(
+            g,
+            reachable(g, i, &["implements".into()], Direction::In, None),
+        ),
+        dependents: reached(
+            g,
+            reachable(g, i, &["depends_on".into()], Direction::In, None),
+        ),
     }
 }
 
@@ -393,18 +551,46 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    fn build(nodes: &[Value]) -> Graph {
+        let refs: Vec<Value> = nodes.iter().map(|n| json!({"id": n["id"]})).collect();
+        let map: serde_json::Map<String, Value> = nodes
+            .iter()
+            .map(|n| (n["id"].as_str().unwrap().to_owned(), n.clone()))
+            .collect();
+        Graph::from_bundle(&json!({"graph": {"nodes": refs}, "nodes": map})).unwrap()
+    }
+
     fn graph() -> Graph {
-        let nodes = [
+        build(&[
             json!({"id": "F", "type": "feature", "title": "Feat", "links": {"contains": ["B"]}}),
             json!({"id": "B", "type": "behavior", "title": "Beh", "expectation": "does the thing", "links": {"depends_on": ["D"], "constrains": ["Z"]}}),
             json!({"id": "D", "type": "domain", "title": "Dom", "statement": "a domain"}),
-        ];
-        let refs: Vec<Value> = nodes.iter().map(|n| json!({"id": n["id"]})).collect();
-        let map: serde_json::Map<String, Value> = nodes
-            .into_iter()
-            .map(|n| (n["id"].as_str().unwrap().to_owned(), n))
-            .collect();
-        Graph::from_bundle(&json!({"graph": {"nodes": refs}, "nodes": map})).unwrap()
+        ])
+    }
+
+    /// Two behaviors of one feature under a shared policy; `B-1` implements a contract that implements a domain.
+    fn unit() -> Graph {
+        build(&[
+            json!({"id": "F", "type": "feature", "title": "Feat", "description": "scope note", "links": {"contains": ["B-1", "B-2", "B-3", "POL-1"]}}),
+            json!({"id": "B-1", "type": "behavior", "title": "One", "expectation": "see DOM-FAR", "links": {"implements": ["API-1"], "depends_on": ["B-3"]}}),
+            json!({"id": "B-2", "type": "behavior", "title": "Two", "expectation": "two", "links": {"depends_on": ["POL-1"]}}),
+            json!({"id": "B-3", "type": "behavior", "title": "Three", "expectation": "three", "constraints": ["rely on me"], "verification": "run three"}),
+            json!({"id": "B-4", "type": "behavior", "title": "Four", "expectation": "four", "links": {"depends_on": ["F"]}}),
+            json!({"id": "POL-1", "type": "policy", "title": "Pol", "statement": "be nice", "constraints": ["really"], "verification": ["run pol"], "links": {"constrains": ["F"]}}),
+            json!({"id": "API-1", "type": "api_contract", "title": "Api", "statement": "api", "links": {"implements": ["DOM-1"]}}),
+            json!({"id": "DOM-1", "type": "domain", "title": "Dom", "statement": "dom"}),
+            json!({"id": "DOM-FAR", "type": "domain", "title": "Far", "statement": "far"}),
+        ])
+    }
+
+    fn at(g: &Graph, ids: &[&str]) -> Vec<usize> {
+        ids.iter().map(|i| g.index_of(i).unwrap()).collect()
+    }
+    fn names(v: &[Reached]) -> Vec<&str> {
+        v.iter().map(|r| r.id.as_str()).collect()
+    }
+    fn ids(v: &[Value]) -> Vec<&str> {
+        v.iter().map(|n| n["id"].as_str().unwrap()).collect()
     }
 
     #[test]
@@ -418,31 +604,89 @@ mod tests {
     }
 
     #[test]
-    fn context_gathers_ancestors_and_dependencies() {
-        let g = graph();
-        let c = context(&g, g.index_of("B").unwrap());
-        assert_eq!(c.ancestors.len(), 1);
-        assert_eq!(c.ancestors[0].id, "F");
-        assert_eq!(c.dependencies[0].id, "D");
-        assert_eq!(c.dependencies[0].body, "a domain");
-        let j = serde_json::to_value(&c).unwrap();
-        assert!(j["ancestors"][0].get("title").is_none());
-        assert_eq!(j["dependencies"][0]["hops"], 1);
+    fn context_carries_everything_that_binds_a_node() {
+        let g = unit();
+        let c = context(&g, &at(&g, &["B-1"]));
+        assert_eq!(c.nodes[0].rules.len(), 1);
+        assert_eq!(
+            (c.nodes[0].rules[0].id.as_str(), c.nodes[0].rules[0].origin),
+            ("POL-1", "inherited")
+        );
+        assert_eq!(names(&c.nodes[0].implements), ["API-1", "DOM-1"]);
+        assert_eq!(names(&c.nodes[0].depends_on), ["B-3"]);
+        assert_eq!(ids(&c.referenced), ["POL-1", "API-1", "DOM-1", "B-3"]);
+        // a rule comes with its constraints[] and verification, a dependency without verification
+        assert_eq!(c.referenced[0]["constraints"], json!(["really"]));
+        assert_eq!(c.referenced[0]["verification"], json!(["run pol"]));
+        assert_eq!(c.referenced[3]["constraints"], json!(["rely on me"]));
+        assert!(c.referenced[3].get("verification").is_none());
+        assert_eq!(c.groups[0].node["description"], "scope note");
+        assert_eq!(names(&c.groups[0].others), ["B-2"]);
+        assert_eq!(names(&c.mentioned), ["DOM-FAR"]);
+    }
+
+    #[test]
+    fn context_of_several_nodes_prints_each_node_once() {
+        let g = unit();
+        let c = context(&g, &at(&g, &["B-1", "B-2", "B-3"]));
+        assert_eq!(c.nodes.len(), 3);
+        assert_eq!(ids(&c.referenced), ["POL-1", "API-1", "DOM-1"]);
+        assert!(c.groups[0].others.is_empty());
+        // POL-1 binds and is a dependency of B-2: once, as a rule with its verification
+        assert!(c.referenced[0].get("verification").is_some());
+        // the policy sits in the feature it constrains: it is no rule for itself
+        assert!(context(&g, &at(&g, &["POL-1"])).nodes[0].rules.is_empty());
+    }
+
+    #[test]
+    fn select_expands_groups_only_on_request() {
+        let g = unit();
+        let f = at(&g, &["B-2", "F"]);
+        assert_eq!(select(&g, &f, false), f);
+        assert_eq!(
+            select(&g, &f, true),
+            at(&g, &["B-2", "F", "B-1", "B-3", "POL-1"])
+        );
+        assert_eq!(
+            names(&context(&g, &f).nodes[1].contains),
+            ["B-1", "B-2", "B-3", "POL-1"]
+        );
+    }
+
+    #[test]
+    fn context_lists_decisions_that_arrive_through_a_layer_once() {
+        let g = build(&[
+            json!({"id": "L", "type": "layer", "title": "Lay", "description": "l", "links": {"contains": ["DEC-1", "DEC-2"]}}),
+            json!({"id": "DEC-1", "type": "decision", "title": "One", "statement": "one", "category": "stack"}),
+            json!({"id": "DEC-2", "type": "decision", "title": "Two", "statement": "two", "category": "pattern", "links": {"constrains": ["L"]}}),
+            json!({"id": "B-1", "type": "behavior", "title": "Beh", "expectation": "b", "links": {"depends_on": ["L"]}}),
+        ]);
+        let c = context(&g, &at(&g, &["B-1"]));
+        let rules: Vec<_> = c.nodes[0]
+            .rules
+            .iter()
+            .map(|r| (r.id.as_str(), r.origin))
+            .collect();
+        assert_eq!(rules, [("DEC-2", "layer"), ("DEC-1", "layer-decision")]);
+        assert_eq!(ids(&c.referenced), ["DEC-2", "DEC-1", "L"]);
+    }
+
+    #[test]
+    fn affected_follows_implements() {
+        let g = unit();
+        let a = affected(&g, g.index_of("DOM-1").unwrap());
+        assert_eq!(names(&a.implementers), ["API-1", "B-1"]);
+        assert_eq!(a.implementers[1].hops, 2);
     }
 
     #[test]
     fn constraints_of_reports_origin_source_and_path() {
         let nodes = [
             json!({"id": "F", "type": "feature", "title": "Feat", "links": {"contains": ["B"]}}),
-            json!({"id": "P", "type": "policy", "title": "Pol", "statement": "be nice", "links": {"constrains": ["F"]}}),
+            json!({"id": "P", "type": "policy", "title": "Pol", "statement": "be nice", "constraints": ["really"], "links": {"constrains": ["F"]}}),
             json!({"id": "B", "type": "behavior", "title": "Beh", "constraints": ["own rule"]}),
         ];
-        let refs: Vec<Value> = nodes.iter().map(|n| json!({"id": n["id"]})).collect();
-        let map: serde_json::Map<String, Value> = nodes
-            .into_iter()
-            .map(|n| (n["id"].as_str().unwrap().to_owned(), n))
-            .collect();
-        let g = Graph::from_bundle(&json!({"graph": {"nodes": refs}, "nodes": map})).unwrap();
+        let g = build(&nodes);
         let v = constraints_of(&g, g.index_of("B").unwrap());
         assert_eq!(v.len(), 2);
         assert_eq!(
@@ -452,7 +696,7 @@ mod tests {
         assert_eq!((v[1].origin, v[1].source.as_str()), ("inherited", "P"));
         assert_eq!(v[1].path, ["P", "F", "B"]);
         assert!(v[1].inherited && v[1].layer.is_none());
-        assert_eq!(context(&g, g.index_of("B").unwrap()).constraints.len(), 2);
+        assert_eq!(v[1].constraints, ["really"]);
     }
 
     #[test]

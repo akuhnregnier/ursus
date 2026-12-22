@@ -2,7 +2,7 @@
 //! when the index uses it) always change together. Files are written as 2-space JSON with a trailing newline.
 use crate::check::sha256_hex;
 use crate::schema::{self, Kind};
-use crate::specdir::{safe_rel, SpecDir};
+use crate::specdir::{find_graph_dir, safe_rel, SpecDir};
 use crate::vocab;
 use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
@@ -36,6 +36,32 @@ impl Dir {
             return Err("graph.json: nodes must be an array".into());
         }
         Ok(Dir { spec })
+    }
+
+    /// Start a graph: `dir` itself when it is named `specgraph`, else `dir/specgraph`, with `node` as its first
+    /// node (a graph needs one). Refuses when there is a graph already; an invalid node leaves nothing behind.
+    /// Returns the graph dir.
+    pub fn init(dir: &Path, node: Map<String, Value>) -> Result<PathBuf, String> {
+        if let Ok(old) = find_graph_dir(dir) {
+            return Err(format!("{} already holds a graph", old.display()));
+        }
+        let root = if dir.file_name().is_some_and(|n| n == "specgraph") {
+            dir.to_path_buf()
+        } else {
+            dir.join("specgraph")
+        };
+        let existed = root.is_dir();
+        std::fs::create_dir_all(&root).map_err(|e| format!("{}: {e}", root.display()))?;
+        let mut d = Dir {
+            spec: SpecDir::empty(root.clone()),
+        };
+        if let Err(e) = d.new_node(node, None) {
+            if !existed {
+                let _ = std::fs::remove_dir(&root); // only succeeds while it is empty
+            }
+            return Err(e);
+        }
+        Ok(root)
     }
 
     fn entries(&self) -> &Vec<Value> {

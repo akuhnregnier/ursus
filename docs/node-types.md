@@ -8,7 +8,7 @@ All node schemas set `additionalProperties: false`: a field that is not listed f
 
 | Field | Rule |
 |---|---|
-| `$schema` | optional string; any string is accepted |
+| `$schema` | optional; when present exactly `https://ursus.invalid/schemas/node.schema.json` |
 | `id` | required, see [identifiers](concepts.md#identifiers) |
 | `type` | required, one of the 14 types |
 | `title` | required, 3 to 140 characters (grouping and behavior: at most 100) |

@@ -11,7 +11,7 @@ Validate, inspect and edit spec graphs (`graph.json` + `nodes/`); Plan: `~/wiki/
 - Writes go through `ursus_core::edit::Dir` only: node file + index entry (`expectedType`, `sha256` if the index uses it) change together; files are 2-space JSON + trailing newline (`ursus fmt --check`).
 
 ## Map
-- `crates/ursus-core`: `model` (`Graph::from_dir`/`from_spec`/`from_bundle`, `induced` (subgraph by node mask)), `vocab` (node/edge types, dirs, allowed pairs: the one home; a test ties it to the node schema), `specdir` (`SpecDir`: one open of a specgraph dir, the seam for loader, check, validate, lint, edit; `safe_rel` path guard), `schema` (4 embedded schemas in `schemas/`), `check` (integrity, error codes in the golden README), `validate` (schemas + check), `constraints` (effective constraints, layer propagation), `query` (reach, search, and the typed `show`/`context`/`stats` the CLI prints), `edit` (new/link/unlink/fmt/`fmt_plan` dry run/pin), `lint`.
+- `crates/ursus-core`: `model` (`Graph::from_dir`/`from_spec`/`from_bundle`, `induced` (subgraph by node mask)), `vocab` (node/edge types, dirs, allowed pairs: the one home; a test ties it to the node schema), `specdir` (`SpecDir`: one open of a specgraph dir, the seam for loader, check, validate, lint, edit; `safe_rel` path guard), `schema` (4 embedded schemas in `schemas/`), `check` (integrity, error codes in the golden README), `validate` (schemas + check), `constraints` (effective constraints, layer propagation), `query` (reach, search, and the typed `show`/`context` (a `Brief` for several nodes)/`stats` the CLI prints), `edit` (init/new/link/unlink/fmt/`fmt_plan` dry run/pin), `lint`.
 - `crates/ursus-cli`: `ursus` binary (clap); tests in `tests/cli.rs`.
 
 ## Commands

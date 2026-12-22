@@ -5,7 +5,22 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use ursus_core::edit::{Dir, NodeSpec};
 use ursus_core::query::{self, search_text};
-use ursus_core::{lint, validate, Graph, SpecDir};
+use ursus_core::{lint, specdir, validate, Graph, SpecDir};
+
+/// `println!` that ends the program quietly when the reader is gone (`ursus ... | head`), with the status a
+/// shell reports for SIGPIPE, so that `pipefail` does not read cut-off output as success.
+macro_rules! println {
+    ($($a:tt)*) => {{
+        use std::io::Write;
+        if let Err(e) = writeln!(std::io::stdout(), $($a)*) {
+            if e.kind() == std::io::ErrorKind::BrokenPipe {
+                std::process::exit(141);
+            }
+            eprintln!("error: stdout: {e}");
+            std::process::exit(2);
+        }
+    }};
+}
 
 #[derive(Parser)]
 #[command(
@@ -13,9 +28,10 @@ use ursus_core::{lint, validate, Graph, SpecDir};
     about = "Validate, inspect and edit a spec graph (graph.json + nodes/)"
 )]
 struct Cli {
-    /// Directory holding graph.json, or a repo root holding specgraph/.
-    #[arg(short, long, global = true, default_value = ".")]
-    graph: PathBuf,
+    /// Directory holding graph.json, or a repo root holding specgraph/. Default: found from the current
+    /// directory upwards, up to the repository root.
+    #[arg(short, long, global = true)]
+    graph: Option<PathBuf>,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -36,13 +52,26 @@ enum Cmd {
     },
     /// Case-insensitive substring search over id, title, text and metadata. Prints `ID<TAB>title`.
     Search { term: Vec<String> },
-    /// What an agent needs to implement a node: effective constraints, contains-ancestors, transitive dependencies.
-    Context {
+    /// Start a graph in specgraph/ (under `-g`, default the current directory) with its first feature.
+    Init {
         id: String,
+        #[arg(long)]
+        title: String,
+        #[arg(long)]
+        description: String,
+    },
+    /// What an agent needs to implement one or more nodes: the nodes, every rule that binds them, what they
+    /// implement and depend on. Each node is printed once.
+    Context {
+        #[arg(required = true)]
+        id: Vec<String>,
+        /// Take each ID with everything it contains.
+        #[arg(long)]
+        subtree: bool,
         #[arg(long)]
         json: bool,
     },
-    /// What to revisit after a change to a node: nodes it constrains (direct, inherited, layer), decisions it propagates, transitive dependents.
+    /// What to revisit after a change to a node: nodes it constrains (direct, inherited, layer), decisions it propagates, what implements it, transitive dependents.
     Affected {
         id: String,
         #[arg(long)]
@@ -109,7 +138,7 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
-    /// Minimalism/vetting heuristics: orphans, redundant depends_on, near-duplicates, stale pins.
+    /// Minimalism/vetting heuristics: redundant depends_on, near-duplicates, stale pins; and unconnected islands.
     Lint {
         /// Exit 1 when there are findings.
         #[arg(long)]
@@ -155,6 +184,7 @@ fn affected(g: &Graph, id: &str, as_json: bool) -> Result<(), String> {
     for (group, v) in [
         ("constrained", &a.constrained),
         ("decided", &a.decided),
+        ("implementers", &a.implementers),
         ("dependents", &a.dependents),
     ] {
         for r in v {
@@ -164,69 +194,79 @@ fn affected(g: &Graph, id: &str, as_json: bool) -> Result<(), String> {
     Ok(())
 }
 
-fn context(g: &Graph, id: &str, as_json: bool) -> Result<(), String> {
-    let i = node_idx(g, id)?;
-    let c = query::context(g, i);
-    if as_json {
-        print_json(&c);
-        return Ok(());
-    }
-    let n = &g.nodes[i];
-    println!("# {} [{}]: {}\n", n.id, n.ty, n.label);
-    let mut d = n.data.clone();
+/// Heading and body (without what the heading or the lines below it say) of a node.
+fn print_node(level: &str, n: &serde_json::Value) {
+    let s = |k: &str| n[k].as_str().unwrap_or("");
+    println!("{level} {} [{}]: {}\n", s("id"), s("type"), s("title"));
+    let mut d = n.clone();
     if let Some(o) = d.as_object_mut() {
         for k in ["$schema", "id", "type", "title", "links"] {
             o.shift_remove(k);
         }
     }
-    println!("{}\n", serde_json::to_string_pretty(&d).unwrap());
-    let name = |id: &str, title: &str| format!("{id} ({title})");
-    println!("## Effective constraints ({})", c.constraints.len());
-    for k in &c.constraints {
-        match (&k.text, &k.body) {
-            (Some(t), _) => println!("- own: {t}"),
-            (None, body) => {
-                let via = if k.via_layers.is_empty() {
-                    String::new()
-                } else {
-                    format!(", via {}", k.via_layers.join(" > "))
-                };
-                println!(
-                    "- {} [{}{via}]: {}",
-                    name(&k.source, &k.title),
-                    k.origin,
-                    body.as_deref().unwrap_or("")
-                );
-            }
+    print_json(&d);
+}
+
+fn context(g: &Graph, ids: &[String], subtree: bool, as_json: bool) -> Result<(), String> {
+    let wanted = ids
+        .iter()
+        .map(|id| node_idx(g, id))
+        .collect::<Result<Vec<_>, _>>()?;
+    let b = query::context(g, &query::select(g, &wanted, subtree));
+    if as_json {
+        print_json(&b);
+        return Ok(());
+    }
+    let line = |label: &str, items: Vec<String>| {
+        if !items.is_empty() {
+            println!("{label}: {}", items.join(", "));
+        }
+    };
+    let hops = |v: &[query::Reached]| -> Vec<String> {
+        let far = |r: &query::Reached| match r.hops {
+            1 => r.id.clone(),
+            n => format!("{} ({n} hops)", r.id),
+        };
+        v.iter().map(far).collect()
+    };
+    let titled = |v: &[query::Reached]| -> Vec<String> {
+        v.iter()
+            .map(|r| format!("{} ({})", r.id, r.title))
+            .collect()
+    };
+    for c in &b.nodes {
+        print_node("#", &c.node);
+        let rule = |r: &query::Rule| match r.via_layers.is_empty() {
+            true => format!("{} [{}]", r.id, r.origin),
+            false => format!("{} [{} via {}]", r.id, r.origin, r.via_layers.join(" > ")),
+        };
+        println!();
+        line("Rules", c.rules.iter().map(rule).collect());
+        line("Implements", hops(&c.implements));
+        line("Depends on", hops(&c.depends_on));
+        line("Within", hops(&c.within));
+        line("Contains", titled(&c.contains));
+        println!();
+    }
+    if !b.referenced.is_empty() {
+        println!("# Referenced nodes: rules and contracts are binding, dependencies are what you can rely on\n");
+        for n in &b.referenced {
+            print_node("##", n);
+            println!();
         }
     }
-    println!("\n## Contained in ({})", c.ancestors.len());
-    for a in &c.ancestors {
-        println!("- {} [{} hop(s)]", name(&a.id, &a.title), a.hops);
-    }
-    println!("\n## Depends on, transitive ({})", c.dependencies.len());
-    for d in &c.dependencies {
-        println!(
-            "- {} [{} hop(s)]: {}",
-            name(&d.id, &d.title),
-            d.hops,
-            d.body
-        );
-    }
-    if !c.layer_decisions.is_empty() {
-        println!(
-            "\n## Decisions propagated through layers ({})",
-            c.layer_decisions.len()
-        );
-        for p in &c.layer_decisions {
-            println!(
-                "- {} [distance {}]: {}",
-                name(&p.id, &p.title),
-                p.distance,
-                p.body
-            );
+    if !b.groups.is_empty() {
+        println!("# Groups these nodes are in\n");
+        for x in &b.groups {
+            print_node("##", &x.node);
+            line("\nAlso contains, not part of this brief", titled(&x.others));
+            println!();
         }
     }
+    line(
+        "Named in the text above but not included",
+        titled(&b.mentioned),
+    );
     Ok(())
 }
 
@@ -342,8 +382,29 @@ fn sync(
 }
 
 fn run(cli: Cli) -> Result<u8, String> {
-    let dir = &cli.graph;
+    if let Cmd::Init {
+        id,
+        title,
+        description,
+    } = cli.cmd
+    {
+        let spec = NodeSpec {
+            id,
+            ty: "feature".into(),
+            title,
+            description: Some(description),
+            ..Default::default()
+        };
+        let root = Dir::init(&cli.graph.unwrap_or_else(|| ".".into()), spec.into_map())?;
+        println!("started {}", root.display());
+        return Ok(0);
+    }
+    let dir = &match cli.graph {
+        Some(d) => d,
+        None => specdir::discover(std::path::Path::new("."))?,
+    };
     match cli.cmd {
+        Cmd::Init { .. } => unreachable!("handled above"),
         Cmd::Check { strict } => {
             let r = validate::validate_dir(dir, strict)?;
             for (tag, list) in [("ERROR", &r.errors), ("WARN ", &r.warnings)] {
@@ -373,7 +434,7 @@ fn run(cli: Cli) -> Result<u8, String> {
             code,
             staged,
         } => return sync(dir, range, &code, staged),
-        Cmd::Context { id, json } => context(&Graph::from_dir(dir)?, &id, json)?,
+        Cmd::Context { id, subtree, json } => context(&Graph::from_dir(dir)?, &id, subtree, json)?,
         Cmd::Affected { id, json } => affected(&Graph::from_dir(dir)?, &id, json)?,
         Cmd::New {
             ty,

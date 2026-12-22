@@ -61,7 +61,7 @@ fn read_commands_on_the_layered_example() {
         .unwrap()
         .to_owned();
     assert!(out(ursus().args(["show", &id, "-g"]).arg(&g)).contains(&id));
-    assert!(out(ursus().args(["context", &id, "-g"]).arg(&g)).contains("## Effective constraints"));
+    assert!(out(ursus().args(["context", &id, "-g"]).arg(&g)).starts_with(&format!("# {id} [")));
     assert!(!out(ursus().args(["search", &id, "-g"]).arg(&g)).is_empty());
     ursus()
         .args(["show", "NOPE", "-g"])
@@ -142,6 +142,9 @@ fn affected_lists_constrained_decided_and_dependents() {
     .unwrap();
     assert!(lines.contains("decided\tRECIPES\t1\t"), "{lines}");
     assert!(lines.contains("dependents\tFND-DB-01\t1\t"), "{lines}");
+    let all = golden().join("graphs/valid-all-types");
+    let impls = out(ursus().args(["affected", "DOM1", "-g"]).arg(&all));
+    assert!(impls.contains("implementers\tB1\t1\t"), "{impls}");
     for k in ["constrained", "decided", "dependents"] {
         assert!(!json[k].as_array().unwrap().is_empty(), "{k}");
     }
@@ -220,5 +223,82 @@ fn sync_enforces_code_changes_carry_a_spec_change_or_trailer() {
     assert_eq!(
         sync(&["--staged", msg.to_str().unwrap()]).status.code(),
         Some(0)
+    );
+}
+
+#[test]
+fn init_starts_a_strictly_valid_graph_found_from_subdirectories() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path();
+    let sub = repo.join("packages/web");
+    std::fs::create_dir_all(&sub).unwrap();
+    std::fs::create_dir(repo.join(".git")).unwrap();
+    let run = |dir: &Path, args: &[&str]| {
+        let o = ursus().current_dir(dir).args(args).output().unwrap();
+        (
+            o.status.code(),
+            String::from_utf8_lossy(&[o.stdout, o.stderr].concat()).into_owned(),
+        )
+    };
+    let init = ["init", "SHOP", "--title", "Shop", "--description"];
+    let (code, text) = run(&sub, &["check"]);
+    assert_eq!(code, Some(2));
+    assert!(text.contains("ursus init"), "{text}");
+    // an invalid first node leaves nothing behind
+    assert_eq!(run(repo, &[&init[..], &[""]].concat()).0, Some(2));
+    assert!(!repo.join("specgraph").exists());
+    assert_eq!(
+        run(repo, &[&init[..], &["Sells things."]].concat()).0,
+        Some(0)
+    );
+    assert_eq!(run(&sub, &["check", "--strict"]).0, Some(0));
+    assert_eq!(run(&sub, &["fmt", "--check"]).0, Some(0));
+    assert!(run(&sub, &["show", "SHOP"]).1.contains("Sells things."));
+    let (code, text) = run(repo, &[&init[..], &["Again."]].concat());
+    assert_eq!(code, Some(2));
+    assert!(text.contains("already holds a graph"), "{text}");
+    // a graph above the repository root is not this repository's
+    let inner = sub.join("vendored");
+    std::fs::create_dir_all(inner.join(".git")).unwrap();
+    assert_eq!(run(&inner, &["check"]).0, Some(2));
+}
+
+#[test]
+fn context_prints_shared_rules_once_and_takes_a_subtree() {
+    let g = golden().join("examples/03-layered-webapp");
+    let ctx = |args: &[&str]| out(ursus().arg("context").args(args).arg("-g").arg(&g));
+    let two = ctx(&["RECIPES-01", "RECIPES-02"]);
+    assert_eq!(two.matches("DEC-DATA-01 [decision]:").count(), 1, "{two}");
+    assert_eq!(
+        two.matches("\"rationale\"").count(),
+        two.matches("[decision]:").count()
+    );
+    let sub = ctx(&["RECIPES", "--subtree"]);
+    assert!(sub.contains("# RECIPES-01 [behavior]:"), "{sub}");
+    assert!(!ctx(&["RECIPES"]).contains("# RECIPES-01 [behavior]:"));
+    let json: serde_json::Value =
+        serde_json::from_str(&ctx(&["RECIPES-01", "RECIPES-02", "--json"])).unwrap();
+    assert_eq!(json["nodes"].as_array().unwrap().len(), 2);
+    assert!(!json["referenced"].as_array().unwrap().is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_closed_reader_ends_the_output_without_a_panic() {
+    use std::process::Stdio;
+    let mut child = std::process::Command::new(assert_cmd::cargo::cargo_bin("ursus"))
+        .args(["context", "RECIPES-01", "-g"])
+        .arg(golden().join("examples/03-layered-webapp"))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(child.stdout.take());
+    let o = child.wait_with_output().unwrap();
+    assert_eq!(o.status.code(), Some(141));
+    assert!(
+        o.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
     );
 }

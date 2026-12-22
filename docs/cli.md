@@ -6,7 +6,7 @@
 ursus [-g PATH] <command> [args]
 ```
 
-- `-g`, `--graph PATH` (global, default `.`): A directory holding `graph.json`, or a repo root holding `specgraph/`.
+- `-g`, `--graph PATH` (global): A directory holding `graph.json`, or a repo root holding `specgraph/`. Without it, `ursus` looks in the current directory and its parents, up to the root of the git repository.
 
 ## Install and run
 
@@ -24,12 +24,20 @@ just ursus show NAV-03 -g specgraph         # the same, through the justfile
 | `1` | findings (`check`, `lint --strict`, `fmt --check`) |
 | `2` | unreadable graph, bad usage, unknown id, or a refused write |
 
-Errors are printed on stderr as `error: ...`.
+Errors are printed on stderr as `error: ...`. When the reader of the output goes away (`ursus ... | head`), the exit code is `141`, as for any program ended by a closed pipe.
 
 !!! tip "Use `check` in scripts"
     `ursus check --strict` is the gate: it exits `1` on any error and `2` when the graph cannot be read at all, so `&&` chains and CI steps can branch on the code.
 
 ## Commands
+
+### `init`
+
+```text
+ursus init ID --title T --description D [-g DIR]
+```
+
+Starts a graph in `DIR/specgraph` (default: the current directory) with `ID` as its first feature, since a graph needs at least one node. Refuses when there is a graph already.
 
 ### `check`
 
@@ -70,18 +78,19 @@ Case-insensitive substring search over id, title, description, expectation, stat
 ### `context`
 
 ```text
-ursus context ID [--json] [-g PATH]
+ursus context ID... [--subtree] [--json] [-g PATH]
 ```
 
-Everything an agent needs to implement a node:
+Everything an agent needs to implement one or more nodes, each node's text exactly once:
 
-- the node body;
-- the effective constraints, from its own `constraints[]` strings and from constraining nodes, each with its origin (`own`, `direct`, `inherited`, `layer`, or `direct+layer`), its source `path`, its `via` layers, and its constraint text;
-- the contains-ancestors;
-- the transitive `depends_on` dependencies, with hop count and text;
-- decisions propagated through layers.
+- the requested nodes in full, each followed by the ids that matter to it: `Rules` (nodes that constrain it, with origin `direct`, `inherited`, `layer`, `direct+layer`, or `layer-decision` for a decision that arrives through a layer), `Implements`, `Depends on`, `Within` and `Contains`;
+- the referenced nodes. Rules and `implements` targets come in full, with `constraints`, `verification` and rationale; `depends_on` targets without `verification` and `metadata`;
+- the groups around the nodes with their description, and which other members they have that are not part of this brief;
+- nodes that the text names but that are not included.
 
-With `--json` it returns `constraints`, `ancestors`, `dependencies` and `layer_decisions`.
+`--subtree` takes each ID with everything it contains, for example a whole feature.
+
+With `--json` it returns `nodes` (each with `node`, `rules`, `implements`, `depends_on`, `within`, `contains`), `referenced`, `groups` and `mentioned`; rules there carry their `path`.
 
 ### `affected`
 
@@ -93,11 +102,12 @@ What to revisit after a change to node `ID`; the reverse of `context`. Prints on
 
 - `constrained`: nodes on which `ID` is an effective constraint (through `constrains`, inherited down `contains`, or a layer), with the constraint distance;
 - `decided`: nodes that receive `ID` as a decision propagated through layers;
+- `implementers`: transitive `implements` sources, what realises a contract or domain;
 - `dependents`: transitive `depends_on` dependents (not `contains` children), with the dependency depth.
 
-`hops` is a constraint or layer distance for `constrained` and `decided`, and a dependency depth for `dependents`. A decision that also constrains shows up in both `decided` and `constrained`.
+`hops` is a constraint or layer distance for `constrained` and `decided`, and a number of links for `implementers` and `dependents`. A decision that also constrains shows up in both `decided` and `constrained`.
 
-With `--json` it returns `constrained`, `decided` and `dependents`. Run the changed node's `verification` once for the whole codebase, then review only the violations it finds and the nodes listed here whose own `verification` touches the same area.
+`derived_from` and `verified_by` are not followed: `check` reports stale pins. With `--json` it returns one list per group. Run the changed node's `verification` once for the whole codebase, then review only the violations it finds and the nodes listed here whose own `verification` touches the same area.
 
 ### `sync`
 
@@ -162,6 +172,8 @@ Rewrites every node file and `graph.json` as 2-space JSON with a trailing newlin
 - `--check`: Dry run (writes nothing) that lists `would change PATH` for each file that differs. Exits `1` if any file would change.
 
 !!! warning
+    Formatters differ on JSON: Prettier, for one, puts short arrays on one line, `fmt` never does. If the repository formats its JSON files, exclude the graph directory there (for Prettier in `.prettierignore`).
+
     `fmt` does not refresh pins. Run [`pin`](#pin) after formatting when derived sources changed.
 
 ### `pin`

@@ -1,6 +1,7 @@
 //! Read a specgraph directory (`graph.json` index + node files) into the flattened bundle the loader takes.
 //! Strict loader checks: ids unique and non-empty, `path`
 //! required, paths must stay inside the graph dir, node file id must equal the index id.
+use crate::schema::Kind;
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
@@ -16,6 +17,26 @@ pub fn find_graph_dir(dir: &Path) -> Result<PathBuf, String> {
     Err(format!(
         "{} is not a specgraph: expected graph.json here or in specgraph/",
         dir.display()
+    ))
+}
+
+/// The graph that work in `start` belongs to: the first graph dir found in `start` or one of its parents, up to
+/// and including the root of the git repository around it (without one, up to the filesystem root).
+pub fn discover(start: &Path) -> Result<PathBuf, String> {
+    let start = start
+        .canonicalize()
+        .map_err(|e| format!("{}: {e}", start.display()))?;
+    for dir in start.ancestors() {
+        if let Ok(found) = find_graph_dir(dir) {
+            return Ok(found);
+        }
+        if dir.join(".git").exists() {
+            break;
+        }
+    }
+    Err(format!(
+        "no specgraph (graph.json or specgraph/graph.json) in {} or its parents up to the repository root; `ursus init` starts one",
+        start.display()
     ))
 }
 
@@ -66,6 +87,14 @@ impl SpecDir {
             index,
             cache: ReadCache::default(),
         })
+    }
+    /// A graph without nodes at `root`, in memory only.
+    pub(crate) fn empty(root: PathBuf) -> SpecDir {
+        SpecDir {
+            root,
+            index: json!({"$schema": Kind::Graph.id(), "specgraphVersion": "1.0.0", "nodes": []}),
+            cache: ReadCache::default(),
+        }
     }
     pub fn root(&self) -> &Path {
         &self.root
