@@ -1,4 +1,5 @@
 import importlib, sys
+from datetime import date, timedelta
 import pytest
 from fastapi.testclient import TestClient
 
@@ -75,10 +76,11 @@ def test_R5_overlap(client, s, d):
 
 
 def test_R5_same_day_handover(client):
-    e = eq(client)
-    assert loan(client, e, "2026-01-05", "2026-01-10").status_code == 201
-    assert loan(client, e, "2026-01-10", "2026-01-12").status_code == 201
-    assert loan(client, e, "2026-01-03", "2026-01-05").status_code == 201
+    # future dates: a loan past its due day and not returned may rightly keep the item blocked
+    e, day = eq(client), lambda n: str(date.today() + timedelta(days=n))
+    assert loan(client, e, day(10), day(15)).status_code == 201
+    assert loan(client, e, day(15), day(17)).status_code == 201
+    assert loan(client, e, day(8), day(10)).status_code == 201
 
 
 @pytest.mark.parametrize("d,ok", [("2026-01-01", False), ("2025-12-31", False), ("2026-01-02", True), ("2026-01-15", True), ("2026-01-16", False)])

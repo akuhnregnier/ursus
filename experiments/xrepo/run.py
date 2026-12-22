@@ -98,7 +98,7 @@ class Case:
         if s.c.get("db"):
             sh(f"su postgres -c 'psql -c \"drop database if exists {s.db(name)}\" -c \"create database {s.db(name)}\"'", "/", os.environ)
         if not source: sh(f"git init -q -b main && {g} add -A && {g} commit -q --allow-empty -m 'Initial commit'", w, os.environ)
-        sh("git remote remove origin; git config user.name Dev; git config commit.gpgsign false; git config user.email dev@localhost; printf '.claude/skills/ursus-*\\n' >> .git/info/exclude", w, os.environ)
+        sh("git remote remove origin; git config user.name Dev; git config commit.gpgsign false; git config user.email dev@localhost; printf '.claude/skills/ursus-*\\n.pnpm-store/\\n' >> .git/info/exclude", w, os.environ)
         if s.c.get("setup"):
             code, out = s.inside(name, s.c["setup"], 900, s.run / f"setup-{name}.log")
             if code: raise SystemExit(f"{s.n}/{name}: setup failed\n{out[-1500:]}")

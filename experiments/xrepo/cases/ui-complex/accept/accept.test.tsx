@@ -1,7 +1,7 @@
 import React from "react";
 import { FONT_FAMILY, KEYS } from "@excalidraw/common";
 
-import { Excalidraw } from "../index";
+import { CommandPalette, Excalidraw } from "../index";
 import { API } from "./helpers/api";
 import { Keyboard, UI } from "./helpers/ui";
 import { act, fireEvent, GlobalTestState, render, waitFor } from "./test-utils";
@@ -17,7 +17,7 @@ const toast = () => (h.state.toast as any)?.message;
 
 beforeEach(async () => {
   localStorage.clear();
-  await render(<Excalidraw handleKeyboardGlobally={true} />);
+  await render(<Excalidraw handleKeyboardGlobally={true}><CommandPalette /></Excalidraw>);
   API.setElements([]);
 });
 
