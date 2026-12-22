@@ -42,7 +42,6 @@ Findings are errors, except missing pins (see below). The golden test data pins 
 | `implements_invalid` | `implements` link whose source/target type pair is not allowed, see [edge types](edge-types.md#checks-on-implements-and-verified_by) | source | target |
 | `verified_by_invalid` | `verified_by` link whose source/target type pair is not allowed | source | target |
 | `orphan` | node has no edges in or out (see [Orphans](#orphans)) | node | |
-| `ambiguous_propagation` | a node inherits several active decisions of one category through layers | the node | the category |
 | `pin_missing` | a node has `derived_from` X but no pin for X (warning, error with `--strict`) | the node | X |
 | `pin_mismatch` | the pinned sha256 differs from the current hash of X | the node | X |
 | `schema` | a document violates its schema | the node id, empty for index files | |
@@ -65,8 +64,8 @@ An `orphan` is a node with no edge in either direction. Only links to an existin
 Examples of what the node schema rejects:
 
 - unknown field anywhere (`additionalProperties: false`), including `severity` on a behavior or `category` on a non-decision;
-- `behavior` without `expectation` or `verification`, or `verification` as an array (it must be a string);
-- contract-shaped node with `verification` as a string, or an empty array;
+- `behavior` without `expectation` or `verification`, or `verification` as a string or with plain strings in it ([converting](node-types.md#convert-a-graph-that-has-verification-strings));
+- contract-shaped node with `verification` as a string; an empty `verification` or `asserts`;
 - `decision` without `category` or with `metadata.rationale` shorter than 10 characters;
 - `policy` without `severity`; `artifact` without the `artifact` object;
 - `feature` or `layer` with an id longer than 20 characters, or with `constraints` or `verification`;

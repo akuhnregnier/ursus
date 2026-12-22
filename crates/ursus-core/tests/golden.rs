@@ -27,8 +27,7 @@ const DIVERGENCES: [(&str, &str, &str); 1] = [("node-is-array", "not_object", "B
 
 type Finding = (String, String, String);
 
-/// `(code, node, target)`: the target slot holds the link target, pin source, or the category of an
-/// ambiguity; it is ignored for codes where it only carries incidental detail.
+/// `(code, node, target)`: the target slot holds the link target or pin source; it is ignored for codes where it only carries incidental detail.
 fn finding(code: &str, node: &str, target: &str) -> Finding {
     let t = match code {
         "self_link"
@@ -38,8 +37,7 @@ fn finding(code: &str, node: &str, target: &str) -> Finding {
         | "implements_invalid"
         | "verified_by_invalid"
         | "pin_missing"
-        | "pin_mismatch"
-        | "ambiguous_propagation" => target,
+        | "pin_mismatch" => target,
         _ => "",
     };
     (code.to_owned(), node.to_owned(), t.to_owned())
@@ -51,12 +49,7 @@ fn golden_findings(list: &Value) -> Vec<Finding> {
         .iter()
         .map(|e| {
             let s = |k: &str| e.get(k).and_then(Value::as_str).unwrap_or("");
-            let target = if e["code"] == "ambiguous_propagation" {
-                s("category")
-            } else {
-                s("target")
-            };
-            finding(s("code"), s("node"), target)
+            finding(s("code"), s("node"), s("target"))
         })
         .collect();
     v.sort();
@@ -110,7 +103,7 @@ fn integrity_checks_match_golden() {
         cases += 1;
     }
     assert!(cases >= 70, "{cases} cases");
-    assert!(classes.len() >= 24, "error classes covered: {classes:?}");
+    assert!(classes.len() >= 23, "error classes covered: {classes:?}");
 }
 
 #[test]

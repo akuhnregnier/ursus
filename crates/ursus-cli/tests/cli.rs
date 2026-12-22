@@ -438,6 +438,14 @@ fn remove_and_rename_keep_pins_hashes_and_root_in_step() {
     let tmp = tempfile::tempdir().unwrap();
     let d = tmp.path().join("g");
     copy(&golden().join("graphs/pin-valid"), &d);
+    // these fixtures are never schema-validated and keep an old verification string; editing validates
+    for id in ["B1", "B2"] {
+        let f = d.join(format!("nodes/{id}.json"));
+        let mut n: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&f).unwrap()).unwrap();
+        n["verification"] = serde_json::json!([{"command": "run it"}]);
+        std::fs::write(f, n.to_string()).unwrap();
+    }
     let index = d.join("graph.json");
     let read = |p: &Path| -> serde_json::Value {
         serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap()
@@ -493,4 +501,125 @@ fn remove_and_rename_keep_pins_hashes_and_root_in_step() {
     std::fs::write(&index, g.to_string()).unwrap();
     assert_eq!(run(&["remove", "SRC-NEW", "--unlink"]), Some(0));
     assert!(node(user).get("pins").is_none() && node(user).get("links").is_none());
+}
+
+#[test]
+fn new_keeps_command_and_asserts_apart() {
+    let (tmp, run) = shop();
+    let new = |id: &str, more: &[&str]| {
+        let mut a = vec![
+            "new", "behavior", id, "--title", "Goods", "--parent", "SHOP",
+        ];
+        a.extend(["--expectation", "Goods can be sorted."]);
+        a.extend(more);
+        run(&a)
+    };
+    let checks = |id: &str| {
+        let f = tmp
+            .path()
+            .join(format!("specgraph/nodes/behaviors/{id}.json"));
+        let n: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(f).unwrap()).unwrap();
+        n["verification"].clone()
+    };
+    assert_eq!(
+        new(
+            "A-1",
+            &[
+                "--verification",
+                "run a",
+                "--assert",
+                "by name",
+                "--assert",
+                "stable"
+            ]
+        )
+        .0,
+        Some(0)
+    );
+    assert_eq!(
+        checks("A-1"),
+        serde_json::json!([{"command": "run a", "asserts": ["by name", "stable"]}])
+    );
+    assert_eq!(
+        new(
+            "A-2",
+            &["--verification", "run a", "--verification", "run b"]
+        )
+        .0,
+        Some(0)
+    );
+    assert_eq!(
+        checks("A-2"),
+        serde_json::json!([{"command": "run a"}, {"command": "run b"}])
+    );
+    // which of the two would it belong to?
+    let (code, text) = new(
+        "A-3",
+        &[
+            "--verification",
+            "run a",
+            "--verification",
+            "run b",
+            "--assert",
+            "x",
+        ],
+    );
+    assert_eq!(code, Some(2));
+    assert!(text.contains("exactly one verification"), "{text}");
+    // a string is reported, not read
+    let f = tmp.path().join("specgraph/nodes/behaviors/A-1.json");
+    let mut n: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&f).unwrap()).unwrap();
+    n["verification"] = "run a".into();
+    std::fs::write(&f, n.to_string()).unwrap();
+    let (code, text) = run(&["check"]);
+    assert_eq!(code, Some(1));
+    assert!(text.contains("A-1") && text.contains("schema"), "{text}");
+}
+
+/// The web framework and the database of one layer: same category, nothing to resolve.
+#[test]
+fn unrelated_decisions_of_one_category_share_a_layer() {
+    let (_tmp, run) = shop();
+    let ok = |args: &[&str]| {
+        let (code, text) = run(args);
+        assert_eq!(code, Some(0), "{args:?}: {text}");
+        text
+    };
+    ok(&[
+        "new",
+        "layer",
+        "BASE",
+        "--title",
+        "Base",
+        "--description",
+        "Shared basis.",
+    ]);
+    for id in ["DEC-WEB", "DEC-DB"] {
+        ok(&[
+            "new",
+            "decision",
+            id,
+            "--title",
+            id,
+            "--statement",
+            "We use it.",
+            "--category",
+            "stack",
+            "--verification",
+            "run it",
+            "--rationale",
+            "Fits the team well.",
+            "--parent",
+            "BASE",
+        ]);
+    }
+    ok(&["link", "SHOP", "depends_on", "BASE"]);
+    ok(&["check", "--strict"]);
+    let brief = ok(&["context", "SHOP-02"]);
+    assert!(
+        brief.contains("DEC-WEB") && brief.contains("DEC-DB"),
+        "{brief}"
+    );
 }

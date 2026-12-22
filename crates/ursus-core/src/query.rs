@@ -100,7 +100,7 @@ pub fn group_subgraph(g: &Graph, group: usize) -> Vec<usize> {
 }
 
 /// Search semantics: trimmed, case-insensitive substring over id, title,
-/// description, expectation, statement, verification (strings or string arrays) and
+/// description, expectation, statement, verification (every text in it, of structured checks too) and
 /// `metadata.{rationale,notes,owner,tags,rejected_alternatives[].{title,reason}}`.
 /// An empty query matches nothing.
 pub fn search_text(node: &crate::model::Node, query: &str) -> bool {
@@ -108,17 +108,15 @@ pub fn search_text(node: &crate::model::Node, query: &str) -> bool {
     if q.is_empty() {
         return false;
     }
-    let s = |v: Option<&serde_json::Value>| -> String {
+    fn text(v: &Value) -> String {
         match v {
-            Some(serde_json::Value::String(s)) => s.clone(),
-            Some(serde_json::Value::Array(a)) => a
-                .iter()
-                .map(|x| x.as_str().unwrap_or(""))
-                .collect::<Vec<_>>()
-                .join(" "),
+            Value::String(s) => s.clone(),
+            Value::Array(a) => a.iter().map(text).collect::<Vec<_>>().join(" "),
+            Value::Object(o) => o.values().map(text).collect::<Vec<_>>().join(" "),
             _ => String::new(),
         }
-    };
+    }
+    let s = |v: Option<&Value>| v.map(text).unwrap_or_default();
     let d = &node.data;
     let mut parts = vec![node.id.clone()];
     for f in [
@@ -590,7 +588,7 @@ mod tests {
             json!({"id": "F", "type": "feature", "title": "Feat", "description": "scope note", "links": {"contains": ["B-1", "B-2", "B-3", "POL-1"]}}),
             json!({"id": "B-1", "type": "behavior", "title": "One", "expectation": "see DOM-FAR", "links": {"implements": ["API-1"], "depends_on": ["B-3"]}}),
             json!({"id": "B-2", "type": "behavior", "title": "Two", "expectation": "two", "links": {"depends_on": ["POL-1"]}}),
-            json!({"id": "B-3", "type": "behavior", "title": "Three", "expectation": "three", "constraints": ["rely on me"], "verification": "run three"}),
+            json!({"id": "B-3", "type": "behavior", "title": "Three", "expectation": "three", "constraints": ["rely on me"], "verification": [{"command": "run three", "asserts": ["Third comes last"]}]}),
             json!({"id": "B-4", "type": "behavior", "title": "Four", "expectation": "four", "links": {"depends_on": ["F"]}}),
             json!({"id": "POL-1", "type": "policy", "title": "Pol", "statement": "be nice", "constraints": ["really"], "verification": ["run pol"], "links": {"constrains": ["F"]}}),
             json!({"id": "API-1", "type": "api_contract", "title": "Api", "statement": "api", "links": {"implements": ["DOM-1"]}}),
@@ -685,6 +683,17 @@ mod tests {
             .collect();
         assert_eq!(rules, [("DEC-2", "layer"), ("DEC-1", "layer-decision")]);
         assert_eq!(ids(&c.referenced), ["DEC-2", "DEC-1", "L"]);
+    }
+
+    #[test]
+    fn search_reads_structured_checks() {
+        let g = unit();
+        let hits = |q: &str| -> Vec<&str> {
+            let found = g.nodes.iter().filter(|n| search_text(n, q));
+            found.map(|n| n.id.as_str()).collect()
+        };
+        assert_eq!(hits("run three"), ["B-3"]);
+        assert_eq!(hits("third comes"), ["B-3"]);
     }
 
     #[test]

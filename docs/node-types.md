@@ -49,7 +49,7 @@ Non-normative containers. They organise the graph and are the targets that carry
 
 One trigger, one behavior, one outcome.
 
-- requires `expectation` (at least 10 characters) and `verification` (a single string, at least 5 characters)
+- requires `expectation` (at least 10 characters) and `verification` (a non-empty array of structured [checks](#verification-entries); plain strings are not allowed)
 - optional `constraints` (array of non-empty strings), `links`, `metadata`
 - forbidden: `description`, `statement`, `category`, `severity`, `pins`, `artifact`
 
@@ -60,7 +60,12 @@ One trigger, one behavior, one outcome.
   "title": "Complete Todo Item",
   "expectation": "When the user clicks the checkbox of an item, the item is marked as complete.",
   "constraints": ["Completed items remain in the list"],
-  "verification": "npm test -- --grep TODO-02",
+  "verification": [
+    {
+      "command": "npm test -- --grep TODO-02",
+      "asserts": ["the item is shown as complete", "it is still in the list"]
+    }
+  ],
   "links": { "depends_on": ["TODO-01"] }
 }
 ```
@@ -90,11 +95,16 @@ Typical use seen in the example graphs: `api_contract` with an `http` check, `de
 
 ## Verification entries
 
-A contract-shaped node's `verification` is an array; each entry is either a non-empty string (a command or description) or an object with a `kind`:
+A `verification` is an array of checks. A check is an object; on contract-shaped nodes it may also be a non-empty string (a command or description).
+
+- `command` holds only what to run, so that it can be copied and run as it stands.
+- `asserts` (optional, on every kind) lists what the check must prove, one property per entry. The check has to fail when such a property is broken. This is where the author tells the implementer what a test that does not exist yet must cover, and where a reviewer sees which stated properties are covered.
+- `kind` selects the fields; without it the check is a `command`.
+
 
 | `kind` | Required fields | Optional |
 |---|---|---|
-| `command` | `command` | `cwd`, `env`, `timeoutSeconds` (1 to 3600) |
+| `command` (default) | `command` | `cwd`, `env`, `timeoutSeconds` (1 to 3600) |
 | `http` | `method` (`GET`, `POST`, `PUT`, `PATCH`, `DELETE`), `url`, `expectStatus` (100 to 599) | |
 | `manual` | `steps` (non-empty array of strings) | `expected` |
 | `observation` | `description` | |
@@ -104,6 +114,18 @@ A contract-shaped node's `verification` is an array; each entry is either a non-
     Verification quality is not checked by tooling: reviewers judge that a verification is not weak ([minimalism](minimalism.md#2-executable-verification)).
 
     The format documentation asks that a `foundation`'s verification be self-contained shell commands. Neither the schema nor the integrity checker verifies this, and nothing runs the commands: verification text is data for people and agents.
+
+### Convert a graph that has verification strings
+
+A behavior's `verification` used to be one string. `check` now reports it as a `schema` error. From the graph directory:
+
+```bash
+grep -rl '"type": "behavior"' nodes | while read -r f; do
+  jq 'if (.verification | type) == "string" then .verification = [{command: .verification}] else . end' "$f" > "$f.new" && mv "$f.new" "$f"
+done
+```
+
+Then run `ursus fmt`, and `ursus pin` if behaviors are pinned. Where a string also said what the test must assert, move that part into `asserts` by hand.
 
 ## Constraints field
 

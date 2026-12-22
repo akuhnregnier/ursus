@@ -514,12 +514,20 @@ pub struct NodeSpec {
     pub category: Option<String>,
     pub severity: Option<String>,
     pub verification: Vec<String>,
+    /// What the one `verification` must prove.
+    pub asserts: Vec<String>,
     pub rationale: Option<String>,
 }
 
 impl NodeSpec {
-    /// Behaviors take one verification string; contract-shaped types a list of them.
-    pub fn into_map(self) -> Map<String, Value> {
+    /// Each verification becomes a check: `{"command": ...}` for a behavior or when it has asserts, else the
+    /// plain string. Asserts need exactly one verification, or it would be open which one they belong to.
+    pub fn into_map(self) -> Result<Map<String, Value>, String> {
+        if !self.asserts.is_empty() && self.verification.len() != 1 {
+            return Err(
+                "asserts need exactly one verification; add further checks in the node file".into(),
+            );
+        }
         let mut m = Map::new();
         m.insert("id".into(), json!(self.id));
         m.insert("type".into(), json!(self.ty));
@@ -536,17 +544,19 @@ impl NodeSpec {
             }
         }
         if !self.verification.is_empty() {
-            let v = if self.ty == "behavior" {
-                json!(self.verification.join("; "))
-            } else {
-                json!(self.verification)
+            let structured = self.ty == "behavior" || !self.asserts.is_empty();
+            let check = |v: &String| match (structured, self.asserts.is_empty()) {
+                (false, _) => json!(v),
+                (true, true) => json!({"command": v}),
+                (true, false) => json!({"command": v, "asserts": self.asserts}),
             };
-            m.insert("verification".into(), v);
+            let checks: Vec<Value> = self.verification.iter().map(check).collect();
+            m.insert("verification".into(), json!(checks));
         }
         if let Some(r) = self.rationale {
             m.insert("metadata".into(), json!({"rationale": r}));
         }
-        m
+        Ok(m)
     }
 }
 
@@ -575,6 +585,7 @@ mod tests {
             ..Default::default()
         }
         .into_map()
+        .unwrap()
     }
 
     #[test]
@@ -619,6 +630,7 @@ mod tests {
             ..Default::default()
         }
         .into_map()
+        .unwrap()
     }
 
     #[test]

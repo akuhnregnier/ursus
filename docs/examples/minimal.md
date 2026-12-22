@@ -43,7 +43,7 @@ specgraph/
   "type": "behavior",
   "title": "Add Todo Item",
   "expectation": "When the user submits a non-empty title, the item appears at the end of the list.",
-  "verification": "npm test -- --grep TODO-01"
+  "verification": [{ "command": "npm test -- --grep TODO-01" }]
 }
 ```
 
@@ -56,7 +56,12 @@ specgraph/
   "title": "Complete Todo Item",
   "expectation": "When the user clicks the checkbox of an item, the item is marked as complete.",
   "constraints": ["Completed items remain in the list"],
-  "verification": "npm test -- --grep TODO-02",
+  "verification": [
+    {
+      "command": "npm test -- --grep TODO-02",
+      "asserts": ["the item is shown as complete", "it is still in the list"]
+    }
+  ],
   "links": { "depends_on": ["TODO-01"] }
 }
 ```

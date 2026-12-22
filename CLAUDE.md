@@ -7,7 +7,7 @@ Validate, inspect and edit spec graphs (`graph.json` + `nodes/`); Plan: `~/wiki/
 - Core stays pure and lean: reuse crates (`serde_json` with `preserve_order`, `jsonschema`, `sha2`); add dependencies only when needed.
 - Co-located unit tests are fine; integration tests and golden DATA live under `crates/*/tests/`.
 - Golden data (`crates/ursus-core/tests/golden/`, README there) is never regenerated: to change behaviour edit the data deliberately and say why in that README. Golden tests run in plain `cargo test` (no node, no network).
-- Schema ids: ours are `https://ursus.invalid/schemas/*.schema.json` (never fetched); `$schema`, when present, must be exactly the ursus id of its document kind, any other id (also the former legacy ones) is a schema error, no backwards compatibility. Golden data: see the golden README (counts live there, not here).
+- Schema ids: ours are `https://ursus.invalid/schemas/*.schema.json` (never fetched); A behavior's `verification` is a list of checks (`command`, `asserts`), never a string. `$schema`, when present, must be exactly the ursus id of its document kind, any other id (also the former legacy ones) is a schema error, no backwards compatibility. Golden data: see the golden README (counts live there, not here).
 - Writes go through `ursus_core::edit::Dir` only: node file + index entry (`expectedType`, `sha256` if the index uses it) change together; files are 2-space JSON + trailing newline (`ursus fmt --check`).
 
 ## Map

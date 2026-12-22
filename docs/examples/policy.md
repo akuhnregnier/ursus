@@ -23,7 +23,7 @@ One policy states a rule once; it applies to everything the feature contains. Be
   "title": "Search Notes",
   "expectation": "When the user types a query, notes containing the words are listed.",
   "constraints": ["Results appear within 200 ms for 10000 notes"],
-  "verification": "npm test -- --grep NOTES-02",
+  "verification": [{ "command": "npm test -- --grep NOTES-02" }],
   "links": { "depends_on": ["NOTES-01"] }
 }
 ```

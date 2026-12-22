@@ -3,17 +3,16 @@
 //! Complements the JSON Schemas (shape of single documents) with graph-level rules: unique ids, node files
 //! present and consistent with their index entry, link targets that exist, no self links, acyclic
 //! `depends_on`, acyclic `contains`, the layer/foundation dependency rules, the `implements` /
-//! `verified_by` node-type rules, no orphans, unambiguous layer-propagated decisions, hash (tamper)
+//! `verified_by` node-type rules, no orphans, hash (tamper)
 //! checks and `derived_from` pins. Behaviour is pinned by the golden fixtures in
 //! `tests/golden/` (see the README there).
 //!
 //! The checker works on in-memory data through [`Files`], so it is not tied to the file system;
 //! [`check_dir`] is the native convenience wrapper.
-use crate::model::Graph;
 use crate::specdir::SpecDir;
-use serde_json::{json, Map, Value};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 pub use crate::vocab::{FOUNDATION_DEPENDS_ALLOWED, IMPLEMENTS_ALLOWED, VERIFIED_BY_ALLOWED};
@@ -411,15 +410,6 @@ pub fn check(graph: &Value, files: &dyn Files, strict: bool) -> Report {
         }
     }
 
-    for (node, category) in ambiguous_propagation(&nodes) {
-        out.err(
-            "ambiguous_propagation",
-            &node,
-            Some(&category),
-            format!("{node} inherits several active decisions of category {category} through layers; disambiguate with supersedes or the dependency structure"),
-        );
-    }
-
     // derived_from pins.
     for (id, node) in &nodes {
         let derived = node
@@ -509,41 +499,4 @@ fn find_cycle<'a>(deps: &[(&'a str, Vec<&'a str>)]) -> Option<Vec<&'a str>> {
     let mut stack = Vec::new();
     deps.iter()
         .find_map(|(k, _)| dfs(k, &adj, &mut mark, &mut stack))
-}
-
-/// `(node, category)` pairs where a node inherits more than one active decision of the same category
-/// through the layers it depends on (after `supersedes` pruning).
-fn ambiguous_propagation(nodes: &[(&str, Value)]) -> Vec<(String, String)> {
-    let mut map = Map::new();
-    let mut refs = Vec::new();
-    for (id, n) in nodes {
-        let mut n = n.clone();
-        n["id"] = json!(id);
-        refs.push(json!({"id": id}));
-        map.insert((*id).to_owned(), n);
-    }
-    let bundle = json!({"graph": {"nodes": refs}, "nodes": map});
-    let Ok(g) = Graph::from_bundle(&bundle) else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for i in 0..g.nodes.len() {
-        let mut by_cat: BTreeMap<String, BTreeSet<usize>> = BTreeMap::new();
-        for d in crate::constraints::propagated_decisions(&g, i) {
-            if let Some(cat) = g.nodes[d.decision]
-                .data
-                .get("category")
-                .and_then(Value::as_str)
-            {
-                by_cat.entry(cat.to_owned()).or_default().insert(d.decision);
-            }
-        }
-        out.extend(
-            by_cat
-                .into_iter()
-                .filter(|(_, ds)| ds.len() > 1)
-                .map(|(c, _)| (g.nodes[i].id.clone(), c)),
-        );
-    }
-    out
 }

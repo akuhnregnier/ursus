@@ -67,7 +67,7 @@ No upstream example graph uses `verified_by` at all, so the pairs marked "silent
 - A policy **constrains** the smallest grouping that covers everything it applies to.
 - A behavior **implements** the domain or API contract it realises; for example `RECIPES-01` implements `DOM-RECIPE-01` and `API-RECIPES-01` in the layered example graph.
 - A behavior may be **verified_by** a policy or pipeline node that checks it (`RECIPES-02` is `verified_by` `POL-PERF-01` in the same graph).
-- A new decision **supersedes** the one it replaces, which keeps both in history while resolving [ambiguity](layers.md#ambiguous-decisions).
+- A new decision **supersedes** the one it replaces, which keeps both in history while only the new one still [propagates](layers.md#several-decisions).
 
 ## Checks on `depends_on`
 

@@ -16,7 +16,7 @@ The graph is the contract between a person and an agent: people decide what the 
 
     A unit of work is often several nodes or a feature: `ursus context A B C`, or `ursus context FEATURE --subtree`, prints shared rules once.
 3. **Implement** only what the node says. Anything others could notice that is not in the graph is a decision for a person. If nobody can answer, the agent chooses, writes the choice into the graph in the same commit and lists it under `Open decisions:`; the same goes for nodes that contradict each other or the code.
-4. **Verify** by running the node's `verification`, and the verification of each effective constraint's source. If a verification is weak (see [minimalism](minimalism.md#2-executable-verification): a string grep, a filter that can match nothing, a check that passes without the behavior), strengthen it in the same change instead of trusting it.
+4. **Verify** by running every check in the node's `verification`, making sure that each of its `asserts` is covered by a test, and the verification of each effective constraint's source. If a verification is weak (see [minimalism](minimalism.md#2-executable-verification): a string grep, a filter that can match nothing, a check that passes without the behavior), strengthen it in the same change instead of trusting it.
 5. **Update the graph in the same commit.** If the work changed what the spec says, edit the nodes in the commit that changes the code (see [Keep spec and code in one commit](#keep-spec-and-code-in-one-commit)), and run `ursus affected` on every node you changed ([After changing any node](#after-changing-any-node-run-affected)).
 6. **Check the graph** with `--strict` if the work touched it.
 
@@ -25,7 +25,7 @@ The graph is the contract between a person and an agent: people decide what the 
 1. State the change as a node or an edge edit, never as prose in the code.
 2. Prefer editing an existing node to adding one ([minimalism](minimalism.md)).
 3. Add a link only in the source node; never write inverses.
-4. If a decision replaces another, add the new decision with `supersedes` instead of editing history, so layer propagation stays unambiguous. Reword the superseded decision's `verification` to what still holds, so it does not contradict its successor.
+4. If a decision replaces another, add the new decision with `supersedes` instead of editing history, so that only the new one still reaches other nodes through layers. Reword the superseded decision's `verification` to what still holds, so it does not contradict its successor.
 5. Run the check; fix every finding at its code ([error codes](validation.md#integrity-codes)).
 6. If nodes pinned by others changed, update the dependents' pins deliberately (a stale pin is the signal that the derived work must be revisited).
 

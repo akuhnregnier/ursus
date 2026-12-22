@@ -1,6 +1,6 @@
 # Layers and supersedes
 
-A `DATA` layer holds two decisions of category `stack`. A feature `NOTES` depends on the layer. Without further structure the graph is ambiguous.
+A `DATA` layer holds two decisions of category `stack`. A feature `NOTES` depends on the layer. Without further structure both apply, although they compete.
 
 `nodes/layers/DATA.json`:
 
@@ -60,18 +60,7 @@ A `DATA` layer holds two decisions of category `stack`. A feature `NOTES` depend
 
 ## The problem
 
-`check --strict` fails:
-
-```text
-ERROR [ambiguous_propagation] FND-REPO-01 inherits several active decisions of category stack through layers; ...
-ERROR [ambiguous_propagation] DEC-DATA-01 inherits several active decisions of category stack through layers; ...
-ERROR [ambiguous_propagation] DEC-DATA-02 inherits several active decisions of category stack through layers; ...
-ERROR [ambiguous_propagation] NOTES inherits several active decisions of category stack through layers; ...
-ERROR [ambiguous_propagation] NOTES-01 inherits several active decisions of category stack through layers; ...
-FAIL: 5 error(s), 0 warning(s)
-```
-
-One finding per affected node: the nodes inside the layer and every node that reaches it. `NOTES-01` reaches `DATA` at distance 2 (`NOTES-01` -> parent `NOTES` -> `depends_on` `DATA`).
+`check --strict` passes, but `ursus context NOTES-01` lists both `DEC-DATA-01` and `DEC-DATA-02` as rules, and they contradict each other: one says SQLite, the other PostgreSQL. `NOTES-01` reaches `DATA` at distance 2 (`NOTES-01` -> parent `NOTES` -> `depends_on` `DATA`). No check can see this; a reader or the `ursus-review` skill does.
 
 ## The fix
 
@@ -81,7 +70,7 @@ State which decision wins. Add to `DEC-DATA-02`:
 "links": { "constrains": ["DATA"], "supersedes": ["DEC-DATA-01"] }
 ```
 
-`check --strict` now reports `0 error(s), 0 warning(s)`.
+`ursus context NOTES-01` now lists `DEC-DATA-02` only.
 
 ## Resulting effective constraints on `NOTES-01`
 
@@ -91,4 +80,4 @@ By the [layer rule](../constraints.md#layer-rule-through-dependencies-on-layers)
 - `DEC-DATA-01` is **not** present: it is superseded within the layer-propagated set and pruned.
 
 !!! note
-    If you wanted both decisions (for instance one per environment), they would need different categories; two active decisions of one category in reach of the same node are always ambiguous.
+    Decisions that do not compete need nothing: a third one for the web framework, also of category `stack`, would reach `NOTES-01` next to `DEC-DATA-02`.

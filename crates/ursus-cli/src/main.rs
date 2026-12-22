@@ -37,6 +37,8 @@ struct Cli {
 }
 
 #[derive(Subcommand)]
+// parsed once per run, so its size does not matter
+#[allow(clippy::large_enum_variant)]
 enum Cmd {
     /// JSON Schemas + integrity checks. Exit 0 ok, 1 findings.
     Check {
@@ -105,9 +107,12 @@ enum Cmd {
         category: Option<String>,
         #[arg(long)]
         severity: Option<String>,
-        /// Verification entry (repeatable; a behavior takes them joined into one string).
+        /// What to run to verify the node (repeatable).
         #[arg(long)]
         verification: Vec<String>,
+        /// A property the verification must prove (repeatable; needs exactly one --verification).
+        #[arg(long = "assert", value_name = "PROPERTY")]
+        asserts: Vec<String>,
         #[arg(long)]
         rationale: Option<String>,
         /// Add `PARENT contains ID`.
@@ -422,7 +427,7 @@ fn run(cli: Cli) -> Result<u8, String> {
             description: Some(description),
             ..Default::default()
         };
-        let root = Dir::init(&cli.graph.unwrap_or_else(|| ".".into()), spec.into_map())?;
+        let root = Dir::init(&cli.graph.unwrap_or_else(|| ".".into()), spec.into_map()?)?;
         println!("started {}", root.display());
         return Ok(0);
     }
@@ -473,6 +478,7 @@ fn run(cli: Cli) -> Result<u8, String> {
             category,
             severity,
             verification,
+            asserts,
             rationale,
             parent,
         } => {
@@ -486,9 +492,10 @@ fn run(cli: Cli) -> Result<u8, String> {
                 category,
                 severity,
                 verification,
+                asserts,
                 rationale,
             };
-            let rel = Dir::open(dir)?.new_node(spec.into_map(), parent.as_deref())?;
+            let rel = Dir::open(dir)?.new_node(spec.into_map()?, parent.as_deref())?;
             println!("created {rel}");
         }
         Cmd::Link { from, edge, to } => {

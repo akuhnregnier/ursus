@@ -17,11 +17,12 @@ Prefer a command, HTTP check or test name over prose. A node that cannot be veri
 
 - it greps for a string, counts matches or tests that a file exists, which proves text is present and not that the behavior works;
 - its test filter or name selects no test and still exits 0 (a renamed test, a regex special character such as `+`, a runner that treats zero tests as a pass), or it names a test that no longer exists. Check by listing what it selects, with whatever the project's test runner offers (for example `pytest --collect-only`, `vitest list -t T`, `cargo test -- --list FILTER`); a filter that selects the test asserting the outcome is not weak for being a filter;
+- it has `asserts` that no test it runs covers;
 - it exercises something nearby (a build, a different case) instead of the stated outcome;
 - it passes both before and after the change that the node describes. Check it: keep the new tests, put the code back as it was before the change (`git stash`/`git checkout BASE -- <changed source files>`), run the verification (it must fail), then restore the code. If it fails only because the code did not exist yet (an import or compile error), this says nothing, and only the next check does;
 - it does not pin a property the node states (whole words, an ordering, a bound, case rules): changing the one line that implements that property leaves it passing. Check each stated property this way (a mutation check): the test must fail because of that change, not because of a busy port or a type error. Then restore the code.
 
-**Before the code exists** there is nothing to run. Then the `verification` names the test to be written and an assertion for each property the node states; a stated property without one is a gap.
+**Before the code exists** there is nothing to run. Then `command` names the test to be written and `asserts` one entry for each property the node states; a stated property without one is a gap.
 
 Prefer one targeted test that asserts the outcome, with a name that cannot silently drift from the node.
 
@@ -58,5 +59,5 @@ A node derived from an artifact or another node carries a pin; a stale or missin
 - [ ] Every new node is needed: removing it would let an implementation diverge or a check disappear.
 - [ ] Every behavior has a runnable verification that is not weak (it fails if the behavior breaks).
 - [ ] No rule is stated twice; shared rules are constrainers on a grouping node. A behavior that `implements` a domain node may restate the domain invariant it makes testable (with its own verification); that is not a second statement of the rule.
-- [ ] Each decision has a rationale and no ambiguity with other decisions of its category in reachable layers.
+- [ ] Each decision has a rationale and does not compete with another active decision that reaches the same nodes; if it does, one supersedes the other.
 - [ ] `check --strict` passes.

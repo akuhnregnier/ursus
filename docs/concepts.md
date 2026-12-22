@@ -9,7 +9,7 @@
 | **Edge** | A typed, directed link from one node to another, stored in the source node under `links`. |
 | **Grouping node** | A `feature` or `layer`. Carries a `description`, no normative content. |
 | **Contract-shaped node** | A node with a `statement` and a list of `verification` checks (decision, domain, policy, foundation and the extension types). |
-| **Behavior** | A node with an `expectation` (one trigger, one behavior, one outcome) and one `verification` string. |
+| **Behavior** | A node with an `expectation` (one trigger, one behavior, one outcome) and a list of `verification` checks: what to run and what it must prove. |
 | **Constraint** | A requirement that applies to a node: either an own `constraints[]` string, or the content of a node that `constrains` it, possibly through ancestors or layers. |
 | **Pin** | A `{id, sha256}` record in a node's `pins`, fixing the version of a source it was `derived_from`. |
 

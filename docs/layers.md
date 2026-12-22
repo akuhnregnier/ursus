@@ -34,9 +34,9 @@ Rules:
 - Layer ids are at most 20 characters; layers carry a `description` and no normative fields.
 - Layers may depend on other layers or foundations, and on any node type other than `feature`.
 
-### Ambiguous decisions
+### Several decisions
 
-Each `decision` has a `category` (`architecture`, `stack`, `pattern`, `interface`). A node may inherit at most one active decision per category through layers. Two decisions in the same category inside the layers a node reaches make `ambiguous_propagation`; the finding is reported for every node that inherits both (including the layer's own contained nodes), not just once. Fix it with `supersedes`; see the [worked example](examples/layers.md).
+A node inherits every active decision in the layers it reaches; a web framework and a database next to each other are normal, also with the same `category`. When a decision replaces another, say so with `supersedes`: only the new one is then inherited ([worked example](examples/layers.md)). Two decisions that compete without `supersedes` (two databases for the same data) are not reported by `check`, since telling them from unrelated ones takes reading; the `ursus-review` skill looks for them.
 
 ## Foundations
 

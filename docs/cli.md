@@ -49,7 +49,7 @@ Runs the JSON Schemas (`graph.json`, every node, and `graph.index.json` or `mani
 
 - `--strict`: Turns `pin_missing` (a `derived_from` link without a pin) from a warning into an error.
 
-Error codes: `duplicate_id`, `invalid_ref`, `missing_path`, `root_missing`, `missing_file`, `parse_error`, `not_object`, `id_mismatch`, `expected_type_mismatch`, `sha256_mismatch`, `links_not_object`, `links_not_array`, `invalid_target`, `self_link`, `missing_target`, `layer_depends_feature`, `foundation_depends_invalid`, `depends_on_cycle`, `contains_cycle`, `implements_invalid`, `verified_by_invalid`, `orphan`, `ambiguous_propagation`, `pin_missing`, `pin_mismatch`, `schema`. See [Validation and error codes](validation.md) for what each one means.
+Error codes: `duplicate_id`, `invalid_ref`, `missing_path`, `root_missing`, `missing_file`, `parse_error`, `not_object`, `id_mismatch`, `expected_type_mismatch`, `sha256_mismatch`, `links_not_object`, `links_not_array`, `invalid_target`, `self_link`, `missing_target`, `layer_depends_feature`, `foundation_depends_invalid`, `depends_on_cycle`, `contains_cycle`, `implements_invalid`, `verified_by_invalid`, `orphan`, `pin_missing`, `pin_mismatch`, `schema`. See [Validation and error codes](validation.md) for what each one means.
 
 !!! example
     ```text
@@ -126,7 +126,7 @@ With `--staged MSGFILE` it checks the staged change against that message file in
 
 ```text
 ursus new TYPE ID --title T [--description D] [--expectation E] [--statement S]
-          [--category C] [--severity hard|soft] [--verification V]...
+          [--category C] [--severity hard|soft] [--verification V]... [--assert P]...
           [--rationale R] [--parent P] [-g PATH]
 ```
 
@@ -142,7 +142,7 @@ The node is validated against the node schema before anything is written. An inv
 | `policy` | `statement`, `severity`, `verification` |
 | other contract types | `statement` and `verification` |
 
-Several `--verification` values are joined with `; ` for a behavior. The id matches `^[A-Z][A-Z0-9-]*`. Features and layers are limited to 20 characters.
+Each `--verification` becomes one [check](node-types.md#verification-entries). `--assert` (repeatable) states a property that the check must prove; it needs exactly one `--verification`, further checks with their own `asserts` go into the node file. The id matches `^[A-Z][A-Z0-9-]*`. Features and layers are limited to 20 characters.
 
 !!! note
     The index entry gets a `sha256` only when the index already uses one.

@@ -11,7 +11,7 @@ Status: proposal, nothing has run. Round one: [REPORT.md](REPORT.md). It changed
 
 ## Track A: change an existing graph and its code
 
-Start: the open arm's result of round one, rebuilt from the pinned original plus `bases/CASE.patch`. Code and graph agree there, apart from weaknesses that the reviews found and nobody fixed.
+Start: the open arm's result of round one, rebuilt from the pinned original plus `bases/CASE.patch`. Code and graph agree there, apart from weaknesses that the reviews found and nobody fixed. The behaviors' `verification` strings were split into `command` and `asserts` afterwards, word for word, for the current format.
 
 | Case | Request (short) | Why it is hard for the graph |
 |---|---|---|
@@ -95,9 +95,7 @@ Cheaper: leaving out the repeated runs brings it to about 50 USD, but then diffe
 
 Left as they are, since each needs a decision and the round will show how much it matters:
 
-- Two decisions of category `stack` in one layer (web framework, database) are an error (`ambiguous_propagation`). Track B will run into it.
 - `new` cannot set constraints or create several nodes at once.
-- A behavior's verification is one string that mixes command and assertions.
 
 ## Prediction, to be checked against
 

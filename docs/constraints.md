@@ -48,9 +48,9 @@ Decisions inside a layer's closure are reported as **propagated decisions** (the
 
 Among the layer-propagated constrainers and decisions, any that is a `supersedes` target of another propagated one (transitively) is removed. This pruning applies **only to the layer-propagated part**: a constrainer that applies by the direct rule stays.
 
-### Ambiguity
+### Competing decisions
 
-If a node inherits more than one active (non-superseded) decision of the same `category` through layers, that is the integrity error `ambiguous_propagation`. Resolve it with `supersedes` or by changing the dependency structure. See [Layers and foundations](layers.md#ambiguous-decisions) and the [worked example](examples/layers.md).
+All remaining decisions apply, also several of one `category`. If two of them contradict each other, one has to `supersede` the other; see [Several decisions](layers.md#several-decisions).
 
 ## Result ordering and provenance
 
