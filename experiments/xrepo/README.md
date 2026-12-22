@@ -47,7 +47,7 @@ folder for its work log. This repository, the hidden tests, other checkouts, oth
 no path, variable, database or commit is named after a stage or an arm. Prompts read like ordinary assignments. Only the evaluator
 knows the setup; it is not a subject. `blindcheck` greps every transcript for signs that an agent saw through it.
 
-Results of round one: [REPORT.md](REPORT.md).
+Results of round one: [REPORT.md](REPORT.md). Its finished code and graphs, as patches on the pinned originals: `bases/`. Design of round two: [ROUND2.md](ROUND2.md).
 
 ## What is recorded (`runs/rN/<case>/`)
 

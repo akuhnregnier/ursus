@@ -93,6 +93,8 @@ All skills show how to list selected tests only for `cargo` or Playwright. Nothi
 
 ## Proposal
 
+Since then: items 1 to 4 and 6 are done in ursus (`context` for a unit is 204k instead of 559k characters over all briefs of this round, now with the rules that were missing). Item 5 is open. Round two: [ROUND2.md](ROUND2.md).
+
 **First, fix in ursus**, in this order:
 
 1. `context`: include `constraints[]`, `implements` targets and the verification of rule nodes (A1, A2, A4); let `affected` follow `implements` (A3).
