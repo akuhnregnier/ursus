@@ -118,7 +118,7 @@ ursus sync [RANGE] --code PATH... [--staged MSGFILE] [-g PATH]
 Checks that code and spec change together, using git. Every commit in `RANGE` (a git range, default `HEAD^..HEAD`; merges skipped) that touches a `--code` path (repo-relative prefix, repeatable) must also touch the graph directory, or carry a trailer in its message:
 
 - `Spec: none (<reason>)`: the change alters no behaviour. The reason is required.
-- `Spec: ID[, ID...]`: existing nodes already cover the change unedited. Every id must exist in the graph.
+- `Spec: ID[, ID...]`: existing nodes already cover the change unedited. Every id must exist in the graph as of that commit, so removing or renaming a node later does not break older commits.
 
 With `--staged MSGFILE` it checks the staged change against that message file instead (lines starting with `#` ignored), so it can run as a `commit-msg` hook. Exit `0` ok, `1` with each offending commit and the reason on stderr, `2` on usage or git errors. Which paths are code is the project's call; ursus only checks that touching them is accompanied by the graph.
 
@@ -160,6 +160,31 @@ Edits `FROM`'s `links.EDGE`. `EDGE` is one of `contains`, `depends_on`, `constra
 - Both commands are idempotent. Linking twice prints `already linked`; unlinking a missing link prints `no such link`.
 - `unlink` removes empty link lists and an empty `links` object.
 - The index `sha256` follows the change.
+
+### `remove`
+
+```text
+ursus remove ID [--unlink] [-g PATH]
+```
+
+Deletes the node file, its index entry, its own links and the `contains` links to it.
+
+- While any other link points to the node, it refuses (exit `2`, nothing written) and lists those links: each is a statement of the linking node, which has to be changed first. `--unlink` drops them, and pins on the node, instead.
+- It refuses for the graph's `root` and for the last node.
+- It prints the links that went, members that are in no group any more, and `text still names ID: NODE FIELD` for every text that mentions the id.
+
+When to remove and when to supersede: [workflow](workflow.md#remove-or-rename-a-node).
+
+### `rename`
+
+```text
+ursus rename OLD NEW [-g PATH]
+```
+
+Changes the id in the node, the index, every link and pin, and the graph's `root`. The file moves along when it is named after the id. Refuses when `NEW` exists or is not a valid id for the type.
+
+- Text is not rewritten, since an id in it can be part of a command or a test name. Each place is printed as `text still names OLD: NODE FIELD`.
+- Pins on the renamed node, and on nodes whose links changed, become stale, because those files changed: run [`pin`](#pin) if they were current before.
 
 ### `fmt`
 

@@ -10,6 +10,14 @@ fn under(path: &str, prefix: &str) -> bool {
     p.is_empty() || path == p || path.strip_prefix(p).is_some_and(|r| r.starts_with('/'))
 }
 
+/// The node ids in the text of a `graph.json` (none when it is not one).
+pub fn index_ids(text: &str) -> Vec<String> {
+    let index: serde_json::Value = serde_json::from_str(text).unwrap_or_default();
+    let refs = index["nodes"].as_array().into_iter().flatten();
+    refs.filter_map(|r| Some(r["id"].as_str()?.to_owned()))
+        .collect()
+}
+
 /// Why `files` + `message` break the rule, or `Ok`. `spec_prefix` is the graph directory relative to the repo
 /// root (empty when `graph.json` sits at the root, then only `graph.json` and `nodes/` count); `code` are path
 /// prefixes whose change needs a spec change; `known` says whether a node id exists.

@@ -1,7 +1,7 @@
 //! `ursus`: validate, inspect and edit a specgraph directory. Logic lives in `ursus-core`; this is argument
 //! parsing and printing. Exit codes: 0 ok, 1 findings, 2 unreadable / bad usage.
 use clap::{Parser, Subcommand};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use ursus_core::edit::{Dir, NodeSpec};
 use ursus_core::query::{self, search_text};
@@ -126,6 +126,15 @@ enum Cmd {
         edge: String,
         to: String,
     },
+    /// Delete a node and its place in groups. Refuses while other nodes link to it.
+    Remove {
+        id: String,
+        /// Drop the links (and pins) of those other nodes too.
+        #[arg(long)]
+        unlink: bool,
+    },
+    /// Give a node another id, in its file, the index and every link and pin.
+    Rename { old: String, new: String },
     /// Canonical formatting of every file and refreshed index sha256 values. `--check` only reports.
     Fmt {
         #[arg(long)]
@@ -171,6 +180,14 @@ fn show(g: &Graph, id: &str, as_json: bool) -> Result<(), String> {
         for (src, ty, tgt) in g.dangling.iter().filter(|d| d.0 == id) {
             println!("--- dangling: {src} {ty} -> {tgt}");
         }
+    }
+    Ok(())
+}
+
+/// The text that still names an id that is gone; ids in prose are for the author to judge.
+fn print_mentions(dir: &Path, id: &str) -> Result<(), String> {
+    for (node, field) in query::mentions(&Graph::from_dir(dir)?, id) {
+        println!("text still names {id}: {node} {field}");
     }
     Ok(())
 }
@@ -290,7 +307,7 @@ fn stats(g: &Graph, as_json: bool) {
         .for_each(|(k, v)| println!("  {k}\t{v}"));
 }
 
-fn git(root: &std::path::Path, args: &[&str]) -> Result<String, String> {
+fn git(root: &Path, args: &[&str]) -> Result<String, String> {
     let o = std::process::Command::new("git")
         .arg("-C")
         .arg(root)
@@ -310,12 +327,11 @@ fn git(root: &std::path::Path, args: &[&str]) -> Result<String, String> {
 /// `ursus sync`: every commit in `range` (or the staged change with a message file) that touches `code` must
 /// touch the graph or carry a `Spec:` trailer. Exit 1 lists the offending commits.
 fn sync(
-    dir: &std::path::Path,
+    dir: &Path,
     range: Option<String>,
     code: &[String],
     staged: Option<PathBuf>,
 ) -> Result<u8, String> {
-    let g = Graph::from_dir(dir)?;
     let gdir = ursus_core::specdir::find_graph_dir(dir)?
         .canonicalize()
         .map_err(|e| e.to_string())?;
@@ -327,10 +343,10 @@ fn sync(
         .map_err(|_| "the graph is outside the git repository".to_string())?
         .to_string_lossy()
         .into_owned();
-    let known = |id: &str| g.index_of(id).is_some();
     let lines = |s: String| s.lines().map(str::to_owned).collect::<Vec<_>>();
-    // (label, files, message)
-    let mut changes: Vec<(String, Vec<String>, String)> = Vec::new();
+    // (label, files, message, the graph's index at that point: a node may be gone or renamed since)
+    let mut changes: Vec<(String, Vec<String>, String, String)> = Vec::new();
+    let index = gdir.join("graph.json");
     if let Some(msg) = staged {
         let message: String = std::fs::read_to_string(&msg)
             .map_err(|e| format!("{}: {e}", msg.display()))?
@@ -342,6 +358,7 @@ fn sync(
             "staged change".into(),
             lines(git(&top, &["diff", "--cached", "--name-only"])?),
             message,
+            std::fs::read_to_string(&index).map_err(|e| format!("{}: {e}", index.display()))?,
         ));
     } else {
         let range = range.unwrap_or_else(|| "HEAD^..HEAD".into());
@@ -362,11 +379,21 @@ fn sync(
             )?);
             let msg = git(&top, &["show", "-s", "--format=%B", &c])?;
             let subject = msg.lines().next().unwrap_or("").to_owned();
-            changes.push((format!("{} {subject}", &c[..c.len().min(8)]), files, msg));
+            // no index: the commit is older than the graph, so no id was known
+            let path = format!("{c}:{}", Path::new(&prefix).join("graph.json").display());
+            let then = git(&top, &["show", &path]).unwrap_or_default();
+            changes.push((
+                format!("{} {subject}", &c[..c.len().min(8)]),
+                files,
+                msg,
+                then,
+            ));
         }
     }
     let mut bad = 0;
-    for (label, files, message) in &changes {
+    for (label, files, message, index) in &changes {
+        let ids = ursus_core::sync::index_ids(index);
+        let known = |id: &str| ids.iter().any(|i| i == id);
         if let Err(why) = ursus_core::sync::check_change(files, message, &prefix, code, &known) {
             eprintln!("{label}: {why}");
             bad += 1;
@@ -401,7 +428,7 @@ fn run(cli: Cli) -> Result<u8, String> {
     }
     let dir = &match cli.graph {
         Some(d) => d,
-        None => specdir::discover(std::path::Path::new("."))?,
+        None => specdir::discover(Path::new("."))?,
     };
     match cli.cmd {
         Cmd::Init { .. } => unreachable!("handled above"),
@@ -471,6 +498,25 @@ fn run(cli: Cli) -> Result<u8, String> {
         Cmd::Unlink { from, edge, to } => {
             let removed = Dir::open(dir)?.unlink(&from, &edge, &to)?;
             println!("{}", if removed { "unlinked" } else { "no such link" });
+        }
+        Cmd::Remove { id, unlink } => {
+            let r = Dir::open(dir)?.remove(&id, unlink)?;
+            println!("removed {}", r.path);
+            for (from, edge) in &r.unlinked {
+                println!("unlinked {from} {edge} {id}");
+            }
+            for m in &r.ungrouped {
+                println!("in no group any more: {m}");
+            }
+            print_mentions(dir, &id)?;
+        }
+        Cmd::Rename { old, new } => {
+            let changed = Dir::open(dir)?.rename(&old, &new)?;
+            println!("renamed {old} to {new}");
+            changed
+                .iter()
+                .for_each(|n| println!("updated links of {n}"));
+            print_mentions(dir, &old)?;
         }
         Cmd::Fmt { check } => {
             if check {

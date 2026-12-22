@@ -29,6 +29,28 @@ The graph is the contract between a person and an agent: people decide what the 
 5. Run the check; fix every finding at its code ([error codes](validation.md#integrity-codes)).
 6. If nodes pinned by others changed, update the dependents' pins deliberately (a stale pin is the signal that the derived work must be revisited).
 
+## Remove or rename a node
+
+| Situation | Do |
+|---|---|
+| The behavior, contract or rule is no longer wanted | `ursus remove`, in the commit that removes the code and its tests |
+| A decision is replaced by another | keep it; the new decision `supersedes` it |
+| The fact stays, its text changes | edit the node |
+| Two nodes say the same | move what only one of them says into the other, point the links there, remove the empty one |
+| The id is wrong or misleading | `ursus rename`; not for a mere change of title or order, since commits, tests and people refer to ids |
+
+Before removing:
+
+1. `ursus affected ID` and `ursus show ID`. This has to come first: once the node is gone, nothing lists what it reached.
+2. Change every node that relied on it: reword it, or link it to what takes the place. Then `ursus remove ID` goes through. `--unlink` is for links that carry no meaning any more; it is not a way around reading those nodes.
+3. For a feature or layer, move its members to another group or remove them first.
+
+Afterwards, for both commands:
+
+1. Edit each text the command lists as still naming the old id. In a `verification`, first check whether the id is part of a test name.
+2. Search the repository outside the graph for the old id (test names, comments, docs) and change what refers to the node. Commit messages stay as they are.
+3. `ursus check --strict`, and `ursus pin` if it reports stale pins that were current before.
+
 ## Keep spec and code in one commit
 
 A change to behaviour lands as one commit that edits the code and the graph nodes it affects. Spec first, code first or both together is the author's choice; the commit is what must carry both, so history never holds code the graph does not describe (or the reverse).

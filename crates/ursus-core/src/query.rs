@@ -458,31 +458,47 @@ pub fn context(g: &Graph, wanted: &[usize]) -> Brief {
     }
 }
 
-/// Nodes whose id stands in the text fields of `node` (not in its links). Only ids with a `-` count: a plain
-/// capitalised word is too often just a word.
-fn named_nodes(g: &Graph, node: &Value) -> Vec<usize> {
+/// Calls `f` with each id-like word (letters, digits and `-`) in the text fields of `node`, and the field.
+/// Its own id, type and links are not text.
+fn text_words(node: &Value, mut f: impl FnMut(&str, &str)) {
     fn walk(v: &Value, f: &mut impl FnMut(&str)) {
         match v {
-            Value::String(s) => f(s),
+            Value::String(s) => s
+                .split(|c: char| !c.is_ascii_alphanumeric() && c != '-')
+                .for_each(|w| f(w.trim_matches('-'))),
             Value::Array(a) => a.iter().for_each(|x| walk(x, f)),
             Value::Object(o) => o.values().for_each(|x| walk(x, f)),
             _ => {}
         }
     }
+    let skip = ["$schema", "id", "type", "links", "pins"];
+    for (k, v) in node.as_object().into_iter().flatten() {
+        if !skip.contains(&k.as_str()) {
+            walk(v, &mut |w| f(k, w));
+        }
+    }
+}
+
+/// Nodes whose id stands in the text of `node`. Only ids with a `-` count: a plain capitalised word is too
+/// often just a word.
+fn named_nodes(g: &Graph, node: &Value) -> Vec<usize> {
     let mut out = vec![];
-    for (_, v) in node
-        .as_object()
-        .into_iter()
-        .flatten()
-        .filter(|(k, _)| *k != "links")
-    {
-        walk(v, &mut |s| {
-            out.extend(
-                s.split(|c: char| !c.is_ascii_alphanumeric() && c != '-')
-                    .map(|w| w.trim_matches('-'))
-                    .filter(|w| w.contains('-'))
-                    .filter_map(|w| g.index_of(w)),
-            );
+    text_words(node, |_, w| {
+        out.extend(w.contains('-').then(|| g.index_of(w)).flatten());
+    });
+    out
+}
+
+/// Where text names `id` (which need not exist any more), as `(node id, field)`: what to reread after a node was
+/// removed or renamed.
+pub fn mentions(g: &Graph, id: &str) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = vec![];
+    for n in &g.nodes {
+        text_words(&n.data, |field, w| {
+            let hit = (n.id.clone(), field.to_owned());
+            if w == id && !out.contains(&hit) {
+                out.push(hit);
+            }
         });
     }
     out
@@ -669,6 +685,18 @@ mod tests {
             .collect();
         assert_eq!(rules, [("DEC-2", "layer"), ("DEC-1", "layer-decision")]);
         assert_eq!(ids(&c.referenced), ["DEC-2", "DEC-1", "L"]);
+    }
+
+    #[test]
+    fn mentions_finds_whole_ids_in_text_only() {
+        let g = unit();
+        let at = |id| mentions(&g, id);
+        assert_eq!(
+            at("DOM-FAR"),
+            [("B-1".to_owned(), "expectation".to_owned())]
+        );
+        assert!(at("DOM").is_empty(), "part of an id");
+        assert!(at("API-1").is_empty(), "a link is not text");
     }
 
     #[test]

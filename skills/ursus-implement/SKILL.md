@@ -20,6 +20,7 @@ Workflow background: docs `workflow.md`; constraint semantics: `constraints.md`.
     A weak verification is replaced in the same change, never extended. A test you add for a stated property belongs in the node's `verification`.
 5. **Record**, in the same commit as the code:
     - Every choice from step 3 that others could notice goes into the node it concerns (its `constraints`, or a new decision; skill `ursus-author`). List it under `Open decisions:` in the commit body too (one line each: choice, alternative, node), so that the person can overrule it; `Open decisions: none` if there were none.
+    - A task that takes a behavior away also takes away its code, its tests and its node (`ursus remove`, skill `ursus-author`).
     - After editing a node: `ursus affected ID`, review each listed node and act on it (docs `workflow.md#after-changing-any-node-run-affected`); `ursus pin` if pinned sources changed.
     - If the commit edits no node, it needs a trailer: `Spec: ID[, ID...]` names the nodes it implements as written; `Spec: none (<reason>)` says that no behaviour changes.
     - The graph holds no status; the outcome lives in code and git.

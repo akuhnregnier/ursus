@@ -1,6 +1,6 @@
 ---
 name: ursus-author
-description: Add or edit nodes and edges of a spec graph (graph.json + nodes/) with the ursus CLI. Use when asked to specify a behavior, decision, policy or feature, link nodes, change a node's text, or supersede a decision.
+description: Add, edit, remove or rename nodes and edges of a spec graph (graph.json + nodes/) with the ursus CLI. Use when asked to specify a behavior, decision, policy or feature, link nodes, change a node's text, drop or rename a node, or supersede a decision.
 ---
 
 # Author a spec graph
@@ -15,5 +15,9 @@ The graph is found from the current directory upwards; `-g PATH` names another o
 5. **Edit text** in the node JSON file directly (normative: `expectation`, `statement`, `constraints`, `verification`; rationale goes in `metadata`). Then `ursus fmt` and `ursus pin` (pins are not refreshed by `fmt`).
 6. **Spec ahead of code.** A node the code does not satisfy yet (a new behavior, a decision not carried out) has a verification that fails or names a missing test; by the one-commit rule it belongs in the commit that implements it. When asked for a spec-only change, say so to the person, write the verification as the exact test the implementer must add, and list each such node under `Open decisions:` in the commit body. A superseded decision's `verification` must not contradict its successor: reword it to what still holds, or say in the commit body that it now fails by design.
 7. **Same commit as the code.** A node edit that describes a code change goes into that change's commit (docs `workflow.md#keep-spec-and-code-in-one-commit`). After editing ANY node, run `ursus affected ID`, review each listed node and act on it in the same commit (`workflow.md#after-changing-any-node-run-affected`).
-8. **Read it as the implementer will.** `ursus context ID...` for the nodes that will be built together: is every rule they need there, does anything contradict, are the nodes under "Named in the text above but not included" linked if they are needed?
-9. **Done when** `ursus check --strict` prints `ok: 0 error(s), 0 warning(s)` and `ursus fmt --check` exits 0. A formatter of the repository that also rewrites JSON must leave the graph directory alone (docs `cli.md#fmt`). Fix each finding at its code (validation (docs `validation.md`)). Never add status fields.
+8. **Remove or rename** (docs `workflow.md#remove-or-rename-a-node`). A behavior, contract or rule that is no longer wanted: `ursus remove ID`, in the commit that removes its code and tests. Never leave it with a note that it is obsolete. A replaced decision stays and is superseded (step 4). Run `ursus affected ID` before removing, since nothing lists it afterwards.
+    - `remove` refuses while other nodes link to the node: reword or relink each of them first. `--unlink` only for links that no longer mean anything.
+    - `ursus rename OLD NEW` only when the id misleads.
+    - Both print `text still names ID: NODE FIELD`: edit each of these texts. Then search the rest of the repository for the old id.
+9. **Read it as the implementer will.** `ursus context ID...` for the nodes that will be built together: is every rule they need there, does anything contradict, are the nodes under "Named in the text above but not included" linked if they are needed?
+10. **Done when** `ursus check --strict` prints `ok: 0 error(s), 0 warning(s)` and `ursus fmt --check` exits 0. A formatter of the repository that also rewrites JSON must leave the graph directory alone (docs `cli.md#fmt`). Fix each finding at its code (validation (docs `validation.md`)). Never add status fields.

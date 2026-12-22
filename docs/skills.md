@@ -4,7 +4,7 @@ The `skills/` directory holds five [Claude skills](https://docs.claude.com/en/do
 
 | Skill | Use it to |
 |---|---|
-| `ursus-author` | Add or edit nodes and edges (`new`, `link`, `unlink`, `fmt`, `pin`), ending in `check --strict`. |
+| `ursus-author` | Add, edit, remove or rename nodes and edges (`init`, `new`, `link`, `unlink`, `remove`, `rename`, `fmt`, `pin`), ending in `check --strict`. |
 | `ursus-implement` | Implement a node: `context`, code, run verifications, keep the graph in sync. See [workflow](workflow.md#implement-a-behavior). |
 | `ursus-audit` | Compare spec and code, report drift per node. See [audit](workflow.md#audit-code-against-the-graph). |
 | `ursus-coherence` | Review a code change against the nodes it touches: stale or missing nodes, code beyond the spec. See [one commit](workflow.md#keep-spec-and-code-in-one-commit). |

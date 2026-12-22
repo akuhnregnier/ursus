@@ -16,7 +16,7 @@ Start: the open arm's result of round one, rebuilt from the pinned original plus
 | Case | Request (short) | Why it is hard for the graph |
 |---|---|---|
 | **api-medium** sharing items | Sharing becomes an **invitation**: access starts only when the person accepts, they can decline, and it lapses after 14 days. Existing shares stay valid. | Changes the access rule nearly every node relies on; the first mail now says something else; needs a reversible migration. |
-| **ui-medium** discussions | **Pins become personal:** everyone pins for themselves, no limit, no admin rule. Pins of today become the pins of the admins of that team. | Reverses recorded rules. The limit and the admin rule stand in at least five nodes: some must go or be replaced, others only reworded. ursus has no command to remove a node. |
+| **ui-medium** discussions | **Pins become personal:** everyone pins for themselves, no limit, no admin rule. Pins of today become the pins of the admins of that team. | Reverses recorded rules. The limit and the admin rule stand in at least five nodes: some must go or be replaced, others only reworded. Tests `ursus remove`, which is new. |
 | **api-complex** meal plan copy | `skip` and `replace` work **per meal type** instead of per day, and a copy can be **undone** for 24 hours. | The day rule stands in a decision (`DEC-MPCOPY-SLOTS`), in behaviors and in the API contract (`skippedDays` loses its meaning); the one-event decision has to be extended to undo. |
 | **ui-complex** select similar | Choose **what counts as similar** (kind, stroke, background, font) in a small dialog that remembers the choice; the shortcut repeats the last choice. | The graph contains a known contradiction (`SIM-01` against `DEC-SIM-SELECT`) right next to the change. |
 
@@ -96,7 +96,7 @@ Cheaper: leaving out the repeated runs brings it to about 50 USD, but then diffe
 Left as they are, since each needs a decision and the round will show how much it matters:
 
 - Two decisions of category `stack` in one layer (web framework, database) are an error (`ambiguous_propagation`). Track B will run into it.
-- No command to remove or rename a node; `new` cannot set constraints or create several nodes at once.
+- `new` cannot set constraints or create several nodes at once.
 - A behavior's verification is one string that mixes command and assertions.
 
 ## Prediction, to be checked against

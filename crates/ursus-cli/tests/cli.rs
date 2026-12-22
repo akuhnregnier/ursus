@@ -210,6 +210,18 @@ fn sync_enforces_code_changes_carry_a_spec_change_or_trailer() {
         "a range is checked commit by commit"
     );
     assert_eq!(sync(&["HEAD~3..HEAD~1"]).status.code(), Some(0));
+    // a trailer is judged by the graph of its own commit: the node may go later
+    commit("src/f.rs", "covered too\n\nSpec: RECIPES-02");
+    ursus()
+        .args(["remove", "RECIPES-02", "--unlink", "-g"])
+        .arg(repo)
+        .assert()
+        .code(0);
+    git(&["add", "-A"]);
+    git(&["commit", "-q", "-m", "drop"]);
+    assert_eq!(sync(&["HEAD~2..HEAD"]).status.code(), Some(0));
+    commit("src/g.rs", "too late\n\nSpec: RECIPES-02");
+    assert_eq!(sync(&[]).status.code(), Some(1));
     // staged mode: message file, staged files
     std::fs::write(repo.join("src/e.rs"), "x").unwrap();
     git(&["add", "-A"]);
@@ -301,4 +313,184 @@ fn a_closed_reader_ends_the_output_without_a_panic() {
         "{}",
         String::from_utf8_lossy(&o.stderr)
     );
+}
+
+/// SHOP contains SHOP-01 and SHOP-02 (which depends on and names SHOP-01); LONE is another feature.
+fn shop() -> (tempfile::TempDir, impl Fn(&[&str]) -> (Option<i32>, String)) {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().to_path_buf();
+    let run = move |args: &[&str]| {
+        let o = ursus().args(args).arg("-g").arg(&dir).output().unwrap();
+        (
+            o.status.code(),
+            String::from_utf8_lossy(&[o.stdout, o.stderr].concat()).into_owned(),
+        )
+    };
+    let ok = |args: &[&str]| {
+        let (code, text) = run(args);
+        assert_eq!(code, Some(0), "{args:?}: {text}");
+    };
+    ok(&[
+        "init",
+        "SHOP",
+        "--title",
+        "Shop",
+        "--description",
+        "Sells things.",
+    ]);
+    ok(&[
+        "new",
+        "feature",
+        "LONE",
+        "--title",
+        "Lone",
+        "--description",
+        "Alone.",
+    ]);
+    ok(&["link", "LONE", "depends_on", "SHOP"]);
+    for (id, text) in [
+        ("SHOP-01", "Goods are listed by name."),
+        ("SHOP-02", "Search filters the list of SHOP-01 by name."),
+    ] {
+        ok(&[
+            "new",
+            "behavior",
+            id,
+            "--title",
+            "Goods",
+            "--expectation",
+            text,
+            "--verification",
+            "run the test",
+            "--parent",
+            "SHOP",
+        ]);
+    }
+    ok(&["link", "SHOP-02", "depends_on", "SHOP-01"]);
+    (tmp, run)
+}
+
+#[test]
+fn remove_refuses_while_the_node_is_used_and_cleans_up() {
+    let (tmp, run) = shop();
+    let file = tmp.path().join("specgraph/nodes/behaviors/SHOP-01.json");
+    let before = std::fs::read_to_string(tmp.path().join("specgraph/graph.json")).unwrap();
+    let (code, text) = run(&["remove", "SHOP-01"]);
+    assert_eq!(code, Some(2));
+    assert!(text.contains("SHOP-02 depends_on SHOP-01"), "{text}");
+    assert!(
+        !text.contains("SHOP contains"),
+        "a group does not hold a node: {text}"
+    );
+    assert!(file.exists());
+    assert_eq!(
+        before,
+        std::fs::read_to_string(tmp.path().join("specgraph/graph.json")).unwrap()
+    );
+    let (code, text) = run(&["remove", "SHOP-01", "--unlink"]);
+    assert_eq!(code, Some(0), "{text}");
+    assert!(
+        text.contains("text still names SHOP-01: SHOP-02 expectation"),
+        "{text}"
+    );
+    assert!(!file.exists());
+    assert_eq!(run(&["show", "SHOP-01"]).0, Some(2));
+    assert_eq!(run(&["check", "--strict"]).0, Some(0));
+    let (code, text) = run(&["remove", "SHOP", "--unlink"]);
+    assert_eq!(code, Some(0), "{text}");
+    assert!(text.contains("in no group any more: SHOP-02"), "{text}");
+    assert_eq!(run(&["remove", "LONE"]).0, Some(0));
+    assert_eq!(
+        run(&["remove", "SHOP-02"]).0,
+        Some(2),
+        "the last node stays"
+    );
+}
+
+#[test]
+fn rename_moves_the_file_and_every_link() {
+    let (tmp, run) = shop();
+    let nodes = tmp.path().join("specgraph/nodes/behaviors");
+    assert_eq!(run(&["rename", "SHOP-01", "SHOP-02"]).0, Some(2));
+    // taken by a node of another type, so by another path
+    assert_eq!(run(&["rename", "SHOP-01", "SHOP"]).0, Some(2));
+    assert_eq!(run(&["rename", "SHOP-01", "lower"]).0, Some(2));
+    assert!(nodes.join("SHOP-01.json").exists());
+    let (code, text) = run(&["rename", "SHOP-01", "GOODS-LIST"]);
+    assert_eq!(code, Some(0), "{text}");
+    assert!(text.contains("updated links of SHOP\n"), "{text}");
+    assert!(
+        text.contains("text still names SHOP-01: SHOP-02 expectation"),
+        "{text}"
+    );
+    assert!(!nodes.join("SHOP-01.json").exists() && nodes.join("GOODS-LIST.json").exists());
+    let shown = run(&["show", "GOODS-LIST"]).1;
+    assert!(
+        shown.contains("contains\tSHOP\t") && shown.contains("depends_on\tSHOP-02\t"),
+        "{shown}"
+    );
+    assert_eq!(run(&["check", "--strict"]).0, Some(0));
+    assert_eq!(run(&["fmt", "--check"]).0, Some(0));
+}
+
+#[test]
+fn remove_and_rename_keep_pins_hashes_and_root_in_step() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path().join("g");
+    copy(&golden().join("graphs/pin-valid"), &d);
+    let index = d.join("graph.json");
+    let read = |p: &Path| -> serde_json::Value {
+        serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap()
+    };
+    let mut g = read(&index);
+    let ids: Vec<String> = g["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| n["id"].as_str().unwrap().to_owned())
+        .collect();
+    let node = |id: &str| read(&d.join(format!("nodes/{id}.json")));
+    let user = ids.iter().find(|i| node(i)["pins"].is_array()).unwrap();
+    let source = node(user)["pins"][0]["id"].as_str().unwrap().to_owned();
+    g["root"] = serde_json::json!(source);
+    std::fs::write(&index, g.to_string()).unwrap();
+    let run = |args: &[&str]| {
+        ursus()
+            .args(args)
+            .arg("-g")
+            .arg(&d)
+            .output()
+            .unwrap()
+            .status
+            .code()
+    };
+    // (the fixture is made for the pin checks and breaks other rules)
+    let stale = || {
+        let o = ursus()
+            .args(["check", "--strict", "-g"])
+            .arg(&d)
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&o.stderr).contains("pin_mismatch")
+    };
+    assert_eq!(run(&["fmt"]), Some(0));
+    assert_eq!(run(&["pin"]), Some(0));
+    assert!(!stale());
+    assert_eq!(run(&["rename", &source, "SRC-NEW"]), Some(0));
+    assert_eq!(read(&index)["root"], "SRC-NEW");
+    assert_eq!(node(user)["pins"][0]["id"], "SRC-NEW");
+    // the source file changed, so its pin is stale until someone says otherwise
+    assert!(stale());
+    assert_eq!(run(&["pin"]), Some(0));
+    assert!(!stale());
+    assert_eq!(
+        run(&["remove", "SRC-NEW", "--unlink"]),
+        Some(2),
+        "the root stays"
+    );
+    let mut g = read(&index);
+    g.as_object_mut().unwrap().remove("root");
+    std::fs::write(&index, g.to_string()).unwrap();
+    assert_eq!(run(&["remove", "SRC-NEW", "--unlink"]), Some(0));
+    assert!(node(user).get("pins").is_none() && node(user).get("links").is_none());
 }

@@ -16,6 +16,17 @@ pub struct PinChange {
     pub new: String,
 }
 
+/// What [`Dir::remove`] took away and left behind.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Removed {
+    /// The deleted file, relative to `graph.json`.
+    pub path: String,
+    /// Links into the node that went with it, as `(source, edge)`.
+    pub unlinked: Vec<(String, String)>,
+    /// Former `contains` members that no group contains any more.
+    pub ungrouped: Vec<String>,
+}
+
 /// An opened specgraph directory for editing: a [`SpecDir`] whose index is mutated in memory.
 #[derive(Clone)]
 pub struct Dir {
@@ -255,6 +266,142 @@ impl Dir {
         self.write_node(from, &node)?;
         self.save_index()?;
         Ok(true)
+    }
+
+    /// Links into `id` from other nodes, as `(source, edge)` in index order.
+    fn links_into(&self, id: &str) -> Result<Vec<(String, String)>, String> {
+        let mut found = Vec::new();
+        for from in self.ids().into_iter().filter(|i| i != id) {
+            let node = self.read_node(&from)?;
+            for (edge, list) in node["links"].as_object().into_iter().flatten() {
+                let mut targets = list.as_array().into_iter().flatten();
+                if targets.any(|t| t.as_str() == Some(id)) {
+                    found.push((from.clone(), edge.clone()));
+                }
+            }
+        }
+        Ok(found)
+    }
+
+    fn is_root(&self, id: &str) -> bool {
+        self.spec.index.get("root").and_then(Value::as_str) == Some(id)
+    }
+
+    /// Delete a node: file, index entry and the `contains` links to it. Any other link to it is a statement of
+    /// the linking node, so it refuses while there are some, unless `unlink` says to drop those (and pins on the
+    /// node) too. Refuses for the graph's root and its last node. Nothing is written when it refuses.
+    pub fn remove(&mut self, id: &str, unlink: bool) -> Result<Removed, String> {
+        let path = self.rel_path(id)?;
+        let node = self.read_node(id)?;
+        if self.is_root(id) {
+            return Err(format!("{id} is the root of the graph (graph.json)"));
+        }
+        if self.entries().len() == 1 {
+            return Err(format!("{id} is the only node; a graph needs one"));
+        }
+        let unlinked = self.links_into(id)?;
+        let held: Vec<String> = unlinked
+            .iter()
+            .filter(|(_, edge)| edge != "contains")
+            .map(|(from, edge)| format!("{from} {edge} {id}"))
+            .collect();
+        if !held.is_empty() && !unlink {
+            return Err(format!(
+                "{id} is still used; change these nodes first, or pass --unlink to drop the links:\n  {}",
+                held.join("\n  ")
+            ));
+        }
+        for (from, edge) in &unlinked {
+            self.unlink(from, edge, id)?;
+            self.edit_pins(from, |pins| pins.retain(|p| p["id"] != json!(id)))?;
+        }
+        let file = self.node_path(id)?;
+        self.spec.index["nodes"]
+            .as_array_mut()
+            .expect("checked in open")
+            .retain(|e| e.get("id").and_then(Value::as_str) != Some(id));
+        self.save_index()?;
+        std::fs::remove_file(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+        let mut ungrouped = Vec::new();
+        let members = node.pointer("/links/contains").and_then(Value::as_array);
+        for m in members.into_iter().flatten().filter_map(Value::as_str) {
+            if self.contains(m) && !self.links_into(m)?.iter().any(|(_, e)| e == "contains") {
+                ungrouped.push(m.to_owned());
+            }
+        }
+        Ok(Removed {
+            path,
+            unlinked,
+            ungrouped,
+        })
+    }
+
+    /// Give a node another id: in its file (which moves along when it is named after the id), the index, every
+    /// link and pin, and the graph's root. Text that names the old id is left alone, see
+    /// [`crate::query::mentions`]. Returns the ids of the other nodes that changed.
+    pub fn rename(&mut self, old: &str, new: &str) -> Result<Vec<String>, String> {
+        let old_rel = self.rel_path(old)?;
+        if self.contains(new) {
+            return Err(format!("node {new} already exists"));
+        }
+        let mut node = self.read_node(old)?;
+        node["id"] = json!(new);
+        schema::validate(Kind::Node, &node)
+            .map_err(|e| format!("not a valid node as {new}:\n  {}", e.join("\n  ")))?;
+        let new_rel = match old_rel.strip_suffix(&format!("{old}.json")) {
+            Some(dir) if dir.is_empty() || dir.ends_with('/') => format!("{dir}{new}.json"),
+            _ => old_rel.clone(),
+        };
+        let old_file = self.node_path(old)?;
+        if new_rel != old_rel && self.spec.resolve(&new_rel)?.exists() {
+            return Err(format!("{new_rel} already exists"));
+        }
+        let users = self.links_into(old)?;
+        let root = self.is_root(old);
+        let entry = self.entry_mut(old).expect("rel_path found it");
+        entry["id"] = json!(new);
+        entry["path"] = json!(new_rel);
+        if root {
+            self.spec.index["root"] = json!(new);
+        }
+        self.write_node(new, &node)?;
+        let mut changed: Vec<String> = Vec::new();
+        for (from, edge) in users {
+            let mut n = self.read_node(&from)?;
+            for t in n["links"][&edge].as_array_mut().into_iter().flatten() {
+                if t.as_str() == Some(old) {
+                    *t = json!(new);
+                }
+            }
+            self.write_node(&from, &n)?;
+            self.edit_pins(&from, |pins| {
+                for p in pins.iter_mut().filter(|p| p["id"] == json!(old)) {
+                    p["id"] = json!(new);
+                }
+            })?;
+            if !changed.contains(&from) {
+                changed.push(from);
+            }
+        }
+        self.save_index()?;
+        if new_rel != old_rel {
+            std::fs::remove_file(&old_file).map_err(|e| format!("{}: {e}", old_file.display()))?;
+        }
+        Ok(changed)
+    }
+
+    /// Change the `pins` of a node, if it has any; an emptied list goes away.
+    fn edit_pins(&mut self, id: &str, f: impl FnOnce(&mut Vec<Value>)) -> Result<(), String> {
+        let mut node = self.read_node(id)?;
+        let Some(pins) = node.get_mut("pins").and_then(Value::as_array_mut) else {
+            return Ok(());
+        };
+        f(pins);
+        if pins.is_empty() {
+            node.as_object_mut().expect("has pins").shift_remove("pins");
+        }
+        self.write_node(id, &node)?;
+        Ok(())
     }
 
     /// Rewrite every node file and `graph.json` canonically and refresh the index hashes. Returns the changed

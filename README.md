@@ -13,7 +13,7 @@ ursus link B-01 depends_on DEC-01
 ursus lint                                 # redundant depends_on, near-duplicates, stale pins, components
 ```
 
-Subcommands: `init check show search context affected sync new link unlink fmt pin stats lint`. `-g/--graph` names a dir
+Subcommands: `init check show search context affected sync new link unlink remove rename fmt pin stats lint`. `-g/--graph` names a dir
 holding `graph.json` or a repo root holding `specgraph/`; by default it is found from the current directory upwards.
 
 Crates: `ursus-core` (library, no I/O beyond reading/writing a graph dir), `ursus-cli` (binary `ursus`).
