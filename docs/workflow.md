@@ -23,7 +23,7 @@ The graph is the contract between a person and an agent: people decide what the 
 1. State the change as a node or an edge edit, never as prose in the code.
 2. Prefer editing an existing node to adding one ([minimalism](minimalism.md)).
 3. Add a link only in the source node; never write inverses.
-4. If a decision replaces another, add the new decision with `supersedes` instead of editing history, so layer propagation stays unambiguous.
+4. If a decision replaces another, add the new decision with `supersedes` instead of editing history, so layer propagation stays unambiguous. Reword the superseded decision's `verification` to what still holds, so it does not contradict its successor.
 5. Run the check; fix every finding at its code ([error codes](validation.md#integrity-codes)).
 6. If nodes pinned by others changed, update the dependents' pins deliberately (a stale pin is the signal that the derived work must be revisited).
 
@@ -34,7 +34,13 @@ A change to behaviour lands as one commit that edits the code and the graph node
 - `ursus sync --code PATH...` enforces the mechanical half: every commit that touches a `--code` path must also touch the graph directory, or carry a trailer. See the [CLI reference](cli.md#sync).
 - A change that alters no behaviour (refactor, CI, dependency bump, test mechanics) says so with the trailer `Spec: none (<reason>)`. When existing nodes already cover the change unedited, `Spec: ID[, ID...]` names them; every id must exist.
 - `sync` only sees that the graph was touched, not that it was touched coherently. Whether the code does what the nodes say, and whether a behaviour change lacks a node, is judged by a reviewer: the `ursus-coherence` skill gives an agent the diff and `ursus context` for the touched nodes.
+- A node the code does not satisfy yet (a new behavior, a decision not yet carried out) belongs in the commit that implements it. If a person asks for the spec first, the author says so, writes the `verification` as the exact test the implementer must add, and lists it under `Open decisions:` in the commit body.
+- Choices the graph does not settle (an edge case, a dependency versus own code, an error behaviour) are listed under `Open decisions:` in the commit body, so the reviewer and the person see them.
 - Run `sync` in CI over the pushed range and, optionally, as a `commit-msg` hook with `--staged`. Which paths count as code is the project's choice, so each project passes its own `--code` list.
+
+### Review gate
+
+Run the `ursus-coherence` skill as three independent reviewers on a small, fast model and take the majority verdict; merge their confirmed findings. Three small-model reviews cost less than one large-model review and disagree less often: a single review can flip its verdict on a borderline change when run again.
 
 ## After changing any node: run `affected`
 
