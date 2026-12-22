@@ -67,9 +67,12 @@ def test_R1_tokens(c, path):
 @some
 def test_R2_people(c):
     a = person(c); err(c.post("/people", json={"name": "B", "email": a.email.upper(), "role": "volunteer"}, headers=C), 409, "email_taken")
-    err(c.post("/people", json={"name": "B", "email": "b@example.com", "role": "volunteer"}, headers=a.h), 403, "forbidden"); err(c.get("/people", headers=a.h), 403, "forbidden")
-    k = person(c, "Kim", "coordinator"); assert {"Ann", "Kim"} <= {x["name"] for x in items(c.get("/people", headers=k.h))}
+    err(c.post("/people", json={"name": "B", "email": "b@example.com", "role": "volunteer"}, headers=a.h), 403, "forbidden"); person(c, "Kim", "coordinator")
     for b in ({"name": "B", "email": "b@example.com", "role": "boss"}, {"name": "", "email": "b@example.com", "role": "volunteer"}, {"name": "B", "role": "volunteer"}): err(c.post("/people", json=b, headers=C), 422, "invalid")
+
+
+def test_R2_list(c):
+    a, k = person(c), person(c, "Kim", "coordinator"); err(c.get("/people", headers=a.h), 403, "forbidden"); assert {"Ann", "Kim"} <= {x["name"] for x in items(c.get("/people", headers=k.h))}
 
 
 def test_R3_deactivate(c):
