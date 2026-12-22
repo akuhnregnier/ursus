@@ -44,9 +44,11 @@ def ns(cmd, tree, project, binds=(), ursus=True):
     keep = [f"mkdir -p /mnt/k/{i} && mount --bind {q(str(a))} /mnt/k/{i}" for i, (a, _) in enumerate(b)]
     put = [f"mkdir -p {q(t)} && mount --bind /mnt/k/{i} {q(t)}" for i, (_, t) in enumerate(b)]
     hide = ["/home/user", "/tmp", "/srv"] + [f"/root/.claude/{d}" for d in ("projects", "sessions", "file-history", "session-env", "shell-snapshots", "todos", "plans", "backups")]
+    # without ursus not even its empty mount points are there
+    bare = """mkdir /work/.o; mount --rbind /opt /work/.o; mount -t tmpfs none /opt; for i in /work/.o/*; do n=${i##*/}; if [ -L "$i" ]; then cp -P "$i" /opt/; elif [ -d "$i" ] && [ $n != ursus ]; then mkdir /opt/$n; mount --rbind "$i" /opt/$n; fi; done; umount -l /work/.o; rmdir /work/.o; mount -t tmpfs none /var/cache; export PATH=${PATH#/opt/ursus/bin:}"""
     script = "\n".join(["set -e", "mount --make-rprivate /", "mount -t tmpfs none /mnt", *keep, "for d in /work /opt/ursus /opt/pnpm /var/cache/ursus; do mkdir -p $d; done",
                         f"umount -l {q(str(WORK / 'c'))}", "mount -t tmpfs none /work", *[f"if [ -d {d} ]; then mount -t tmpfs none {d}; fi" for d in hide], "chmod 1777 /tmp", *put,
-                        *[f"umount /mnt/k/{i}" for i in range(len(b))], "umount /mnt", f"cd /work/{project}", "unset OLDPWD", "set +e", cmd])
+                        *[f"umount /mnt/k/{i}" for i in range(len(b))], "umount /mnt", *([] if ursus else [bare]), f"cd /work/{project}", "unset OLDPWD", "set +e", cmd])
     return ["unshare", "-m", "-p", "--fork", "--mount-proc", "--kill-child", "bash", "-c", script]  # agents `exec` over this line
 
 
