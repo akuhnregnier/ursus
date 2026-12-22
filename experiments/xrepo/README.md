@@ -1,0 +1,67 @@
+# Cross-repository experiment
+
+Question: where does ursus fall short when agents use it on repositories that are nothing like ursus or sgui?
+Earlier experiments (`../LOG.md`) tuned the skills on sgui with small tasks; here ursus itself is under test, on
+FastAPI servers and React frontends of three sizes.
+
+## Cases
+
+| Case | Start | Repository (pinned) | Task |
+|---|---|---|---|
+| `api-small` | from scratch | none | Kitpool, a lending service |
+| `api-medium` | edit | fastapi/full-stack-fastapi-template @7578e890 (backend, 2.7k lines Python) | share items with other users |
+| `api-complex` | edit | mealie-recipes/mealie @210623ee (backend, 46k lines Python) | copy a stretch of the meal plan |
+| `ui-small` | from scratch | none | reading queue |
+| `ui-medium` | edit | alan2207/bulletproof-react @9506629e (`apps/react-vite`, 7k lines TS) | find, sort and pin discussions |
+| `ui-complex` | edit | excalidraw/excalidraw @9743fa54 (268k lines TS) | "Select similar" action |
+
+None of the existing repositories has a spec graph, so the author also introduces one.
+
+`cases/<case>/` holds `request.md` (what the product owner says; the only input), `requirements.json` (hidden list: `R*`
+checkable, `V*` left vague on purpose) and `accept/` (hidden acceptance tests, named after the requirement).
+Agents never see the last two.
+
+## Flow
+
+    request -> author -> graph -> `ursus context` -> brief -> implementer(s) -> code -> hidden tests + evaluator
+
+1. **author**: gets the request, the repository, the ursus CLI, skills and docs. Writes the graph and a list of
+   one to three units (`units.json`) with the nodes of each. No product code.
+2. **briefs**: the harness runs `ursus context` on those nodes, mechanically, and concatenates the output.
+3. **impl**, two arms from the same graph, one fresh agent per unit:
+   - `sealed`: brief and code only; no graph, no ursus. Shows what the brief is missing.
+   - `open`: same brief, plus graph, CLI and skills (`ursus-implement`). Shows what graph access is worth.
+4. **check**: hidden acceptance tests, the repository's own tests, linters and types, `ursus check/lint/fmt/sync`.
+5. **skills**: one fresh agent each runs `ursus-review` on the author's graph, `ursus-coherence` on the open result and
+   `ursus-audit` on the sealed result (code written without the graph, next to that graph). `checks.json` is the ground truth.
+6. **eval**: an independent agent traces every requirement (request, graph, brief, code), runs the nodes' verifications in
+   both trees, judges the skills and docs, and writes `eval.json`. Its claims about ursus are checked by hand before they go into the report.
+
+ursus is frozen during a round.
+
+## Blinding
+
+The working agents must not know that they are part of an experiment. Each runs in its own mount and process namespace
+(`ns()` in `run.py`) and sees an ordinary checkout at `/work/<project>`, ursus in `/opt/ursus` (not at all in the sealed arm) and a
+folder for its work log. This repository, the hidden tests, other checkouts, other sessions and their processes are not there, and
+no path, variable, database or commit is named after a stage or an arm. Prompts read like ordinary assignments. Only the evaluator
+knows the setup; it is not a subject. `blindcheck` greps every transcript for signs that an agent saw through it.
+
+## What is recorded (`rN/<case>/`)
+
+- `author/units.json`, `briefs/`, `graph-author/`, `graph-open/`, `graph-open.diff`
+- per agent session (`author/`, `sealed-U1/`, `open-U1/`, ..., `eval/`): `prompt.md`, `transcript.md` (every step, long outputs
+  cut), `stream.jsonl.gz` (raw), `result.json` (turns, minutes, cost), `worklog.md` (what the agent wrote down as it happened: tools
+  in the way, things the brief lacked), `ursus-calls.jsonl` (every ursus call: arguments,
+  exit code, output size, errors; from `bin/wrapper.rs`)
+- `mechanical.json` (what of the graph reached the briefs, what was lost or repeated), `checks.json`, `accept-*.log`,
+  `suite-*.log`, `sealed.patch`, `open.patch`, `eval.json`
+
+## Running
+
+    XWORK=<scratch dir> python3 run.py r1 all [CASE...]      # or one stage: prep author briefs impl check eval
+
+`XWORK` needs `src/` (clones at the pinned commits) and `c/`, a mounted filesystem image of its own (a mount table names the
+source folder, which would give the setup away) with `opt/ursus/` (`bin/ursus` = compiled `bin/wrapper.rs`, `lib/ursus` = the real binary, `skills/`, `docs/`) and
+`opt/pnpm/` (pnpm 11.28.12). PostgreSQL must run on 5432 for `api-medium`; mealie needs `libldap2-dev libsasl2-dev`. A stage that already
+has a `result.json` is skipped. Results land in `XWORK/runs/`, away from the hidden tests, and are copied here afterwards.
