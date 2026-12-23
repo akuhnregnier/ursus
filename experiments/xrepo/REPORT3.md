@@ -160,6 +160,22 @@ mistakes can be prevented, not that there are no others, nor that a graph is bet
 4. No command sets the root of an existing graph; it takes a manual edit of `graph.json`, and neither `check` nor `lint` says that a root is missing.
 5. A rule can be followed too eagerly: one chain made "Send report" ask for confirmation, since a report can't be taken back. It says so openly, but nobody asked for it.
 
+**`ursus context` was hardly used as meant** (looked at afterwards, `probes/r3b/context_usage.py`; same picture in `r3`):
+
+| of 30 graph sessions | before | again (`r3b`) |
+|---|---|---|
+| ran `context` before the first code change | 11 | 8 |
+| ran it at all | 24 | 22 |
+| cut its output (`head`, `grep`, ...) at least once | 19 | 17 |
+| read the node files directly before coding | 30 | 30 |
+| wrote the new nodes before the code | 6 | 4 |
+| had seen every rule of the graph before coding (24 sessions with rules) | 20 | 19 |
+
+Nearly all wrote the code first and described it in the graph afterwards. The reason is in the skill: it said "`context` for all nodes of the task", but a request for something new has no nodes yet.
+On graphs of this size reading all files worked; it will not on larger ones. So the good result of `r3b` says little about `context` itself.
+Since then the skill has the nodes written first and `context` run on them, and `context` prints only what helps to build: 10 to 14 kB for a behavior instead of 18 to 23, with contracts that it left out before.
+In 1 473 nodes of 20 graphs nothing that is linked is lost (`probes/r3b/context_gaps.py`). Not yet tried by agents.
+
 Three sessions were cut off by the account's usage limit and started again from the state before them. The blinding check found nothing. Cost: 31.54 USD for the counted sessions, about 34 with those cut off.
 
 ## Limits and mishaps
