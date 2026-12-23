@@ -20,6 +20,7 @@ Prefer a command, HTTP check or test name over prose. A node that cannot be veri
 - it has `asserts` that no test it runs covers;
 - it exercises something nearby (a build, a different case) instead of the stated outcome;
 - it passes both before and after the change that the node describes. Check it: keep the new tests, put the code back as it was before the change (`git stash`/`git checkout BASE -- <changed source files>`), run the verification (it must fail), then restore the code. If it fails only because the code did not exist yet (an import or compile error), this says nothing, and only the next check does;
+- its expected value comes from the code under test (a limit imported from the module that implements it): changing the value changes both sides. Write the value out;
 - it does not pin a property the node states (whole words, an ordering, a bound, case rules): changing the one line that implements that property leaves it passing. Check each stated property this way (a mutation check): the test must fail because of that change, not because of a busy port or a type error. Then restore the code.
 
 **Before the code exists** there is nothing to run. Then `command` names the test to be written and `asserts` one entry for each property the node states; a stated property without one is a gap.
@@ -42,6 +43,8 @@ Store each link once, in the source. Do not hand-maintain "contained by" lists o
 
 Draft and approved come from version control. No status, date or progress fields in nodes.
 
+The same goes for text that is only true for a while: what the code did before, what a developer has to do now, what "does not exist yet". It stays behind as a false statement, and in `constraints` as a false rule. Say what holds once the work is done; the rest belongs in the commit message. *Heuristic:* read each text as if the change were a year old.
+
 ## 7. Everything reachable and attached
 
 Each behavior should sit in a feature (`contains`); each rule should constrain something. A node with no edges at all is an `orphan` error in `check` (except in a one-node graph). Separate small islands are reported by `ursus lint` (components).
@@ -60,4 +63,5 @@ A node derived from an artifact or another node carries a pin; a stale or missin
 - [ ] Every behavior has a runnable verification that is not weak (it fails if the behavior breaks).
 - [ ] No rule is stated twice; shared rules are constrainers on a grouping node. A behavior that `implements` a domain node may restate the domain invariant it makes testable (with its own verification); that is not a second statement of the rule.
 - [ ] Each decision has a rationale and does not compete with another active decision that reaches the same nodes; if it does, one supersedes the other.
+- [ ] No text is an instruction for one change or describes a state that has passed ("today", "not yet", "remove the ...").
 - [ ] `check --strict` passes.

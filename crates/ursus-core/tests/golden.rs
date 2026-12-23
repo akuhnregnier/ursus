@@ -411,7 +411,7 @@ fn constrained_by_mask_includes_self_constraining_nodes() {
     let g = Graph::from_dir(&resolve("examples/03-layered-webapp")).unwrap();
     let x = g.index_of("DEC-DATA-01").unwrap();
     assert!(constraints::constrained_by_mask(&g, "DEC-DATA-01")[x]);
-    let a = query::affected(&g, x);
+    let a = query::affected(&g, &[x]);
     assert!(a.constrained.iter().all(|r| r.id != "DEC-DATA-01"));
     assert!(a.decided.iter().all(|r| r.id != "DEC-DATA-01"));
 }

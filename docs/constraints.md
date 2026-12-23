@@ -46,7 +46,7 @@ Decisions inside a layer's closure are reported as **propagated decisions** (the
 
 ### Superseded guidance is dropped
 
-Among the layer-propagated constrainers and decisions, any that is a `supersedes` target of another propagated one (transitively) is removed. This pruning applies **only to the layer-propagated part**: a constrainer that applies by the direct rule stays.
+Of everything that reaches a node, by the direct rule or through layers, a `supersedes` target (transitively) of another node that also reaches it is removed. Where the successor does **not** reach, the replaced rule stays, and `ursus context` marks it `(superseded by ID)` and prints the successor along with it. That is usually a missing link: give the successor the `constrains` links of the rule it replaces, and take them off the old one.
 
 ### Competing decisions
 
@@ -71,7 +71,7 @@ Own strings come first, then constraining nodes ordered by (distance, node order
 
 - To state a rule once for a whole subtree, create a node (policy, decision, design token) and `constrains` the grouping node that covers the subtree.
 - To state a rule for every feature that uses a layer, put the constrainer in the layer (or in a node the layer contains) and make features `depends_on` the layer.
-- A narrower rule that must replace a broader one: `supersedes`, and only for layer-propagated guidance.
+- A narrower rule that must replace a broader one: `supersedes`.
 - Constraint order is not precedence: the model reports all applicable constraints; resolving real conflicts is a matter of graph design (see [minimalism](minimalism.md)).
 
 Worked examples: [a policy constrains a feature](examples/policy.md), [layers and supersedes](examples/layers.md).

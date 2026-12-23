@@ -184,7 +184,7 @@ impl Dir {
         let node = Value::Object(node);
         schema::validate(Kind::Node, &node)
             .map_err(|e| format!("not a valid {ty} node:\n  {}", e.join("\n  ")))?;
-        let rel = format!("nodes/{}/{id}.json", vocab::dir_of(&ty));
+        let rel = format!("{}/{id}.json", self.dir_for(&ty));
         let mut entry = json!({"id": id, "path": rel, "expectedType": ty});
         if self.entries().iter().any(|e| e.get("sha256").is_some()) {
             entry["sha256"] = json!("");
@@ -199,6 +199,29 @@ impl Dir {
         }
         self.save_index()?;
         Ok(rel)
+    }
+
+    /// Where a new node of type `ty` goes: the folder that holds most nodes of that type (the first of equals),
+    /// else the usual one.
+    fn dir_for(&self, ty: &str) -> String {
+        let mut dirs: Vec<(String, usize)> = vec![];
+        for id in self.ids() {
+            let same = |n: &Value| n.get("type").and_then(Value::as_str) == Some(ty);
+            let (Ok(rel), true) = (
+                self.rel_path(&id),
+                self.read_node(&id).is_ok_and(|n| same(&n)),
+            ) else {
+                continue;
+            };
+            let dir = rel.rsplit_once('/').map_or(".", |x| x.0).to_owned();
+            match dirs.iter_mut().find(|d| d.0 == dir) {
+                Some(d) => d.1 += 1,
+                None => dirs.push((dir, 1)),
+            }
+        }
+        let most = dirs.iter().map(|d| d.1).max();
+        let found = dirs.into_iter().find(|d| Some(d.1) == most);
+        found.map_or_else(|| format!("nodes/{}", vocab::dir_of(ty)), |d| d.0)
     }
 
     fn check_edge(&self, from: &str, edge: &str, to: &str) -> Result<(), String> {
@@ -605,6 +628,33 @@ mod tests {
         assert!(dir.read_node("B").unwrap().get("links").is_none());
         assert!(dir.new_node(feature("A"), None).is_err());
         std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn a_new_node_joins_the_folder_its_type_already_has() {
+        let spec = tmp("folder");
+        let mut d = Dir::open(&spec).unwrap();
+        d.new_node(feature("F-1"), None).unwrap();
+        assert_eq!(
+            d.new_node(decision("DEC-1"), Some("F-1")).unwrap(),
+            "nodes/decisions/DEC-1.json"
+        );
+        std::fs::create_dir_all(spec.join("nodes/adr")).unwrap();
+        std::fs::rename(
+            spec.join("nodes/decisions/DEC-1.json"),
+            spec.join("nodes/adr/DEC-1.json"),
+        )
+        .unwrap();
+        d.entry_mut("DEC-1").unwrap()["path"] = json!("nodes/adr/DEC-1.json");
+        d.save_index().unwrap();
+        assert_eq!(
+            d.new_node(decision("DEC-2"), Some("F-1")).unwrap(),
+            "nodes/adr/DEC-2.json"
+        );
+        assert_eq!(
+            d.new_node(feature("F-2"), None).unwrap(),
+            "nodes/features/F-2.json"
+        );
     }
 
     #[test]

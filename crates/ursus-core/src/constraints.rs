@@ -12,9 +12,8 @@
 //! closure of `L` (L included) contributes its direct constrainers (under the direct rule applied
 //! to `C`); those constrainers become effective on `N` with `via_layers` += `L` and
 //! `precedence_distance = min d`. If a constrainer is also direct on `N` it is merged
-//! (origin `DirectAndLayer`, distance 0). Propagated ids (constrainers and decisions in the layer
-//! closure) that are `supersedes`-targets (transitively) of another propagated id are dropped
-//! (only from the layer-propagated part). Layer-contained decisions are not constraining nodes;
+//! (origin `DirectAndLayer`, distance 0). Of everything that reaches `N` by either rule, a `supersedes` target
+//! (transitively) of another node that reaches `N` is dropped. Layer-contained decisions are not constraining nodes;
 //! they are reported by [`propagated_decisions`]. Results are ordered by (distance, node index).
 //!
 //! A node's own `constraints[]` strings apply to that node only. All names (edge types, grouping
@@ -359,6 +358,7 @@ impl<'a> Index<'a> {
             })
             .collect();
         let mut decisions = Vec::new();
+        let mut reaching: HashSet<usize> = nodes_part.iter().map(|e| e.source).collect();
         if self.layers_enabled() {
             let deps = self.layer_deps(node);
             let dist_of: HashMap<usize, usize> = deps.iter().map(|d| (d.0, d.1)).collect();
@@ -384,21 +384,8 @@ impl<'a> Index<'a> {
                 });
                 vl
             };
-            let cand: HashSet<usize> = prop.keys().chain(dec.keys()).copied().collect();
-            let mut superseded = HashSet::new();
-            if !r.supersedes.is_empty() {
-                for &s in &cand {
-                    for t in self.supersedes_closure(s) {
-                        if t != s && cand.contains(&t) {
-                            superseded.insert(t);
-                        }
-                    }
-                }
-            }
+            reaching.extend(prop.keys().chain(dec.keys()));
             for (&c, layers) in &prop {
-                if superseded.contains(&c) {
-                    continue;
-                }
                 // nearest layer; shortest total path as tie-break
                 let mut best: Option<(usize, usize, Vec<usize>)> = None;
                 for &l in layers {
@@ -430,9 +417,6 @@ impl<'a> Index<'a> {
                 }
             }
             for (&x, layers) in &dec {
-                if superseded.contains(&x) {
-                    continue;
-                }
                 let vl = by_distance(layers);
                 decisions.push(PropagatedDecision {
                     decision: x,
@@ -441,6 +425,14 @@ impl<'a> Index<'a> {
                 });
             }
             decisions.sort_by_key(|d| (d.distance, d.decision));
+        }
+        if !r.supersedes.is_empty() {
+            let replaced: HashSet<usize> = reaching
+                .iter()
+                .flat_map(|&s| self.supersedes_closure(s))
+                .collect();
+            nodes_part.retain(|e| !replaced.contains(&e.source));
+            decisions.retain(|d: &PropagatedDecision| !replaced.contains(&d.decision));
         }
         nodes_part.sort_by_key(|e| (e.distance, e.source));
         out.extend(nodes_part);

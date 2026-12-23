@@ -52,8 +52,12 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
-    /// Case-insensitive substring search over id, title, text and metadata. Prints `ID<TAB>title`.
-    Search { term: Vec<String> },
+    /// Nodes that contain every TERM (case-insensitive substring) in id, title, text, constraints, verification
+    /// or metadata. Prints `ID<TAB>title`. Quote a phrase.
+    Search {
+        #[arg(required = true)]
+        term: Vec<String>,
+    },
     /// Start a graph in specgraph/ (under `-g`, default the current directory) with its first feature.
     Init {
         id: String,
@@ -70,21 +74,28 @@ enum Cmd {
         /// Take each ID with everything it contains.
         #[arg(long)]
         subtree: bool,
+        /// Also print in full everything the nodes depend on: for code that does not have all of it yet.
+        #[arg(long)]
+        basis: bool,
         #[arg(long)]
         json: bool,
     },
-    /// What to revisit after a change to a node: nodes it constrains (direct, inherited, layer), decisions it propagates, what implements it, transitive dependents.
+    /// What to revisit after a change to one or more nodes: nodes they constrain (direct, inherited, layer), decisions they propagate, what implements them, transitive dependents.
     Affected {
-        id: String,
+        #[arg(required_unless_present = "since", conflicts_with = "since")]
+        id: Vec<String>,
+        /// Compare the graph with the one at this git revision, and list what the edits reach that was not edited.
+        #[arg(long, value_name = "REV")]
+        since: Option<String>,
         #[arg(long)]
         json: bool,
     },
     /// Fail when a commit changes code (`--code` paths) without changing the spec graph or carrying a `Spec:` trailer.
     Sync {
-        /// Commits to check (a git range); default: the last commit. Ignored with `--staged`.
+        /// Commits to check (a git range), before `--code`; default: the last commit. Ignored with `--staged`.
         range: Option<String>,
-        /// Repo-relative path prefix whose change needs a spec change (repeatable).
-        #[arg(long, required = true)]
+        /// Paths whose change needs a spec change, relative to the root of the repository.
+        #[arg(long, required = true, num_args = 1.., value_name = "PATH")]
         code: Vec<String>,
         /// Check the staged changes against this commit message file instead of commits (a `commit-msg` hook).
         #[arg(long, value_name = "MSGFILE")]
@@ -103,8 +114,10 @@ enum Cmd {
         expectation: Option<String>,
         #[arg(long)]
         statement: Option<String>,
+        /// For a decision: architecture, stack, pattern or interface.
         #[arg(long)]
         category: Option<String>,
+        /// For a policy: hard or soft.
         #[arg(long)]
         severity: Option<String>,
         /// What to run to verify the node (repeatable).
@@ -197,12 +210,17 @@ fn print_mentions(dir: &Path, id: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn affected(g: &Graph, id: &str, as_json: bool) -> Result<(), String> {
-    let a = query::affected(g, node_idx(g, id)?);
+fn indices(g: &Graph, ids: &[String]) -> Result<Vec<usize>, String> {
+    ids.iter().map(|id| node_idx(g, id)).collect()
+}
+
+fn affected(g: &Graph, ids: &[String], as_json: bool) -> Result<(), String> {
+    let a = query::affected(g, &indices(g, ids)?);
     if as_json {
         print_json(&a);
         return Ok(());
     }
+    let mut found = false;
     for (group, v) in [
         ("constrained", &a.constrained),
         ("decided", &a.decided),
@@ -211,15 +229,89 @@ fn affected(g: &Graph, id: &str, as_json: bool) -> Result<(), String> {
     ] {
         for r in v {
             println!("{group}\t{}\t{}\t{}", r.id, r.hops, r.title);
+            found = true;
+        }
+    }
+    if !found {
+        println!("nothing reached");
+    }
+    Ok(())
+}
+
+/// The graph as it was at git revision `rev`; a graph without nodes when there was none.
+fn graph_at(dir: &Path, rev: &str) -> Result<Graph, String> {
+    let (top, prefix) = graph_in_repo(dir)?;
+    git(
+        &top,
+        &[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &format!("{rev}^{{commit}}"),
+        ],
+    )
+    .map_err(|_| format!("no commit {rev}"))?;
+    let file = |rel: &str| {
+        let path = Path::new(&prefix).join(rel);
+        git(&top, &["show", &format!("{rev}:{}", path.display())])
+    };
+    let parse = |rel: &str, text: &str| -> Result<serde_json::Value, String> {
+        serde_json::from_str(text).map_err(|e| format!("{rev}:{rel}: {e}"))
+    };
+    let Ok(index) = file("graph.json") else {
+        return Ok(Graph::new(vec![], vec![]));
+    };
+    let index = parse("graph.json", &index)?;
+    let mut nodes = serde_json::Map::new();
+    for r in index["nodes"].as_array().into_iter().flatten() {
+        if let (Some(id), Some(path)) = (r["id"].as_str(), r["path"].as_str()) {
+            nodes.insert(id.to_owned(), parse(path, &file(path)?)?);
+        }
+    }
+    Graph::from_bundle(&serde_json::json!({"graph": index, "nodes": nodes}))
+}
+
+fn affected_since(dir: &Path, rev: &str, as_json: bool) -> Result<(), String> {
+    let s = query::since(&graph_at(dir, rev)?, &Graph::from_dir(dir)?);
+    if as_json {
+        print_json(&s);
+        return Ok(());
+    }
+    for (label, ids) in [
+        ("Changed", &s.changed),
+        ("Changed only in what binds no other node", &s.minor),
+        ("Removed", &s.removed),
+    ] {
+        if !ids.is_empty() {
+            println!("{label}: {}", ids.join(", "));
+        }
+    }
+    if s.built_on.is_empty() && s.bound.is_empty() {
+        println!("Nothing else is reached.");
+    }
+    if !s.built_on.is_empty() {
+        println!("\nNot edited, but built on a change. Read each one:");
+        for v in &s.built_on {
+            println!("{}\t{}\tvia {}", v.id, v.title, v.nodes.join(", "));
+        }
+    }
+    if !s.bound.is_empty() {
+        println!("\nNot edited, but bound by a changed rule. Run the rule's verification over the code and read the nodes it concerns:");
+        for v in &s.bound {
+            println!("{}\t{}\tbinds {}", v.id, v.title, v.nodes.join(", "));
         }
     }
     Ok(())
 }
 
 /// Heading and body (without what the heading or the lines below it say) of a node.
-fn print_node(level: &str, n: &serde_json::Value) {
+fn print_node(level: &str, n: &serde_json::Value, b: &query::Brief) {
     let s = |k: &str| n[k].as_str().unwrap_or("");
-    println!("{level} {} [{}]: {}\n", s("id"), s("type"), s("title"));
+    let by = match b.superseded.get(s("id")) {
+        Some(by) => format!(" (superseded by {})", by.join(", ")),
+        None => String::new(),
+    };
+    println!("{level} {} [{}]: {}{by}\n", s("id"), s("type"), s("title"));
     let mut d = n.clone();
     if let Some(o) = d.as_object_mut() {
         for k in ["$schema", "id", "type", "title", "links"] {
@@ -229,12 +321,14 @@ fn print_node(level: &str, n: &serde_json::Value) {
     print_json(&d);
 }
 
-fn context(g: &Graph, ids: &[String], subtree: bool, as_json: bool) -> Result<(), String> {
-    let wanted = ids
-        .iter()
-        .map(|id| node_idx(g, id))
-        .collect::<Result<Vec<_>, _>>()?;
-    let b = query::context(g, &query::select(g, &wanted, subtree));
+fn context(
+    g: &Graph,
+    ids: &[String],
+    subtree: bool,
+    basis: bool,
+    as_json: bool,
+) -> Result<(), String> {
+    let b = query::context(g, &query::select(g, &indices(g, ids)?, subtree), basis);
     if as_json {
         print_json(&b);
         return Ok(());
@@ -256,8 +350,13 @@ fn context(g: &Graph, ids: &[String], subtree: bool, as_json: bool) -> Result<()
             .map(|r| format!("{} ({})", r.id, r.title))
             .collect()
     };
+    let mut in_basis = false;
     for c in &b.nodes {
-        print_node("#", &c.node);
+        if c.basis && !in_basis {
+            in_basis = true;
+            println!("# Basis: what the nodes above depend on. Build what the code does not have yet, use the rest as it is\n");
+        }
+        print_node(if c.basis { "##" } else { "#" }, &c.node, &b);
         let rule = |r: &query::Rule| match r.via_layers.is_empty() {
             true => format!("{} [{}]", r.id, r.origin),
             false => format!("{} [{} via {}]", r.id, r.origin, r.via_layers.join(" > ")),
@@ -271,16 +370,16 @@ fn context(g: &Graph, ids: &[String], subtree: bool, as_json: bool) -> Result<()
         println!();
     }
     if !b.referenced.is_empty() {
-        println!("# Referenced nodes: rules and contracts are binding, dependencies are what you can rely on\n");
+        println!("# Referenced nodes: rules and contracts are binding. Dependencies are other nodes these build on; the graph does not say whether the code has them (if not: --basis)\n");
         for n in &b.referenced {
-            print_node("##", n);
+            print_node("##", n, &b);
             println!();
         }
     }
     if !b.groups.is_empty() {
         println!("# Groups these nodes are in\n");
         for x in &b.groups {
-            print_node("##", &x.node);
+            print_node("##", &x.node, &b);
             line("\nAlso contains, not part of this brief", titled(&x.others));
             println!();
         }
@@ -329,6 +428,24 @@ fn git(root: &Path, args: &[&str]) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&o.stdout).into_owned())
 }
 
+/// The root of the git repository around the graph, and the graph directory relative to it.
+fn graph_in_repo(dir: &Path) -> Result<(PathBuf, String), String> {
+    let real = |p: PathBuf| {
+        p.canonicalize()
+            .map_err(|e| format!("{}: {e}", p.display()))
+    };
+    let gdir = real(specdir::find_graph_dir(dir)?)?;
+    let top = real(PathBuf::from(
+        git(&gdir, &["rev-parse", "--show-toplevel"])?.trim(),
+    ))?;
+    let prefix = gdir
+        .strip_prefix(&top)
+        .map_err(|_| "the graph is outside the git repository".to_string())?
+        .to_string_lossy()
+        .into_owned();
+    Ok((top, prefix))
+}
+
 /// `ursus sync`: every commit in `range` (or the staged change with a message file) that touches `code` must
 /// touch the graph or carry a `Spec:` trailer. Exit 1 lists the offending commits.
 fn sync(
@@ -337,21 +454,22 @@ fn sync(
     code: &[String],
     staged: Option<PathBuf>,
 ) -> Result<u8, String> {
-    let gdir = ursus_core::specdir::find_graph_dir(dir)?
-        .canonicalize()
-        .map_err(|e| e.to_string())?;
-    let top = PathBuf::from(git(&gdir, &["rev-parse", "--show-toplevel"])?.trim())
-        .canonicalize()
-        .map_err(|e| e.to_string())?;
-    let prefix = gdir
-        .strip_prefix(&top)
-        .map_err(|_| "the graph is outside the git repository".to_string())?
-        .to_string_lossy()
-        .into_owned();
+    let (top, prefix) = graph_in_repo(dir)?;
+    // a misspelled path would match nothing and turn the check off
+    for p in code {
+        let known = top.join(p).exists()
+            || git(&top, &["log", "-1", "--format=%h", "--", p]).is_ok_and(|s| !s.is_empty());
+        if !known {
+            return Err(format!(
+                "--code {p}: no such path in the repository, now or earlier. Paths are relative to {}; a range of commits goes before --code",
+                top.display()
+            ));
+        }
+    }
     let lines = |s: String| s.lines().map(str::to_owned).collect::<Vec<_>>();
     // (label, files, message, the graph's index at that point: a node may be gone or renamed since)
     let mut changes: Vec<(String, Vec<String>, String, String)> = Vec::new();
-    let index = gdir.join("graph.json");
+    let index = top.join(&prefix).join("graph.json");
     if let Some(msg) = staged {
         let message: String = std::fs::read_to_string(&msg)
             .map_err(|e| format!("{}: {e}", msg.display()))?
@@ -455,19 +573,36 @@ fn run(cli: Cli) -> Result<u8, String> {
         Cmd::Show { id, json } => show(&Graph::from_dir(dir)?, &id, json)?,
         Cmd::Search { term } => {
             let g = Graph::from_dir(dir)?;
-            let q = term.join(" ");
-            g.nodes
-                .iter()
-                .filter(|n| search_text(n, &q))
-                .for_each(|n| println!("{}\t{}", n.id, n.label));
+            let mut found = false;
+            for (i, n) in g.nodes.iter().enumerate() {
+                if !term.iter().all(|t| search_text(n, t)) {
+                    continue;
+                }
+                found = true;
+                match query::superseded_by(&g, i) {
+                    by if by.is_empty() => println!("{}\t{}", n.id, n.label),
+                    by => println!("{}\t{}\t(superseded by {})", n.id, n.label, by.join(", ")),
+                }
+            }
+            if !found {
+                eprintln!("no node contains {}", term.join(" and "));
+            }
         }
         Cmd::Sync {
             range,
             code,
             staged,
         } => return sync(dir, range, &code, staged),
-        Cmd::Context { id, subtree, json } => context(&Graph::from_dir(dir)?, &id, subtree, json)?,
-        Cmd::Affected { id, json } => affected(&Graph::from_dir(dir)?, &id, json)?,
+        Cmd::Context {
+            id,
+            subtree,
+            basis,
+            json,
+        } => context(&Graph::from_dir(dir)?, &id, subtree, basis, json)?,
+        Cmd::Affected { id, since, json } => match since {
+            Some(rev) => affected_since(dir, &rev, json)?,
+            None => affected(&Graph::from_dir(dir)?, &id, json)?,
+        },
         Cmd::New {
             ty,
             id,

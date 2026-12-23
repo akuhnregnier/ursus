@@ -27,7 +27,7 @@ The integrity checker applies these to every edge type (codes in [Validation](va
 | `implements` | "A realises B" | implementer to specification | Source and target types restricted (`implements_invalid`, see below). |
 | `derived_from` | "A was generated from B" | derived to source | With `pins`: a missing pin is `pin_missing`, a stale pin is `pin_mismatch`. |
 | `verified_by` | "A is verified by B" | specification to verifier | Source and target types restricted (`verified_by_invalid`, see below). |
-| `supersedes` | "A replaces B" | newer to older | Prunes superseded constraints and decisions from layer propagation (including transitively). |
+| `supersedes` | "A replaces B" | newer to older | The replaced rule no longer binds a node that the newer one reaches (also transitively). |
 
 !!! note "What is not checked"
     There is no check that `constrains` or `derived_from` link particular node types (any type may derive from any other; only the pins are compared), and no cycle check for the edge types other than `depends_on` and `contains`. A node may have several `contains` parents.

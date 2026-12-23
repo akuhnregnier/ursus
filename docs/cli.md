@@ -73,12 +73,12 @@ Prints the node as JSON (with `$schema` stripped), then `links out` and `linked 
 ursus search TERM... [-g PATH]
 ```
 
-Case-insensitive substring search over id, title, description, expectation, statement, verification and metadata (rationale, notes, owner, tags, rejected alternatives). Prints one `ID<TAB>title` line per match.
+Nodes that contain every `TERM`, as a case-insensitive substring of id, title, description, expectation, statement, constraints, verification or metadata (rationale, notes, owner, tags, rejected alternatives). Quote a phrase. Prints one `ID<TAB>title` line per match, with `(superseded by ID)` behind a replaced node. Without a match it says so on stderr and exits `0`.
 
 ### `context`
 
 ```text
-ursus context ID... [--subtree] [--json] [-g PATH]
+ursus context ID... [--subtree] [--basis] [--json] [-g PATH]
 ```
 
 Everything an agent needs to implement one or more nodes, each node's text exactly once:
@@ -90,15 +90,20 @@ Everything an agent needs to implement one or more nodes, each node's text exact
 
 `--subtree` takes each ID with everything it contains, for example a whole feature.
 
-With `--json` it returns `nodes` (each with `node`, `rules`, `implements`, `depends_on`, `within`, `contains`), `referenced`, `groups` and `mentioned`; rules there carry their `path`.
+`--basis` also prints everything the nodes transitively depend on in full, with its own rules, contracts and verification, under the heading `Basis`. The graph does not record what the code already has, so use it when some of that may be missing, for example when only some features of a new product are built.
+
+A node that another one replaces carries `(superseded by ID)`. A replaced rule appears only where its successor does not reach (see [constraints](constraints.md#superseded-guidance-is-dropped)); the successor is then printed too.
+
+With `--json` it returns `nodes` (each with `node`, `basis`, `rules`, `implements`, `depends_on`, `within`, `contains`), `referenced`, `groups`, `mentioned` and `superseded`; rules there carry their `path`.
 
 ### `affected`
 
 ```text
-ursus affected ID [--json] [-g PATH]
+ursus affected ID... [--json] [-g PATH]
+ursus affected --since REV [--json] [-g PATH]
 ```
 
-What to revisit after a change to node `ID`; the reverse of `context`. Prints one `GROUP<TAB>ID<TAB>hops<TAB>title` line per node, nearest first within each group:
+What to revisit after a change to the nodes `ID...`; the reverse of `context`. Prints one `GROUP<TAB>ID<TAB>hops<TAB>title` line per node, nearest first within each group, or `nothing reached`:
 
 - `constrained`: nodes on which `ID` is an effective constraint (through `constrains`, inherited down `contains`, or a layer), with the constraint distance;
 - `decided`: nodes that receive `ID` as a decision propagated through layers;
@@ -109,18 +114,27 @@ What to revisit after a change to node `ID`; the reverse of `context`. Prints on
 
 `derived_from` and `verified_by` are not followed: `check` reports stale pins. With `--json` it returns one list per group. Run the changed node's `verification` once for the whole codebase, then review only the violations it finds and the nodes listed here whose own `verification` touches the same area.
 
+**`--since REV`** finds the changed nodes itself. It compares the graph directory as it is now (uncommitted edits included) with the one at git revision `REV`, and lists only what the edits reach and nobody edited:
+
+- `Changed`: new nodes, and nodes whose text, `constraints`, `constrains` or `supersedes` differ. `Changed only in what binds no other node`: verification, title, metadata or other links differ; these reach nothing. `Removed`: judged by what they reached before.
+- nodes *built on* a change (they implement or depend on it), each with the changed nodes it hangs on: read each one;
+- changed rules, each with the unedited nodes it *binds* (or bound before): run the rule's verification and read the nodes it concerns.
+
+Before a commit that is `ursus affected --since HEAD`; for a branch, `--since` its base.
+
 ### `sync`
 
 ```text
 ursus sync [RANGE] --code PATH... [--staged MSGFILE] [-g PATH]
+ursus sync main..HEAD --code src lib      # several paths; the range comes first
 ```
 
-Checks that code and spec change together, using git. Every commit in `RANGE` (a git range, default `HEAD^..HEAD`; merges skipped) that touches a `--code` path (repo-relative prefix, repeatable) must also touch the graph directory, or carry a trailer in its message:
+Checks that code and spec change together, using git. Every commit in `RANGE` (a git range, default `HEAD^..HEAD`; merges skipped) that touches a `--code` path (relative to the root of the repository, a file or directory) must also touch the graph directory, or carry a trailer in its message:
 
 - `Spec: none (<reason>)`: the change alters no behaviour. The reason is required.
 - `Spec: ID[, ID...]`: existing nodes already cover the change unedited. Every id must exist in the graph as of that commit, so removing or renaming a node later does not break older commits.
 
-With `--staged MSGFILE` it checks the staged change against that message file instead (lines starting with `#` ignored), so it can run as a `commit-msg` hook. Exit `0` ok, `1` with each offending commit and the reason on stderr, `2` on usage or git errors. Which paths are code is the project's call; ursus only checks that touching them is accompanied by the graph.
+With `--staged MSGFILE` it checks the staged change against that message file instead (lines starting with `#` ignored), so it can run as a `commit-msg` hook. Exit `0` ok, `1` with each offending commit and the reason on stderr, `2` on usage or git errors, also for a `--code` path that the repository does not have and never had: a misspelled path would check nothing. Which paths are code is the project's call; ursus only checks that touching them is accompanied by the graph.
 
 ### `new`
 
@@ -130,7 +144,7 @@ ursus new TYPE ID --title T [--description D] [--expectation E] [--statement S]
           [--rationale R] [--parent P] [-g PATH]
 ```
 
-Creates `nodes/<plural of TYPE>/ID.json` and adds its index entry. With `--parent P` it also adds `P contains ID`.
+Creates `ID.json` in the folder that already holds most nodes of this type, or in `nodes/<plural of TYPE>/` when there are none, and adds its index entry. With `--parent P` it also adds `P contains ID`.
 
 The node is validated against the node schema before anything is written. An invalid node writes nothing, exits `2`, and lists the violations.
 

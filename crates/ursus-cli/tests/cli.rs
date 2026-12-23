@@ -153,6 +153,57 @@ fn affected_lists_constrained_decided_and_dependents() {
         .arg(&g)
         .assert()
         .code(2);
+    let both = out(ursus()
+        .args(["affected", "DEC-DATA-01", "DATA", "-g"])
+        .arg(&g));
+    assert!(both.contains("constrained\tRECIPES-01\t2\t"), "{both}");
+    assert!(!both.contains("\tDATA\t"), "a named node is not reached");
+    let leaf = out(ursus()
+        .args(["affected", "TODO-05", "-g"])
+        .arg(golden().join("examples/01-todo")));
+    assert_eq!(leaf, "nothing reached\n");
+}
+
+#[test]
+fn affected_since_lists_what_the_edits_reach_and_nobody_edited() {
+    let (tmp, run) = shop();
+    let git = |args: &[&str]| {
+        let o = std::process::Command::new("git")
+            .arg("-C")
+            .arg(tmp.path())
+            .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{args:?}");
+    };
+    git(&["init", "-q"]);
+    git(&["commit", "-q", "--allow-empty", "-m", "before the graph"]);
+    git(&["add", "-A"]);
+    git(&["commit", "-q", "-m", "base"]);
+    let since = |rev: &str| run(&["affected", "--since", rev]);
+    assert_eq!(
+        since("HEAD"),
+        (Some(0), "Nothing else is reached.\n".into())
+    );
+    assert!(since("HEAD^").1.contains("Changed: SHOP, LONE, SHOP-01"));
+    let file = tmp.path().join("specgraph/nodes/behaviors/SHOP-01.json");
+    let edit = |a: &str, b: &str| {
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(text.contains(a));
+        std::fs::write(&file, text.replace(a, b)).unwrap();
+    };
+    edit("run the test", "run another test");
+    let (_, text) = since("HEAD");
+    assert!(text.contains("binds no other node: SHOP-01"), "{text}");
+    assert!(text.contains("Nothing else is reached."), "{text}");
+    edit("listed by name", "listed by price");
+    let (code, text) = since("HEAD");
+    assert_eq!(code, Some(0));
+    assert!(text.starts_with("Changed: SHOP-01\n"), "{text}");
+    assert!(text.contains("SHOP-02\tGoods\tvia SHOP-01"), "{text}");
+    assert_eq!(since("nope").0, Some(2));
+    assert_eq!(run(&["affected"]).0, Some(2));
 }
 
 #[test]
@@ -195,6 +246,19 @@ fn sync_enforces_code_changes_carry_a_spec_change_or_trailer() {
             .unwrap()
     };
     commit("src/a.rs", "code only");
+    // several paths after one --code; a path that never existed is an error, not a pass
+    let codes = |args: &[&str]| {
+        let mut c = ursus();
+        c.arg("sync").args(args).arg("-g").arg(repo);
+        c.output().unwrap()
+    };
+    let o = codes(&["HEAD^..HEAD", "--code", "specgraph", "src"]);
+    assert_eq!(o.status.code(), Some(1));
+    let o = codes(&["--code", "src", "scr"]);
+    assert_eq!(o.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("--code scr: no such path"));
+    let o = codes(&["--code", "src", "HEAD^..HEAD"]);
+    assert!(String::from_utf8_lossy(&o.stderr).contains("goes before --code"));
     let o = sync(&[]);
     assert_eq!(o.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&o.stderr).contains("code only"));
@@ -292,6 +356,45 @@ fn context_prints_shared_rules_once_and_takes_a_subtree() {
         serde_json::from_str(&ctx(&["RECIPES-01", "RECIPES-02", "--json"])).unwrap();
     assert_eq!(json["nodes"].as_array().unwrap().len(), 2);
     assert!(!json["referenced"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn context_says_what_the_code_may_not_have_and_prints_the_basis() {
+    let (_tmp, run) = shop();
+    let (_, text) = run(&["context", "SHOP-02"]);
+    assert!(
+        text.contains("does not say whether the code has them"),
+        "{text}"
+    );
+    let (_, text) = run(&["context", "SHOP-02", "--basis"]);
+    let basis = text.split("# Basis:").nth(1).expect("a basis");
+    assert!(basis.contains("## SHOP-01 [behavior]"), "{text}");
+    assert!(basis.contains("run the test"), "with verification: {text}");
+}
+
+#[test]
+fn search_needs_every_term_marks_replaced_nodes_and_says_when_nothing_matches() {
+    let g = golden().join("examples/04-decision-heavy");
+    let run = |args: &[&str]| {
+        let o = ursus().arg("search").args(args).arg("-g").arg(&g).output();
+        let o = o.unwrap();
+        assert_eq!(o.status.code(), Some(0));
+        (
+            String::from_utf8(o.stdout).unwrap(),
+            String::from_utf8(o.stderr).unwrap(),
+        )
+    };
+    let (text, _) = run(&["DEC-STORE-01"]);
+    assert!(text.contains("(superseded by DEC-STORE-02)"), "{text}");
+    let one = run(&["dec-store"]).0.lines().count();
+    let both = run(&["dec-store", "01"]).0.lines().count();
+    assert!(0 < both && both < one);
+    let (text, err) = run(&["dec-store", "zzzqqq"]);
+    assert_eq!(text, "");
+    assert!(
+        err.contains("no node contains dec-store and zzzqqq"),
+        "{err}"
+    );
 }
 
 #[cfg(unix)]
