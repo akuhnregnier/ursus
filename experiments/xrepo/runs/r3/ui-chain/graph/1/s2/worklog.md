@@ -1,0 +1,6 @@
+# Work log
+
+- **e2e tested the wrong app (major).** Ran `playwright test` with the repo config (port 3000, `reuseExistingServer`). Something else was already listening on 3000 and Playwright silently used it: the page snapshot had "Activity"/"Reports" links that this repo does not have, and the smoke test failed there. Wanted: a failure saying the port is taken. Did: reran on another port with `reuseExistingServer: false` through a temporary config (deleted afterwards); left the other server alone and took nothing from what it showed.
+- **Comment list hid names (minor).** `comments-list.tsx` wrapped date, author and delete button in the delete permission, so a USER saw no name on other people's comments, and hiding the button for closed discussions the same way would have hidden names from everyone. Did: the permission now wraps only the button.
+- **Mock database is shared between tests of one file (minor).** A new assertion "nothing stored yet" found the discussion of an earlier test. Did: compare counts.
+- **Request against existing spec (minor, guessed).** "Asks first ... with Cancel" conflicts with FORMS-DISCARD (`Keep editing`) and with publishing through `Submit` in the create form. Did: renamed to `Cancel`; `Submit` now asks too.

@@ -1,0 +1,4 @@
+- (minor) The full `pytest` run takes several minutes (Argon2 logins); it exceeded the 120 s foreground limit and looked like a hang. Ran it in the background.
+- (major) `send_email` never raises on SMTP/connection errors (`emails` uses fail_silently); the graph (DEC-MAIL, try/except) reads as if it did. A `sent` count built on exceptions would be wrong. Made `send_email` return success and recorded it in OVERVIEW-02.
+- (minor) `tests/api/test_api_rules.py` (POL-API/POL-NAMES) failed only in the full run: allowlist for non-creating POSTs, and request bodies recognised by name suffix (`ItemTransfer` -> `ItemTransferCreate`). Neither is in the policy text.
+- (minor) Guessed: whether "last seven days" means calendar days or 168 hours, and whether "from whom" is the caller or the previous owner. Took calendar days (POL-DAYS) and the caller (as MAIL-01).

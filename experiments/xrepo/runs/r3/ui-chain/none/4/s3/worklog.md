@@ -1,0 +1,6 @@
+- (minor) Script step with a stray `cat > file` waited on stdin and hung the combined test run for 10 min. Own mistake, not the repo. Killed the `cat`; the rest ran.
+- (minor) `yarn playwright test`: the repo's Playwright wants chromium_headless_shell-1217, which is not installed (and downloads are not allowed). Wanted a matching preinstalled browser. Used a temporary, uncommitted config setting `launchOptions.executablePath=/opt/pw-browsers/chromium`.
+- (major) First e2e run tested the wrong code: a server I did not start (not visible in `ps`) already answers on port 3000 with the pre-change app, and `reuseExistingServer` picked it up. Wanted Playwright to start its own server or fail. Left that server alone and ran on port 3100 via the temporary config.
+- (major, guess) "Whatever anybody does" vs. the six listed types: pinning/unpinning has no type. Treated it as list housekeeping, not something done in a discussion; not recorded.
+- (minor, guess) Drafts make no activity; publishing is reported as `discussion_created`. Saves and closes that change nothing are not reported.
+- (minor, guess) "Anywhere else the app points out what is new": found no other such place, so muting only affects the activity. `findMutedDiscussionIds` is there for future ones.

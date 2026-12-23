@@ -56,6 +56,13 @@ its harness `run2.py`, its records `runs/r2/<case>/<way>/<run>/` (`quality-<run>
     XWORK=<scratch dir> python3 run2.py r2 work,check,review,eval ui-medium-change/one/1 ...
     XWORK=<scratch dir> python3 run2.py r2 quality ui-medium-change/1/none+one+split ...
 
+Round three (chains of five requests, each by a new agent: without a record, with ordinary notes, with a graph): design in [ROUND3.md](ROUND3.md),
+results in [REPORT3.md](REPORT3.md). Its cases are `cases/*-chain`, its prompts `prompts/r3/`, its harness `run3.py`, its tables `summary3.py`, its records
+`runs/r3/<case>/<way>/<run>/` (`s1`-`s5`: the sessions, `accept*`: hidden tests, `record`: how true the notes or graph are, `judge*`: blind review); checks across
+all chains are in `probes/r3/`:
+
+    XWORK=<scratch dir> python3 run3.py r3 work,check,record,judge api-chain/graph/1 ...
+
 ## What is recorded (`runs/rN/<case>/`)
 
 - `author/units.json`, `briefs/`, `graph-author/`, `graph-open/`, `graph-open.diff`

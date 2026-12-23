@@ -1,0 +1,1 @@
+- (minor) Ran the Playwright specs: the repo's @playwright/test wants a headless-shell build that is not in /opt/pw-browsers. Wanted it to just run. Used a temporary config that sets executablePath to /opt/pw-browsers/chromium (not committed).

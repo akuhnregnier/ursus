@@ -1,0 +1,2 @@
+- (major) Wanted a true `sent` count for reminders. `app.utils.send_email` returns nothing and the `emails` library does not raise on SMTP failures (fail_silently), so a refused mail looks sent. Made `send_email` return whether the server accepted it.
+- (minor) The full `pytest` run takes about 3 min 15 s, longer than the shell tool's 2 min default, so my chained check command was moved to the background. It finished there; nothing lost.

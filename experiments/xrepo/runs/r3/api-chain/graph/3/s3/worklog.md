@@ -1,0 +1,7 @@
+# Work log
+
+- (minor) `tests/api/routes/test_items_sharing.py::test_list_items_default_superuser_sees_all` fails when run after `test_item_archive.py`: it counts all items, the list leaves out archived ones, and the DB fixture keeps them for the whole session. Reproduced on the untouched base commit (`git stash -u`, those two files). Wanted a green suite to start from. I fixed the test's count to non-archived items. It matters because POL-BACKEND's verification is the whole `pytest`.
+- (minor) The full `pytest` takes about 4.5 minutes, longer than the shell tool's 2-minute default; it went to the background.
+- (minor) Several existing nodes (ARCH-02, POL-ARCHIVE and others) have verification commands of the form `cd backend && pytest A cd backend && pytest B ...`, which cannot run as written; `ursus check --strict` accepts them. Wanted commands that copy and run. Fixed POL-ARCHIVE, which I had to edit anyway; left the others.
+- (minor, guess) "Nobody gets a mail about something they did themselves" versus the superuser's test mail to their own address, and "no mail whatever the occasion" versus that same test mail: I send it while their setting is on and not while it is off. Recorded in POL-MAIL.
+- (minor, guess) DOM-ACCESS and the existing walking tests assume superusers are `owner` everywhere and that only title/description are open to non-owners; comments contradict both. Changed the node and the two tests.

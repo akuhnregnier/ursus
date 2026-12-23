@@ -1,0 +1,6 @@
+# Work log
+
+- **e2e: browser missing (minor).** Tried `yarn playwright test`; the project's Playwright wants `chromium_headless_shell-1217`, which is not installed, and downloads are not allowed. Wanted the suite to use the preinstalled browser. Ran it with a temporary config setting `launchOptions.executablePath=/opt/pw-browsers/chromium`, removed afterwards.
+- **e2e ran against a foreign server (major).** Port 3000 was already taken by a server that does not serve this working copy (its dashboard module lacks my changes; not visible in `ps`). The config's `reuseExistingServer` picked it up silently, so the first e2e run (3 passed) tested other code. Wanted a failure or a warning. Left that process alone and reran on port 3123 with `reuseExistingServer: false` in a temporary config.
+- **Guess: "who wrote last" (minor).** Unclear whether it is the last comment overall or the last one by somebody else. Took somebody else's, so an own reply neither removes the entry nor renames it.
+- **Guess: closed discussions in News (minor).** The request wants "Reply" on each entry, but closed discussions take no comments. Kept them in the list, showing "Closed" instead of the button, and added `closed` to the news items of `GET /home`.

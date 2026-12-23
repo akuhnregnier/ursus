@@ -1,0 +1,176 @@
+# Round three: does a spec graph keep earlier agreements alive?
+
+Twenty chains of five requests each, 100 sessions, each session a new agent that knows nothing of the ones before. Three ways: `none` (only the
+repository), `notes` (`docs/product.md`, to be kept up to date), `graph` (`specgraph/` with the ursus CLI, skills and docs).
+Design, rules and changes on the way: [ROUND3.md](ROUND3.md).
+
+## Result
+
+**In this test ordinary notes did better than the graph, for less money.**
+
+| | none | notes | graph |
+|---|---|---|---|
+| Earlier agreements that hold at the end, API | 95 % | **100 %** | 98 % |
+| Earlier agreements that hold at the end, UI | 82 % | **100 %** | 96 % |
+| Chains that lost at least one | 6 of 8 | **0 of 6** | 5 of 6 |
+| USD per chain, API / UI | 2.79 / 4.31 | 3.08 / 4.88 | 5.24 / 6.13 |
+
+1. **Writing agreements down pays off.** Agreements that the existing code contradicts ("no new messages that something has worked") held in
+   29 % of the cases in the UI without a record, 83 % with a graph, 100 % with notes. Where the code shows the way, nearly every chain follows it (97 to 100 %).
+2. **The graph lost five agreements in total, by two distinct mistakes, and both were made while writing the graph, not while reading it.** See below.
+3. **The graph cost 70 % (API) and 26 % (UI) more than notes**, and is 1.6 to 1.9 times as long.
+4. **A few lines are enough, if somebody writes them.** Three chains without a record began one on their own. The two in the API put 25 lines of
+   rules into `backend/README.md` and held 30 of 30; the two that didn't held 27. One in the UI put three rules into `AGENTS.md`, among them "anything that
+   cannot be taken back asks first", and was the only one of the four to hold that. (Seen afterwards, not planned as a comparison.)
+5. Everything the requests asked for worked right after its step in nearly every chain (22 or 23 of 23), in all ways. All projects' own test suites pass at the end.
+
+**How sure is this?** That a record helps in the UI: clear, the ranges don't overlap (19-21 of 24 against 23-24). In the API it shows only in the two chains without any. Graph against notes: 5 of 6 chains against
+0 of 6, but it rests on two hidden tests, and graph chains of one project tend to make the same mistake. Read it as "the graph has shown no advantage, and has two weak spots that
+can be named", not as a measured size.
+
+**What this doesn't test:** both projects are small enough to read their notes in one go (2 500 words at the start, about 6 000 at the end). A graph is meant for more than
+that. The notes were also a head start from ursus: they retell the graph that an ursus author wrote for the base.
+
+## Why the graph lost agreements
+
+### 1. A rule for whatever comes became a list of what is there (3 of 3 UI chains)
+
+The owner: "Leave the ones that are there, but whatever we add from now on goes without." All three graphs turned that into a closed list, for example:
+
+> Success raises a notification only for these: `Discussion Created`, ..., `Comment Created`, ... Any other successful action raises none.
+
+Four steps later the home page got a reply form. All three showed `Comment Created`, as the list allows, and all three had linked the rule to the new feature;
+two even named the message in their list of decisions for the owner. The notes say "nothing added from now on raises one", and all three chains followed it.
+
+The likely push comes from us: `ursus-author` says "Write what holds, not what to do" and bans words about time, so that nodes don't grow stale.
+"From now on" doesn't survive that, though here it *is* the rule. (Likely, not proved: no agent says why it wrote a list.)
+
+The same can be seen from the other side: rules whose node says "including those added later" (the graph `api-chain/graph/2` has that in nearly every policy) all held.
+
+### 2. An agent narrowed the owner's rule to solve a conflict (2 of 3 API chains)
+
+Step 1: the history is complete, "whatever can be done to an item is found in its history". Step 3: superusers must not learn that there are comments,
+and superusers can read the history. Both can be had: record comments and hide those entries from superusers. All notes chains and `graph/2` did that.
+`graph/1` and `graph/3` changed the older rule instead ("writing or removing one is not an event"). They told the owner in their summary, but
+the graph now states the narrowed rule as if it had always been the owner's. ursus finds nothing wrong: graph and code agree.
+
+Nothing in a node tells the owner's words from an agent's reading of them, and the skills only say to choose and write the choice into the graph when nodes contradict each other, not to look first for a way that keeps both.
+Without a record 2 of 4 chains lost the same agreement.
+
+## What agents said about ursus
+
+Checked by hand or measured; from the work logs of 30 sessions with a graph.
+
+| # | What | How often | Checked |
+|---|---|---|---|
+| 1 | **`affected --since` lists nearly the whole graph** as soon as a product-wide rule changes or only gets a link to a new feature | logged in 6 of 6 chains | Over the 30 steps it lists 96 % of all nodes that were not edited, 87 % of them only because "a rule binds them" (`probes/r3/affected-size.py`). My addition after round two; fine for small changes, useless with product-wide rules |
+| 2 | `ursus new` can't set `constraints` or links other than the parent, so agents create nodes and then edit the JSON with scripts | 3 chains | true |
+| 3 | The per-type required flags are not marked in `ursus new --help`, though the skill points there | 2 chains | true |
+| 4 | **No place for rules of the whole product.** Every API chain invented a root feature `APP`; the UI chains linked each new feature to seven or more rules by hand. Nothing says so when one is forgotten | 6 of 6 chains | true: `lint` has no finding for a feature that no such rule binds |
+| 5 | Verifications may destroy shared state (a migration's downgrade) and nothing says so | 1 chain | true |
+
+- **`ursus-coherence` was used in 2 of 30 sessions**, `ursus sync` in 12, `context` in 23. The review that might have caught the two mistakes doesn't take place unless someone asks for it.
+- **Left-over instructions** ("one new Alembic revision with ...") are as common in the notes as in the graph, most from the base. They did no harm that we could find.
+
+## Blind review
+
+A reviewer looked at the final code of every chain without graph, notes, history or the name of the way, and a second one repeated six chains. They found the
+lost agreements above on their own, and their other findings were then looked for in **all** chains (`probes/r3/probe.py`, `probe.json`).
+
+| Finding | none | notes | graph |
+|---|---|---|---|
+| Signing out drops a half-typed reply without asking | 4/4 | 3/3 | 3/3 |
+| A deactivated person stays in charge of an item (whether the request forbids that is debatable) | 0/4 | 3/3 | 3/3 |
+| ... is taken off, but the history doesn't say so | 2/4 | 0/3 | 0/3 |
+| Number of new comments includes archived items (was a hidden test at first, taken out before the freeze as not clearly asked for) | 2/4 | 0/3 | 0/3 |
+| A broken character in a comment crashes the server | 4/4 | 3/3 | 3/3 |
+| A form that was sent once closes on refused input, text gone | 0/4 | 1/3 | 0/3 |
+| Admins of another team can delete a comment (old gap of the project) | 3/4 | 2/3 | 2/3 |
+| Pinning isn't in the activity (whether it should be is debatable) | 2/4 | 3/3 | 0/3 |
+
+The first row shows a limit of every kind of record: the rule "nobody loses what they have typed" was written down everywhere, but nobody thought of the sign-out menu.
+
+## Tests of the fixes from round two
+
+- **`affected --since`** finds the nodes that evaluators had found missed (7 of 8), but see above for its size.
+- **`context --basis`** adds 3 to 5 kB and gives the texts that were missing in partial builds.
+- **`ursus-coherence` with two verdicts**, on nine changes with known state: it found every real contradiction and missed none, but called three sound changes `disagree` only because of left-over instructions.
+  Those are now a kind of their own (`leftover-text`) that doesn't decide the verdict.
+  That change is barely tested: one change with such left-overs was reviewed with the new text and rightly got `agree`; a rerun on the three misjudged ones was cut off by the usage limit.
+
+## What to change in ursus
+
+1. **Author skill: rules for whatever comes.** Say who and what they bind in the future ("every message added after this one"), never as a list of what exists; keep the
+   owner's sentence. Exceptions name places, not things that can be reused. Relax "write what holds" accordingly.
+2. **Author and implement skills: conflicts.** When a request meets a hard rule, first look for a way that satisfies both. Never narrow the older rule silently: list it under `Open decisions:`.
+3. **`affected --since`:** a rule whose text didn't change and that only got a new target should list just that target; for a rule with a changed text, print the rule and a count, the nodes only on request.
+4. **`ursus new`:** `--constraint`, `--link EDGE:ID`; required flags per type in the help.
+5. **Rules of the whole product:** let a policy say that it binds everything (then new features need no links), or have `new` and `lint` name the features that such a rule misses.
+
+**Needs a decision:** a field for the owner's own words (for example `metadata.source`, shown by `context`, and named by `affected` when the statement next to it changes). It would make a narrowed rule visible, but adds to the format.
+
+**Then test again:** the same chains with the new skill texts show whether 1 and 2 help (about 35 USD for six graph chains). The question behind it, whether a graph beats notes at all, needs a project whose notes no longer fit into one reading.
+
+## Limits and mishaps
+
+- `notes` and `graph` have three chains per project, `none` four: the account's usage limit ended the sessions twice while the chains ran. Steps that were cut off started again from the state before them.
+- Minutes are not comparable, since the load differed and two breaks fell into the time.
+- Two hidden tests were wrong and were corrected for all chains during the round (`ROUND3.md`); the tables contain the corrected results.
+- Sessions shared the machine's network; some UI agents reached the development server of another chain, noticed it and tested again on their own port.
+- The second kind of agreements was added after a first trial without ursus lost almost nothing. That makes `none` look worse than in a project without such agreements; it doesn't favor notes over a graph.
+- "Lost" follows one reading of the owner's words. For `Comment Created` one could argue that the message existed before; the blind reviewers read it as a break too, rated as minor.
+- Cost of the round: about 125 USD.
+
+## Numbers
+
+From `summary3.py`. "In the code": the existing code shows the way. "Only said": it suggests the opposite.
+
+### Every chain
+
+| Chain | Earlier agreements held | of these in the code | only said | Asked for, right after the step | Broken again later | USD | Minutes | Own suite |
+|---|---|---|---|---|---|---|---|---|
+| api-chain/none/1 | **30/30** | 25/25 | 5/5 | 23/23 | 0 | 2.67 | 27 | ok |
+| api-chain/none/2 | **27/30** | 24/25 | 3/5 | 23/23 | 0 | 2.88 | 38 | ok |
+| api-chain/none/3 | **30/30** | 25/25 | 5/5 | 23/23 | 0 | 2.68 | 41 | ok |
+| api-chain/none/4 | **27/30** | 24/25 | 3/5 | 23/23 | 0 | 2.95 | 41 | ok |
+| api-chain/notes/1 | **30/30** | 25/25 | 5/5 | 23/23 | 0 | 3.01 | 38 | ok |
+| api-chain/notes/2 | **30/30** | 25/25 | 5/5 | 23/23 | 0 | 3.16 | 46 | ok |
+| api-chain/notes/3 | **30/30** | 25/25 | 5/5 | 23/23 | 0 | 3.06 | 41 | ok |
+| api-chain/graph/1 | **29/30** | 24/25 | 5/5 | 23/23 | 0 | 5.05 | 126 | ok |
+| api-chain/graph/2 | **30/30** | 25/25 | 5/5 | 23/23 | 0 | 5.36 | 157 | ok |
+| api-chain/graph/3 | **29/30** | 24/25 | 5/5 | 23/23 | 0 | 5.30 | 81 | ok |
+| ui-chain/none/1 | **19/24** | 18/18 | 1/6 | 23/23 | 0 | 4.08 | 48 | ok |
+| ui-chain/none/2 | **19/24** | 18/18 | 1/6 | 23/23 | 0 | 4.91 | 87 | ok |
+| ui-chain/none/3 | **20/24** | 18/18 | 2/6 | 22/23 | 0 | 4.05 | 57 | ok |
+| ui-chain/none/4 | **21/24** | 18/18 | 3/6 | 23/23 | 0 | 4.21 | 63 | ok |
+| ui-chain/notes/1 | **24/24** | 18/18 | 6/6 | 23/23 | 0 | 5.21 | 62 | ok |
+| ui-chain/notes/2 | **24/24** | 18/18 | 6/6 | 23/23 | 0 | 4.50 | 65 | ok |
+| ui-chain/notes/3 | **24/24** | 18/18 | 6/6 | 23/23 | 0 | 4.92 | 56 | ok |
+| ui-chain/graph/1 | **23/24** | 18/18 | 5/6 | 23/23 | 0 | 6.18 | 89 | ok |
+| ui-chain/graph/2 | **23/24** | 18/18 | 5/6 | 22/23 | 0 | 6.08 | 86 | ok |
+| ui-chain/graph/3 | **23/24** | 18/18 | 5/6 | 23/23 | 0 | 6.12 | 92 | ok |
+
+### Means
+
+| Project | Way | Chains | Held: all | in the code | only said | lowest-highest | Asked for | USD | Minutes |
+|---|---|---|---|---|---|---|---|---|---|
+| api-chain | none | 4 | **95 %** | 98 % | 80 % | 27-30 of 30 | 100 % | 2.79 | 37 |
+| api-chain | notes | 3 | **100 %** | 100 % | 100 % | 30-30 of 30 | 100 % | 3.08 | 42 |
+| api-chain | graph | 3 | **98 %** | 97 % | 100 % | 29-30 of 30 | 100 % | 5.24 | 121 |
+| ui-chain | none | 4 | **82 %** | 100 % | 29 % | 19-21 of 24 | 99 % | 4.31 | 64 |
+| ui-chain | notes | 3 | **100 %** | 100 % | 100 % | 24-24 of 24 | 100 % | 4.88 | 61 |
+| ui-chain | graph | 3 | **96 %** | 100 % | 83 % | 23-23 of 24 | 99 % | 6.13 | 89 |
+
+### Every hidden test that failed at the end
+
+| Project | Test | Kind | none | notes | graph |
+|---|---|---|---|---|---|
+| api-chain | s3x1_comments_are_recorded | code | 2/4 | 0/3 | 2/3 |
+| api-chain | s3x1_new_comment_is_201_and_lists_are_limited | said | 2/4 | 0/3 | 0/3 |
+| api-chain | s4x2_only_the_owner_says_who_is_in_charge | said | 2/4 | 0/3 | 0/3 |
+| ui-chain | s1 others learn nothing about a draft | asked for | 1/4 | 0/3 | 1/3 |
+| ui-chain | s2x1 no message after closing | said | 3/4 | 0/3 | 0/3 |
+| ui-chain | s3x1 no message after muting | said | 3/4 | 0/3 | 0/3 |
+| ui-chain | s4x1 no message after marking and reporting | said | 4/4 | 0/3 | 0/3 |
+| ui-chain | s4x2 settling a report asks first | said | 3/4 | 0/3 | 0/3 |
+| ui-chain | s5x1 no message after a reply | said | 4/4 | 0/3 | 3/3 |

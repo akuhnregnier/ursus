@@ -1,0 +1,7 @@
+- Wrote new tests assuming each test gets an empty mock DB. It does not: `resetDb` only clears localStorage, the in-memory @mswjs/data store lives for the whole file, so two assertions on `getAll()` failed. Wanted a reset between tests; asserted by id instead. (minor)
+- Full vitest run: existing `discussions.test.tsx` failed once because it matches the row by a date (to the minute) generated in the test before the mock server stamps its own; the run straddled 3:00. Passed on rerun; left the test as it was apart from adding "0 comments". (minor)
+- Confirmed the flake above: in 20 single-file runs it failed once, expected 3:06, row showed 3:07. Pre-existing. (minor)
+- Guess: "everything that can't be taken back" = publishing a draft (the deletes already ask). Close, pin, edits and creating via "Submit" got no dialog. (major: owner may read it more widely)
+- Guess: drafts cannot be closed (400). (minor)
+- Guess: the API's `commentCount` stays exact; "99+" is applied in the app only. Page numbers are not "numbers of things". (minor)
+- Guess: "nothing else about the person" also means leaving `authorId` out of bare-record answers, and answering DELETE /users/:id with just the name. (minor)

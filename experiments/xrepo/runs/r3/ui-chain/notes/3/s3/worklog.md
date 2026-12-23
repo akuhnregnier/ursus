@@ -1,0 +1,6 @@
+# Work log
+
+- **E2E tests did not start** (minor). Tried `yarn playwright test`. The repo's Playwright looks for `chromium_headless_shell-1217` in `/opt/pw-browsers`, which is not there. Wanted the preinstalled Chromium to be picked up. Ran with a temporary config setting `executablePath: '/opt/pw-browsers/chromium'` (and a longer web server timeout), then deleted it; 3/3 passed.
+- **Mock database is not reset between tests of one file** (minor). `resetDb` in the test setup only clears localStorage, so rows stay in memory. A test counting all activity rows failed. Changed it to count only its own discussion's rows.
+- **Guess: pinning is not part of the activity** (minor). "Whatever anybody does in a discussion" against a list of types without pin/unpin. Read the product notes (a closed discussion, where nothing changes, can still be pinned) as meaning pinning is not done *in* a discussion.
+- **Noticed, not changed: comment endpoints do not check the team** (minor for this task, a real hole). `DELETE /comments/:id` lets an admin of any team delete the comment (it now shows as `Former member deleted a comment` in the owning team's activity), and `GET /comments` returns any discussion's comments.

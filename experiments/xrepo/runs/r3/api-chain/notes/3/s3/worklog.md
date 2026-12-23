@@ -1,0 +1,3 @@
+- (minor) `alembic revision --autogenerate` wrote `sqlmodel.sql.sqltypes.UTCDateTime()` for a timestamp, unlike the earlier revisions. Wanted `sa.DateTime(timezone=True)`; edited by hand. `alembic check` passes.
+- (minor) The full `pytest` run takes about 3 minutes, over the shell's default 2-minute limit, so the first run went to the background. Reran with a longer timeout.
+- (minor) The test helper `authentication_token_from_email` resets the user's password. Using it for the first superuser in a new test broke later superuser logins (41 failures and errors). Switched to the `superuser_token_headers` fixture.

@@ -1,0 +1,2 @@
+- minor: New handler tests failed because records of earlier tests in the same file were still in the mocked DB (`resetDb` in `src/testing/mocks/db.ts` only clears localStorage). Expected an empty DB per test. Scoped the assertions to the test's own discussion.
+- minor: The full test run takes about 95 s, which pushed a combined check command past the 120 s foreground limit. Ran it with a longer timeout.

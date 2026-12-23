@@ -1,0 +1,3 @@
+- (minor) My own slip: a stray `cat >` without input in a setup command hung it until I killed the `cat`. Cost a few minutes.
+- (minor) For a browser check I ran `yarn dev`; port 3000 was already held by a server I had not started, and Vite silently moved to 3001 while my script still pointed at 3000. That server served modules without my latest edits, and one step (Escape in the discard dialog) failed there. I left it alone and used my own port; the same step passed there, three runs in a row at the end.
+- (minor) `yarn playwright test` failed: the project's Playwright wants a browser build (headless shell 1217) that is not preinstalled. I used a temporary config with `executablePath: /opt/pw-browsers/chromium` (port 3107), ran all 3 e2e tests, then removed the config.

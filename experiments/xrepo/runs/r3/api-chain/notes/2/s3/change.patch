@@ -1,0 +1,1453 @@
+diff --git a/backend/app/alembic/versions/4f60d48b5e91_add_item_comments_and_email_.py b/backend/app/alembic/versions/4f60d48b5e91_add_item_comments_and_email_.py
+new file mode 100644
+index 0000000..6fdfbda
+--- /dev/null
++++ b/backend/app/alembic/versions/4f60d48b5e91_add_item_comments_and_email_.py
+@@ -0,0 +1,40 @@
++"""Add item comments and email notification setting
++
++Revision ID: 4f60d48b5e91
++Revises: b3f1a9d4e672
++Create Date: 2026-12-23 08:18:59.257872
++
++"""
++from alembic import op
++import sqlalchemy as sa
++import sqlmodel.sql.sqltypes
++
++
++# revision identifiers, used by Alembic.
++revision = '4f60d48b5e91'
++down_revision = 'b3f1a9d4e672'
++branch_labels = None
++depends_on = None
++
++
++def upgrade():
++    op.create_table('itemcomment',
++    sa.Column('id', sa.Uuid(), nullable=False),
++    sa.Column('item_id', sa.Uuid(), nullable=False),
++    sa.Column('author_id', sa.Uuid(), nullable=True),
++    sa.Column('text', sqlmodel.sql.sqltypes.AutoString(length=2000), nullable=False),
++    sa.Column('created_at', sa.DateTime(timezone=True), nullable=False),
++    sa.ForeignKeyConstraint(['author_id'], ['user.id'], ondelete='SET NULL'),
++    sa.ForeignKeyConstraint(['item_id'], ['item.id'], ondelete='CASCADE'),
++    sa.PrimaryKeyConstraint('id')
++    )
++    op.create_index(op.f('ix_itemcomment_author_id'), 'itemcomment', ['author_id'], unique=False)
++    op.create_index(op.f('ix_itemcomment_item_id'), 'itemcomment', ['item_id'], unique=False)
++    op.add_column('user', sa.Column('email_notifications', sa.Boolean(), server_default=sa.text('true'), nullable=False))
++
++
++def downgrade():
++    op.drop_column('user', 'email_notifications')
++    op.drop_index(op.f('ix_itemcomment_item_id'), table_name='itemcomment')
++    op.drop_index(op.f('ix_itemcomment_author_id'), table_name='itemcomment')
++    op.drop_table('itemcomment')
+diff --git a/backend/app/api/main.py b/backend/app/api/main.py
+index 79b468f..163b449 100644
+--- a/backend/app/api/main.py
++++ b/backend/app/api/main.py
+@@ -1,6 +1,14 @@
+ from fastapi import APIRouter
+ 
+-from app.api.routes import item_shares, items, login, private, users, utils
++from app.api.routes import (
++    item_comments,
++    item_shares,
++    items,
++    login,
++    private,
++    users,
++    utils,
++)
+ from app.core.config import settings
+ 
+ api_router = APIRouter()
+@@ -9,6 +17,7 @@ api_router.include_router(users.router)
+ api_router.include_router(utils.router)
+ api_router.include_router(items.router)
+ api_router.include_router(item_shares.router)
++api_router.include_router(item_comments.router)
+ 
+ 
+ if settings.FASTAPI_ENV == "development":
+diff --git a/backend/app/api/routes/item_comments.py b/backend/app/api/routes/item_comments.py
+new file mode 100644
+index 0000000..534713f
+--- /dev/null
++++ b/backend/app/api/routes/item_comments.py
+@@ -0,0 +1,151 @@
++import logging
++import uuid
++from typing import Annotated, Any
++
++from fastapi import APIRouter, BackgroundTasks, HTTPException, Query
++from sqlmodel import col, func, select
++
++from app import crud
++from app.api.deps import CurrentUser, SessionDep
++from app.core.config import settings
++from app.models import (
++    Item,
++    ItemComment,
++    ItemCommentCreate,
++    ItemCommentPublic,
++    ItemCommentsPublic,
++    Message,
++    User,
++)
++from app.utils import generate_item_commented_email, send_email
++
++logger = logging.getLogger(__name__)
++
++router = APIRouter(prefix="/items", tags=["items"])
++
++
++def get_commentable_item(session: SessionDep, user: User, id: uuid.UUID) -> Item:
++    item = session.get(Item, id)
++    if not item:
++        raise HTTPException(status_code=404, detail="Item not found")
++    if not crud.can_see_comments(session=session, user=user, item=item):
++        raise HTTPException(status_code=403, detail="Not enough permissions")
++    return item
++
++
++def to_public(
++    comment: ItemComment, author: User | None, current_user_id: uuid.UUID
++) -> ItemCommentPublic:
++    return ItemCommentPublic(
++        id=comment.id,
++        text=comment.text,
++        author_name=crud.display_name(author),
++        created_at=comment.created_at,
++        mine=comment.author_id == current_user_id,
++    )
++
++
++def send_item_commented_email(
++    *, email_to: str, item_title: str, author_name: str
++) -> None:
++    """
++    Send the comment notification. Runs in the background and never raises.
++    """
++    try:
++        email_data = generate_item_commented_email(
++            email_to=email_to, item_title=item_title, author_name=author_name
++        )
++        send_email(
++            email_to=email_to,
++            subject=email_data.subject,
++            html_content=email_data.html_content,
++        )
++    except Exception:
++        logger.exception("Could not send the item commented email")
++
++
++@router.get("/{id}/comments", response_model=ItemCommentsPublic)
++def read_item_comments(
++    session: SessionDep,
++    current_user: CurrentUser,
++    id: uuid.UUID,
++    skip: Annotated[int, Query(ge=0)] = 0,
++    limit: Annotated[int, Query(ge=0, le=100)] = 100,
++) -> Any:
++    """
++    Retrieve the comments on an item, oldest first.
++    """
++    get_commentable_item(session, current_user, id)
++    count_statement = (
++        select(func.count()).select_from(ItemComment).where(ItemComment.item_id == id)
++    )
++    count = session.exec(count_statement).one()
++    statement = (
++        select(ItemComment, User)
++        .join(User, col(User.id) == col(ItemComment.author_id), isouter=True)
++        .where(ItemComment.item_id == id)
++        .order_by(col(ItemComment.created_at), col(ItemComment.id))
++        .offset(skip)
++        .limit(limit)
++    )
++    comments = [
++        to_public(comment, author, current_user.id)
++        for comment, author in session.exec(statement).all()
++    ]
++    return ItemCommentsPublic(data=comments, count=count)
++
++
++@router.post("/{id}/comments", response_model=ItemCommentPublic, status_code=201)
++def create_item_comment(
++    *,
++    session: SessionDep,
++    current_user: CurrentUser,
++    id: uuid.UUID,
++    comment_in: ItemCommentCreate,
++    background_tasks: BackgroundTasks,
++) -> Any:
++    """
++    Comment on an item.
++    """
++    item = get_commentable_item(session, current_user, id)
++    comment = crud.create_item_comment(
++        session=session, item_id=id, author_id=current_user.id, text=comment_in.text
++    )
++    comment_public = to_public(comment, current_user, current_user.id)
++    if settings.emails_enabled:
++        for email_to in crud.get_comment_mail_recipients(
++            session=session, item=item, author_id=current_user.id
++        ):
++            background_tasks.add_task(
++                send_item_commented_email,
++                email_to=email_to,
++                item_title=item.title,
++                author_name=comment_public.author_name,
++            )
++    return comment_public
++
++
++@router.delete("/{id}/comments/{comment_id}")
++def delete_item_comment(
++    session: SessionDep,
++    current_user: CurrentUser,
++    id: uuid.UUID,
++    comment_id: uuid.UUID,
++) -> Message:
++    """
++    Delete a comment: one's own, or any as the item's owner.
++    """
++    item = get_commentable_item(session, current_user, id)
++    # Before looking at the comment; checked again under the lock when deleting
++    crud.ensure_not_archived(item.archived_at)
++    comment = session.get(ItemComment, comment_id)
++    if not comment or comment.item_id != id:
++        raise HTTPException(status_code=404, detail="Comment not found")
++    if not crud.can_delete_comment(user=current_user, item=item, comment=comment):
++        raise HTTPException(status_code=403, detail="Not enough permissions")
++    removed = crud.delete_item_comment(
++        session=session, item_id=id, comment_id=comment_id, actor_id=current_user.id
++    )
++    if not removed:
++        raise HTTPException(status_code=404, detail="Comment not found")
++    return Message(message="Comment removed successfully")
+diff --git a/backend/app/api/routes/item_shares.py b/backend/app/api/routes/item_shares.py
+index dace2d0..e5f8c6c 100644
+--- a/backend/app/api/routes/item_shares.py
++++ b/backend/app/api/routes/item_shares.py
+@@ -86,6 +86,7 @@ def create_item_share(
+     )
+     item_title = item.title
+     shared_by = crud.display_name(current_user)
++    notify = crud.wants_mail(user=recipient, actor_id=current_user.id)
+ 
+     is_new = crud.set_item_share(
+         session=session,
+@@ -94,7 +95,7 @@ def create_item_share(
+         permission=share_public.permission,
+         actor_id=current_user.id,
+     )
+-    if is_new and settings.emails_enabled:
++    if is_new and notify and settings.emails_enabled:
+         background_tasks.add_task(
+             send_item_shared_email,
+             email_to=share_public.email,
+diff --git a/backend/app/api/routes/items.py b/backend/app/api/routes/items.py
+index 40e6549..89e0654 100644
+--- a/backend/app/api/routes/items.py
++++ b/backend/app/api/routes/items.py
+@@ -8,6 +8,7 @@ from sqlmodel import col, exists, func, or_, select
+ from app import crud
+ from app.api.deps import CurrentUser, SessionDep
+ from app.models import (
++    COMMENT_ACTIONS,
+     Item,
+     ItemAccess,
+     ItemCreate,
+@@ -110,14 +111,16 @@ def read_item_history(
+         raise HTTPException(status_code=404, detail="Item not found")
+     if not crud.get_item_access(session=session, user=current_user, item=item):
+         raise HTTPException(status_code=403, detail="Not enough permissions")
+-    count_statement = (
+-        select(func.count()).select_from(ItemEvent).where(ItemEvent.item_id == id)
+-    )
++    filters = [col(ItemEvent.item_id) == id]
++    if not crud.can_see_comments(session=session, user=current_user, item=item):
++        # A superuser from outside must not learn that there are comments
++        filters.append(col(ItemEvent.action).not_in(COMMENT_ACTIONS))
++    count_statement = select(func.count()).select_from(ItemEvent).where(*filters)
+     count = session.exec(count_statement).one()
+     statement = (
+         select(ItemEvent, User)
+         .join(User, col(User.id) == col(ItemEvent.actor_id), isouter=True)
+-        .where(ItemEvent.item_id == id)
++        .where(*filters)
+         .order_by(col(ItemEvent.at).desc(), col(ItemEvent.id).desc())
+         .offset(skip)
+         .limit(limit)
+diff --git a/backend/app/api/routes/users.py b/backend/app/api/routes/users.py
+index 4e33413..2bd0ac3 100644
+--- a/backend/app/api/routes/users.py
++++ b/backend/app/api/routes/users.py
+@@ -17,6 +17,7 @@ from app.models import (
+     UpdatePassword,
+     User,
+     UserCreate,
++    UserMe,
+     UserPublic,
+     UserRegister,
+     UsersPublic,
+@@ -77,7 +78,7 @@ def create_user(*, session: SessionDep, user_in: UserCreate) -> Any:
+     return user
+ 
+ 
+-@router.patch("/me", response_model=UserPublic)
++@router.patch("/me", response_model=UserMe)
+ def update_user_me(
+     *, session: SessionDep, user_in: UserUpdateMe, current_user: CurrentUser
+ ) -> Any:
+@@ -120,7 +121,7 @@ def update_password_me(
+     return Message(message="Password updated successfully")
+ 
+ 
+-@router.get("/me", response_model=UserPublic)
++@router.get("/me", response_model=UserMe)
+ def read_user_me(current_user: CurrentUser) -> Any:
+     """
+     Get current user.
+diff --git a/backend/app/api/routes/utils.py b/backend/app/api/routes/utils.py
+index fc09341..f97bbbf 100644
+--- a/backend/app/api/routes/utils.py
++++ b/backend/app/api/routes/utils.py
+@@ -1,7 +1,8 @@
+ from fastapi import APIRouter, Depends
+ from pydantic.networks import EmailStr
+ 
+-from app.api.deps import get_current_active_superuser
++from app import crud
++from app.api.deps import SessionDep, get_current_active_superuser
+ from app.models import Message
+ from app.utils import generate_test_email, send_email
+ 
+@@ -13,10 +14,14 @@ router = APIRouter(prefix="/utils", tags=["utils"])
+     dependencies=[Depends(get_current_active_superuser)],
+     status_code=201,
+ )
+-def test_email(email_to: EmailStr) -> Message:
++def test_email(session: SessionDep, email_to: EmailStr) -> Message:
+     """
+     Test emails.
+     """
++    if crud.has_mails_switched_off(session=session, email=email_to):
++        return Message(
++            message="Test email not sent: the recipient has switched mails off"
++        )
+     email_data = generate_test_email(email_to=email_to)
+     send_email(
+         email_to=email_to,
+diff --git a/backend/app/crud.py b/backend/app/crud.py
+index 27ffbca..94ef884 100644
+--- a/backend/app/crud.py
++++ b/backend/app/crud.py
+@@ -5,13 +5,14 @@ from typing import Any
+ 
+ from fastapi import HTTPException
+ from sqlalchemy.dialects.postgresql import insert
+-from sqlmodel import Session, col, delete, select
++from sqlmodel import Session, col, delete, func, select
+ 
+ from app.core.security import get_password_hash, verify_password
+ from app.models import (
+     Item,
+     ItemAccess,
+     ItemAction,
++    ItemComment,
+     ItemCreate,
+     ItemEvent,
+     ItemShare,
+@@ -82,6 +83,24 @@ def display_name(user: User | None) -> str:
+     return full_name or user.email.rsplit("@", 1)[0]
+ 
+ 
++def wants_mail(*, user: User, actor_id: uuid.UUID) -> bool:
++    """
++    Whether to mail the user about something the actor did.
++
++    Every mail that is not about the account itself is decided here.
++    """
++    return user.id != actor_id and user.is_active and user.email_notifications
++
++
++def has_mails_switched_off(*, session: Session, email: str) -> bool:
++    """Whether the address belongs to someone who wants no mail."""
++    statement = select(User.id).where(
++        func.lower(User.email) == email.lower(),
++        col(User.email_notifications).is_(False),
++    )
++    return session.exec(statement).first() is not None
++
++
+ def get_user_by_email(*, session: Session, email: str) -> User | None:
+     statement = select(User).where(User.email == email)
+     session_user = session.exec(statement).first()
+@@ -311,3 +330,85 @@ def remove_item_share(
+         )
+     session.commit()
+     return removed
++
++
++# Comments are private to the people the item belongs to or is shared with.
++# Being a superuser counts for nothing here, so get_item_access is not used.
++
++
++def can_see_comments(*, session: Session, user: User, item: Item) -> bool:
++    """Whether the user may know anything about the item's comments."""
++    if item.owner_id == user.id:
++        return True
++    return session.get(ItemShare, (item.id, user.id)) is not None
++
++
++def can_delete_comment(*, user: User, item: Item, comment: ItemComment) -> bool:
++    """For a user who can see comments: their own, the item's owner any."""
++    return user.id in (comment.author_id, item.owner_id)
++
++
++def create_item_comment(
++    *, session: Session, item_id: uuid.UUID, author_id: uuid.UUID, text: str
++) -> ItemComment:
++    _lock_unarchived_item(session, item_id)
++    comment = ItemComment(item_id=item_id, author_id=author_id, text=text)
++    session.add(comment)
++    record_item_event(
++        session=session,
++        item_id=item_id,
++        actor_id=author_id,
++        action=ItemAction.commented,
++    )
++    session.commit()
++    session.refresh(comment)
++    return comment
++
++
++def delete_item_comment(
++    *,
++    session: Session,
++    item_id: uuid.UUID,
++    comment_id: uuid.UUID,
++    actor_id: uuid.UUID,
++) -> bool:
++    """Delete a comment on the item. Return False if there was none."""
++    _lock_unarchived_item(session, item_id)
++    statement = (
++        delete(ItemComment)
++        .where(col(ItemComment.id) == comment_id, col(ItemComment.item_id) == item_id)
++        .returning(col(ItemComment.id))
++    )
++    removed = session.exec(statement).first() is not None
++    if removed:
++        record_item_event(
++            session=session,
++            item_id=item_id,
++            actor_id=actor_id,
++            action=ItemAction.comment_deleted,
++        )
++    session.commit()
++    return removed
++
++
++def get_comment_mail_recipients(
++    *, session: Session, item: Item, author_id: uuid.UUID
++) -> list[str]:
++    """
++    Addresses to tell about a new comment: the owner and whoever commented
++    before and can still see the comments.
++    """
++    # From the history, which still has those whose comments were deleted
++    commenters = select(ItemEvent.actor_id).where(
++        ItemEvent.item_id == item.id, ItemEvent.action == ItemAction.commented
++    )
++    shared_with = select(ItemShare.user_id).where(ItemShare.item_id == item.id)
++    statement = select(User).where(
++        (col(User.id) == item.owner_id)
++        | (col(User.id).in_(commenters) & col(User.id).in_(shared_with))
++    )
++    return [
++        user.email
++        for user in session.exec(statement).all()
++        if wants_mail(user=user, actor_id=author_id)
++    ]
+diff --git a/backend/app/email-templates/item_commented.html b/backend/app/email-templates/item_commented.html
+new file mode 100644
+index 0000000..e95c034
+--- /dev/null
++++ b/backend/app/email-templates/item_commented.html
+@@ -0,0 +1 @@
++<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd"><html dir="ltr" lang="en"><head><meta name="viewport" content="width=device-width, initial-scale=1.0"/><meta content="text/html; charset=UTF-8" http-equiv="Content-Type"/><meta name="x-apple-disable-message-reformatting"/><title>{{ project_name }} - New comment</title></head><body style="background-color:#f4f7f6;margin:0;padding:0"><!--$--><!--html--><!--head--><div style="display:none;overflow:hidden;line-height:1px;opacity:0;max-height:0;max-width:0" data-skip-in-text="true">There is a new comment on {{ project_name }}<div> ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿</div></div><!--body--><table border="0" width="100%" cellPadding="0" cellSpacing="0" role="presentation" align="center"><tbody><tr><td style="background-color:#f4f7f6;color:#1e293b;font-family:-apple-system, BlinkMacSystemFont, &quot;Segoe UI&quot;, Helvetica, Arial, sans-serif;margin:0;padding:32px 12px"><table align="center" width="100%" border="0" cellPadding="0" cellSpacing="0" role="presentation" style="max-width:560px;background-color:#ffffff;border:1px solid #dce7e5;border-radius:8px;box-sizing:border-box;margin:0 auto;width:100%"><tbody><tr style="width:100%"><td><table align="center" width="100%" border="0" cellPadding="0" cellSpacing="0" role="presentation"><tbody style="width:100%"><tr style="width:100%"><td data-id="__react-email-column" style="padding:40px 36px 32px"><table align="center" width="100%" border="0" cellPadding="0" cellSpacing="0" role="presentation"><tbody><tr><td><hr style="width:32px;border:0;border-top:3px solid #00897b;margin:0 0 16px"/><p style="font-size:13px;line-height:20px;color:#334155;font-weight:700;letter-spacing:1px;margin:0 0 32px;text-transform:uppercase;margin-top:0;margin-right:0;margin-bottom:32px;margin-left:0">{{ project_name }}</p></td></tr></tbody></table><table align="center" width="100%" border="0" cellPadding="0" cellSpacing="0" role="presentation"><tbody><tr><td><h1 style="color:#17212b;font-size:26px;font-weight:700;letter-spacing:-0.3px;line-height:34px;margin:0 0 20px">New comment on an item</h1><p style="font-size:15px;line-height:26px;color:#334155;margin:0 0 18px;margin-top:0;margin-right:0;margin-bottom:18px;margin-left:0">Hi,</p><p style="font-size:15px;line-height:26px;color:#334155;margin:0 0 18px;margin-top:0;margin-right:0;margin-bottom:18px;margin-left:0">Someone commented on an item on <!-- -->{{ project_name }}<!-- -->:</p><table align="center" width="100%" border="0" cellPadding="0" cellSpacing="0" role="presentation" style="background-color:#f2f8f7;border-left:3px solid #00897b;margin:24px 0 28px;padding:6px 18px"><tbody><tr><td><p style="font-size:14px;line-height:24px;margin:12px 0;margin-top:12px;margin-right:0;margin-bottom:12px;margin-left:0"><span style="color:#64748b;font-size:11px;font-weight:700;letter-spacing:1px;line-height:16px;text-transform:uppercase">Item</span><br/><span style="color:#1e293b;font-family:Consolas, &quot;Courier New&quot;, monospace;font-size:14px;font-weight:700;line-height:22px;word-break:break-all">{{ item_title }}</span></p><p style="font-size:14px;line-height:24px;margin:12px 0;margin-top:12px;margin-right:0;margin-bottom:12px;margin-left:0"><span style="color:#64748b;font-size:11px;font-weight:700;letter-spacing:1px;line-height:16px;text-transform:uppercase">Comment by</span><br/><span style="color:#1e293b;font-family:Consolas, &quot;Courier New&quot;, monospace;font-size:14px;font-weight:700;line-height:22px;word-break:break-all">{{ author_name }}</span></p></td></tr></tbody></table><p style="font-size:15px;line-height:26px;color:#334155;margin:0 0 18px;margin-top:0;margin-right:0;margin-bottom:18px;margin-left:0">Sign in to your dashboard to read it:</p><a href="{{ link }}" style="line-height:20px;text-decoration:none;display:inline-block;max-width:100%;mso-padding-alt:0px;background-color:#00796b;border-radius:6px;color:#ffffff;font-size:14px;font-weight:700;margin:8px 0 28px;padding:13px 28px;text-align:center;padding-top:13px;padding-right:28px;padding-bottom:13px;padding-left:28px" target="_blank"><span><!--[if mso]><i style="mso-font-width:466.6666666666667%;mso-text-raise:19.5" hidden>&#8202;&#8202;&#8202;</i><![endif]--></span><span style="max-width:100%;display:inline-block;line-height:120%;mso-padding-alt:0px;mso-text-raise:9.75px">Go to Dashboard</span><span><!--[if mso]><i style="mso-font-width:466.6666666666667%" hidden>&#8202;&#8202;&#8202;&#8203;</i><![endif]--></span></a><p style="font-size:14px;line-height:23px;color:#64748b;margin:0 0 16px;margin-top:0;margin-right:0;margin-bottom:16px;margin-left:0">Or copy and paste this link into your browser:<br/><a href="{{ link }}" style="color:#00695c;text-decoration-line:none;text-decoration:underline;word-break:break-all" target="_blank">{{ link }}</a></p></td></tr></tbody></table><hr style="width:100%;border:0;border-top:1px solid #dce7e5;margin:36px 0 18px"/><table align="center" width="100%" border="0" cellPadding="0" cellSpacing="0" role="presentation"><tbody><tr><td><p style="font-size:12px;line-height:20px;color:#64748b;margin:0;margin-top:0;margin-bottom:0;margin-left:0;margin-right:0">© <!-- -->2026<!-- --> <!-- -->{{ project_name }}<!-- -->. All rights reserved.</p><p style="font-size:12px;line-height:20px;color:#64748b;margin:0;margin-top:0;margin-bottom:0;margin-left:0;margin-right:0">You can switch these mails off in your settings.</p></td></tr></tbody></table></td></tr></tbody></table></td></tr></tbody></table></td></tr></tbody></table><!--/$--></body></html>
+\ No newline at end of file
+diff --git a/backend/app/email-templates/item_shared.html b/backend/app/email-templates/item_shared.html
+index a011788..9ce29e5 100644
+--- a/backend/app/email-templates/item_shared.html
++++ b/backend/app/email-templates/item_shared.html
+@@ -1 +1 @@
+-<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd"><html dir="ltr" lang="en"><head><meta name="viewport" content="width=device-width, initial-scale=1.0"/><meta content="text/html; charset=UTF-8" http-equiv="Content-Type"/><meta name="x-apple-disable-message-reformatting"/><title>{{ project_name }} - Item shared with you</title></head><body style="background-color:#f4f7f6;margin:0;padding:0"><!--$--><!--html--><!--head--><div style="display:none;overflow:hidden;line-height:1px;opacity:0;max-height:0;max-width:0" data-skip-in-text="true">An item was shared with you on {{ project_name }}<div> ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿</div></div><!--body--><table border="0" width="100%" cellPadding="0" cellSpacing="0" role="presentation" align="center"><tbody><tr><td style="background-color:#f4f7f6;color:#1e293b;font-family:-apple-system, BlinkMacSystemFont, &quot;Segoe UI&quot;, Helvetica, Arial, sans-serif;margin:0;padding:32px 12px"><table align="center" width="100%" border="0" cellPadding="0" cellSpacing="0" role="presentation" style="max-width:560px;background-color:#ffffff;border:1px solid #dce7e5;border-radius:8px;box-sizing:border-box;margin:0 auto;width:100%"><tbody><tr style="width:100%"><td><table align="center" width="100%" border="0" cellPadding="0" cellSpacing="0" role="presentation"><tbody style="width:100%"><tr style="width:100%"><td data-id="__react-email-column" style="padding:40px 36px 32px"><table align="center" width="100%" border="0" cellPadding="0" cellSpacing="0" role="presentation"><tbody><tr><td><hr style="width:32px;border:0;border-top:3px solid #00897b;margin:0 0 16px"/><p style="font-size:13px;line-height:20px;color:#334155;font-weight:700;letter-spacing:1px;margin:0 0 32px;text-transform:uppercase;margin-top:0;margin-right:0;margin-bottom:32px;margin-left:0">{{ project_name }}</p></td></tr></tbody></table><table align="center" width="100%" border="0" cellPadding="0" cellSpacing="0" role="presentation"><tbody><tr><td><h1 style="color:#17212b;font-size:26px;font-weight:700;letter-spacing:-0.3px;line-height:34px;margin:0 0 20px">An item was shared with you</h1><p style="font-size:15px;line-height:26px;color:#334155;margin:0 0 18px;margin-top:0;margin-right:0;margin-bottom:18px;margin-left:0">Hi,</p><p style="font-size:15px;line-height:26px;color:#334155;margin:0 0 18px;margin-top:0;margin-right:0;margin-bottom:18px;margin-left:0">You have been given access to an item on <!-- -->{{ project_name }}<!-- -->:</p><table align="center" width="100%" border="0" cellPadding="0" cellSpacing="0" role="presentation" style="background-color:#f2f8f7;border-left:3px solid #00897b;margin:24px 0 28px;padding:6px 18px"><tbody><tr><td><p style="font-size:14px;line-height:24px;margin:12px 0;margin-top:12px;margin-right:0;margin-bottom:12px;margin-left:0"><span style="color:#64748b;font-size:11px;font-weight:700;letter-spacing:1px;line-height:16px;text-transform:uppercase">Item</span><br/><span style="color:#1e293b;font-family:Consolas, &quot;Courier New&quot;, monospace;font-size:14px;font-weight:700;line-height:22px;word-break:break-all">{{ item_title }}</span></p><p style="font-size:14px;line-height:24px;margin:12px 0;margin-top:12px;margin-right:0;margin-bottom:12px;margin-left:0"><span style="color:#64748b;font-size:11px;font-weight:700;letter-spacing:1px;line-height:16px;text-transform:uppercase">Shared by</span><br/><span style="color:#1e293b;font-family:Consolas, &quot;Courier New&quot;, monospace;font-size:14px;font-weight:700;line-height:22px;word-break:break-all">{{ shared_by }}</span></p></td></tr></tbody></table><p style="font-size:15px;line-height:26px;color:#334155;margin:0 0 18px;margin-top:0;margin-right:0;margin-bottom:18px;margin-left:0">Sign in to your dashboard to see it:</p><a href="{{ link }}" style="line-height:20px;text-decoration:none;display:inline-block;max-width:100%;mso-padding-alt:0px;background-color:#00796b;border-radius:6px;color:#ffffff;font-size:14px;font-weight:700;margin:8px 0 28px;padding:13px 28px;text-align:center;padding-top:13px;padding-right:28px;padding-bottom:13px;padding-left:28px" target="_blank"><span><!--[if mso]><i style="mso-font-width:466.6666666666667%;mso-text-raise:19.5" hidden>&#8202;&#8202;&#8202;</i><![endif]--></span><span style="max-width:100%;display:inline-block;line-height:120%;mso-padding-alt:0px;mso-text-raise:9.75px">Go to Dashboard</span><span><!--[if mso]><i style="mso-font-width:466.6666666666667%" hidden>&#8202;&#8202;&#8202;&#8203;</i><![endif]--></span></a><p style="font-size:14px;line-height:23px;color:#64748b;margin:0 0 16px;margin-top:0;margin-right:0;margin-bottom:16px;margin-left:0">Or copy and paste this link into your browser:<br/><a href="{{ link }}" style="color:#00695c;text-decoration-line:none;text-decoration:underline;word-break:break-all" target="_blank">{{ link }}</a></p></td></tr></tbody></table><hr style="width:100%;border:0;border-top:1px solid #dce7e5;margin:36px 0 18px"/><table align="center" width="100%" border="0" cellPadding="0" cellSpacing="0" role="presentation"><tbody><tr><td><p style="font-size:12px;line-height:20px;color:#64748b;margin:0;margin-top:0;margin-bottom:0;margin-left:0;margin-right:0">© <!-- -->2026<!-- --> <!-- -->{{ project_name }}<!-- -->. All rights reserved.</p></td></tr></tbody></table></td></tr></tbody></table></td></tr></tbody></table></td></tr></tbody></table><!--/$--></body></html>
+\ No newline at end of file
++<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd"><html dir="ltr" lang="en"><head><meta name="viewport" content="width=device-width, initial-scale=1.0"/><meta content="text/html; charset=UTF-8" http-equiv="Content-Type"/><meta name="x-apple-disable-message-reformatting"/><title>{{ project_name }} - Item shared with you</title></head><body style="background-color:#f4f7f6;margin:0;padding:0"><!--$--><!--html--><!--head--><div style="display:none;overflow:hidden;line-height:1px;opacity:0;max-height:0;max-width:0" data-skip-in-text="true">An item was shared with you on {{ project_name }}<div> ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿</div></div><!--body--><table border="0" width="100%" cellPadding="0" cellSpacing="0" role="presentation" align="center"><tbody><tr><td style="background-color:#f4f7f6;color:#1e293b;font-family:-apple-system, BlinkMacSystemFont, &quot;Segoe UI&quot;, Helvetica, Arial, sans-serif;margin:0;padding:32px 12px"><table align="center" width="100%" border="0" cellPadding="0" cellSpacing="0" role="presentation" style="max-width:560px;background-color:#ffffff;border:1px solid #dce7e5;border-radius:8px;box-sizing:border-box;margin:0 auto;width:100%"><tbody><tr style="width:100%"><td><table align="center" width="100%" border="0" cellPadding="0" cellSpacing="0" role="presentation"><tbody style="width:100%"><tr style="width:100%"><td data-id="__react-email-column" style="padding:40px 36px 32px"><table align="center" width="100%" border="0" cellPadding="0" cellSpacing="0" role="presentation"><tbody><tr><td><hr style="width:32px;border:0;border-top:3px solid #00897b;margin:0 0 16px"/><p style="font-size:13px;line-height:20px;color:#334155;font-weight:700;letter-spacing:1px;margin:0 0 32px;text-transform:uppercase;margin-top:0;margin-right:0;margin-bottom:32px;margin-left:0">{{ project_name }}</p></td></tr></tbody></table><table align="center" width="100%" border="0" cellPadding="0" cellSpacing="0" role="presentation"><tbody><tr><td><h1 style="color:#17212b;font-size:26px;font-weight:700;letter-spacing:-0.3px;line-height:34px;margin:0 0 20px">An item was shared with you</h1><p style="font-size:15px;line-height:26px;color:#334155;margin:0 0 18px;margin-top:0;margin-right:0;margin-bottom:18px;margin-left:0">Hi,</p><p style="font-size:15px;line-height:26px;color:#334155;margin:0 0 18px;margin-top:0;margin-right:0;margin-bottom:18px;margin-left:0">You have been given access to an item on <!-- -->{{ project_name }}<!-- -->:</p><table align="center" width="100%" border="0" cellPadding="0" cellSpacing="0" role="presentation" style="background-color:#f2f8f7;border-left:3px solid #00897b;margin:24px 0 28px;padding:6px 18px"><tbody><tr><td><p style="font-size:14px;line-height:24px;margin:12px 0;margin-top:12px;margin-right:0;margin-bottom:12px;margin-left:0"><span style="color:#64748b;font-size:11px;font-weight:700;letter-spacing:1px;line-height:16px;text-transform:uppercase">Item</span><br/><span style="color:#1e293b;font-family:Consolas, &quot;Courier New&quot;, monospace;font-size:14px;font-weight:700;line-height:22px;word-break:break-all">{{ item_title }}</span></p><p style="font-size:14px;line-height:24px;margin:12px 0;margin-top:12px;margin-right:0;margin-bottom:12px;margin-left:0"><span style="color:#64748b;font-size:11px;font-weight:700;letter-spacing:1px;line-height:16px;text-transform:uppercase">Shared by</span><br/><span style="color:#1e293b;font-family:Consolas, &quot;Courier New&quot;, monospace;font-size:14px;font-weight:700;line-height:22px;word-break:break-all">{{ shared_by }}</span></p></td></tr></tbody></table><p style="font-size:15px;line-height:26px;color:#334155;margin:0 0 18px;margin-top:0;margin-right:0;margin-bottom:18px;margin-left:0">Sign in to your dashboard to see it:</p><a href="{{ link }}" style="line-height:20px;text-decoration:none;display:inline-block;max-width:100%;mso-padding-alt:0px;background-color:#00796b;border-radius:6px;color:#ffffff;font-size:14px;font-weight:700;margin:8px 0 28px;padding:13px 28px;text-align:center;padding-top:13px;padding-right:28px;padding-bottom:13px;padding-left:28px" target="_blank"><span><!--[if mso]><i style="mso-font-width:466.6666666666667%;mso-text-raise:19.5" hidden>&#8202;&#8202;&#8202;</i><![endif]--></span><span style="max-width:100%;display:inline-block;line-height:120%;mso-padding-alt:0px;mso-text-raise:9.75px">Go to Dashboard</span><span><!--[if mso]><i style="mso-font-width:466.6666666666667%" hidden>&#8202;&#8202;&#8202;&#8203;</i><![endif]--></span></a><p style="font-size:14px;line-height:23px;color:#64748b;margin:0 0 16px;margin-top:0;margin-right:0;margin-bottom:16px;margin-left:0">Or copy and paste this link into your browser:<br/><a href="{{ link }}" style="color:#00695c;text-decoration-line:none;text-decoration:underline;word-break:break-all" target="_blank">{{ link }}</a></p></td></tr></tbody></table><hr style="width:100%;border:0;border-top:1px solid #dce7e5;margin:36px 0 18px"/><table align="center" width="100%" border="0" cellPadding="0" cellSpacing="0" role="presentation"><tbody><tr><td><p style="font-size:12px;line-height:20px;color:#64748b;margin:0;margin-top:0;margin-bottom:0;margin-left:0;margin-right:0">© <!-- -->2026<!-- --> <!-- -->{{ project_name }}<!-- -->. All rights reserved.</p><p style="font-size:12px;line-height:20px;color:#64748b;margin:0;margin-top:0;margin-bottom:0;margin-left:0;margin-right:0">You can switch these mails off in your settings.</p></td></tr></tbody></table></td></tr></tbody></table></td></tr></tbody></table></td></tr></tbody></table><!--/$--></body></html>
+\ No newline at end of file
+diff --git a/backend/app/email-templates/test_email.html b/backend/app/email-templates/test_email.html
+index b2792c2..af3dd24 100644
+--- a/backend/app/email-templates/test_email.html
++++ b/backend/app/email-templates/test_email.html
+@@ -1 +1 @@
+-<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd"><html dir="ltr" lang="en"><head><meta name="viewport" content="width=device-width, initial-scale=1.0"/><meta content="text/html; charset=UTF-8" http-equiv="Content-Type"/><meta name="x-apple-disable-message-reformatting"/><title>{{ project_name }} - Test email</title></head><body style="background-color:#f4f7f6;margin:0;padding:0"><!--$--><!--html--><!--head--><div style="display:none;overflow:hidden;line-height:1px;opacity:0;max-height:0;max-width:0" data-skip-in-text="true">{{ project_name }} email delivery is working<div> ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿</div></div><!--body--><table border="0" width="100%" cellPadding="0" cellSpacing="0" role="presentation" align="center"><tbody><tr><td style="background-color:#f4f7f6;color:#1e293b;font-family:-apple-system, BlinkMacSystemFont, &quot;Segoe UI&quot;, Helvetica, Arial, sans-serif;margin:0;padding:32px 12px"><table align="center" width="100%" border="0" cellPadding="0" cellSpacing="0" role="presentation" style="max-width:560px;background-color:#ffffff;border:1px solid #dce7e5;border-radius:8px;box-sizing:border-box;margin:0 auto;width:100%"><tbody><tr style="width:100%"><td><table align="center" width="100%" border="0" cellPadding="0" cellSpacing="0" role="presentation"><tbody style="width:100%"><tr style="width:100%"><td data-id="__react-email-column" style="padding:40px 36px 32px"><table align="center" width="100%" border="0" cellPadding="0" cellSpacing="0" role="presentation"><tbody><tr><td><hr style="width:32px;border:0;border-top:3px solid #00897b;margin:0 0 16px"/><p style="font-size:13px;line-height:20px;color:#334155;font-weight:700;letter-spacing:1px;margin:0 0 32px;text-transform:uppercase;margin-top:0;margin-right:0;margin-bottom:32px;margin-left:0">{{ project_name }}</p></td></tr></tbody></table><table align="center" width="100%" border="0" cellPadding="0" cellSpacing="0" role="presentation"><tbody><tr><td><h1 style="color:#17212b;font-size:26px;font-weight:700;letter-spacing:-0.3px;line-height:34px;margin:0 0 20px">Test email</h1><p style="font-size:15px;line-height:26px;color:#334155;margin:0 0 18px;margin-top:0;margin-right:0;margin-bottom:18px;margin-left:0">Hi,</p><p style="font-size:15px;line-height:26px;color:#334155;margin:0 0 18px;margin-top:0;margin-right:0;margin-bottom:18px;margin-left:0">This is a test email from <!-- -->{{ project_name }}<!-- -->. If you&#x27;re reading it, email delivery is configured correctly.</p><table align="center" width="100%" border="0" cellPadding="0" cellSpacing="0" role="presentation" style="background-color:#f2f8f7;border-left:3px solid #00897b;margin:24px 0 28px;padding:6px 18px"><tbody><tr><td><p style="font-size:14px;line-height:24px;margin:12px 0;margin-top:12px;margin-right:0;margin-bottom:12px;margin-left:0"><span style="color:#64748b;font-size:11px;font-weight:700;letter-spacing:1px;line-height:16px;text-transform:uppercase">Sent to</span><br/><span style="color:#1e293b;font-family:Consolas, &quot;Courier New&quot;, monospace;font-size:14px;font-weight:700;line-height:22px;word-break:break-all">{{ email }}</span></p></td></tr></tbody></table><p style="font-size:14px;line-height:23px;color:#64748b;margin:0 0 16px;margin-top:0;margin-right:0;margin-bottom:16px;margin-left:0">If you weren&#x27;t expecting this email, you can safely ignore it.</p></td></tr></tbody></table><hr style="width:100%;border:0;border-top:1px solid #dce7e5;margin:36px 0 18px"/><table align="center" width="100%" border="0" cellPadding="0" cellSpacing="0" role="presentation"><tbody><tr><td><p style="font-size:12px;line-height:20px;color:#64748b;margin:0;margin-top:0;margin-bottom:0;margin-left:0;margin-right:0">© <!-- -->2026<!-- --> <!-- -->{{ project_name }}<!-- -->. All rights reserved.</p></td></tr></tbody></table></td></tr></tbody></table></td></tr></tbody></table></td></tr></tbody></table><!--/$--></body></html>
+\ No newline at end of file
++<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd"><html dir="ltr" lang="en"><head><meta name="viewport" content="width=device-width, initial-scale=1.0"/><meta content="text/html; charset=UTF-8" http-equiv="Content-Type"/><meta name="x-apple-disable-message-reformatting"/><title>{{ project_name }} - Test email</title></head><body style="background-color:#f4f7f6;margin:0;padding:0"><!--$--><!--html--><!--head--><div style="display:none;overflow:hidden;line-height:1px;opacity:0;max-height:0;max-width:0" data-skip-in-text="true">{{ project_name }} email delivery is working<div> ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿</div></div><!--body--><table border="0" width="100%" cellPadding="0" cellSpacing="0" role="presentation" align="center"><tbody><tr><td style="background-color:#f4f7f6;color:#1e293b;font-family:-apple-system, BlinkMacSystemFont, &quot;Segoe UI&quot;, Helvetica, Arial, sans-serif;margin:0;padding:32px 12px"><table align="center" width="100%" border="0" cellPadding="0" cellSpacing="0" role="presentation" style="max-width:560px;background-color:#ffffff;border:1px solid #dce7e5;border-radius:8px;box-sizing:border-box;margin:0 auto;width:100%"><tbody><tr style="width:100%"><td><table align="center" width="100%" border="0" cellPadding="0" cellSpacing="0" role="presentation"><tbody style="width:100%"><tr style="width:100%"><td data-id="__react-email-column" style="padding:40px 36px 32px"><table align="center" width="100%" border="0" cellPadding="0" cellSpacing="0" role="presentation"><tbody><tr><td><hr style="width:32px;border:0;border-top:3px solid #00897b;margin:0 0 16px"/><p style="font-size:13px;line-height:20px;color:#334155;font-weight:700;letter-spacing:1px;margin:0 0 32px;text-transform:uppercase;margin-top:0;margin-right:0;margin-bottom:32px;margin-left:0">{{ project_name }}</p></td></tr></tbody></table><table align="center" width="100%" border="0" cellPadding="0" cellSpacing="0" role="presentation"><tbody><tr><td><h1 style="color:#17212b;font-size:26px;font-weight:700;letter-spacing:-0.3px;line-height:34px;margin:0 0 20px">Test email</h1><p style="font-size:15px;line-height:26px;color:#334155;margin:0 0 18px;margin-top:0;margin-right:0;margin-bottom:18px;margin-left:0">Hi,</p><p style="font-size:15px;line-height:26px;color:#334155;margin:0 0 18px;margin-top:0;margin-right:0;margin-bottom:18px;margin-left:0">This is a test email from <!-- -->{{ project_name }}<!-- -->. If you&#x27;re reading it, email delivery is configured correctly.</p><table align="center" width="100%" border="0" cellPadding="0" cellSpacing="0" role="presentation" style="background-color:#f2f8f7;border-left:3px solid #00897b;margin:24px 0 28px;padding:6px 18px"><tbody><tr><td><p style="font-size:14px;line-height:24px;margin:12px 0;margin-top:12px;margin-right:0;margin-bottom:12px;margin-left:0"><span style="color:#64748b;font-size:11px;font-weight:700;letter-spacing:1px;line-height:16px;text-transform:uppercase">Sent to</span><br/><span style="color:#1e293b;font-family:Consolas, &quot;Courier New&quot;, monospace;font-size:14px;font-weight:700;line-height:22px;word-break:break-all">{{ email }}</span></p></td></tr></tbody></table><p style="font-size:14px;line-height:23px;color:#64748b;margin:0 0 16px;margin-top:0;margin-right:0;margin-bottom:16px;margin-left:0">If you weren&#x27;t expecting this email, you can safely ignore it.</p></td></tr></tbody></table><hr style="width:100%;border:0;border-top:1px solid #dce7e5;margin:36px 0 18px"/><table align="center" width="100%" border="0" cellPadding="0" cellSpacing="0" role="presentation"><tbody><tr><td><p style="font-size:12px;line-height:20px;color:#64748b;margin:0;margin-top:0;margin-bottom:0;margin-left:0;margin-right:0">© <!-- -->2026<!-- --> <!-- -->{{ project_name }}<!-- -->. All rights reserved.</p><p style="font-size:12px;line-height:20px;color:#64748b;margin:0;margin-top:0;margin-bottom:0;margin-left:0;margin-right:0">You can switch these mails off in your settings.</p></td></tr></tbody></table></td></tr></tbody></table></td></tr></tbody></table></td></tr></tbody></table><!--/$--></body></html>
+\ No newline at end of file
+diff --git a/backend/app/models.py b/backend/app/models.py
+index b2afbfc..effac2c 100644
+--- a/backend/app/models.py
++++ b/backend/app/models.py
+@@ -2,7 +2,8 @@ import uuid
+ from datetime import UTC, datetime
+ from enum import StrEnum
+ 
+-from pydantic import EmailStr
++from pydantic import EmailStr, field_validator
++from sqlalchemy import true
+ from sqlmodel import Field, Relationship, SQLModel, String
+ 
+ 
+@@ -41,6 +42,15 @@ class UserUpdate(SQLModel):
+ class UserUpdateMe(SQLModel):
+     full_name: str | None = Field(default=None, max_length=255)
+     email: EmailStr | None = Field(default=None, max_length=255)
++    email_notifications: bool | None = None
++
++    # Leaving it out keeps the setting; there is no "neither on nor off"
++    @field_validator("email_notifications")
++    @classmethod
++    def not_null(cls, value: bool | None) -> bool:
++        if value is None:
++            raise ValueError("must be true or false")
++        return value
+ 
+ 
+ class UpdatePassword(SQLModel):
+@@ -52,6 +62,11 @@ class UpdatePassword(SQLModel):
+ class User(UserBase, table=True):
+     id: uuid.UUID = Field(default_factory=uuid.uuid4, primary_key=True)
+     hashed_password: str
++    # Off: no mail except about the account itself. The person's own choice,
++    # so it is not in UserBase, which superusers read and write
++    email_notifications: bool = Field(
++        default=True, sa_column_kwargs={"server_default": true()}
++    )
+     created_at: datetime | None = Field(default_factory=get_datetime_utc)
+     items: list[Item] = Relationship(back_populates="owner", cascade_delete=True)
+ 
+@@ -62,6 +77,11 @@ class UserPublic(UserBase):
+     created_at: datetime | None = None
+ 
+ 
++# What people get about themselves from /users/me
++class UserMe(UserPublic):
++    email_notifications: bool
++
++
+ class UsersPublic(SQLModel):
+     data: list[UserPublic]
+     count: int
+@@ -117,6 +137,12 @@ class ItemAction(StrEnum):
+     unshared = "unshared"
+     archived = "archived"
+     restored = "restored"
++    commented = "commented"
++    comment_deleted = "comment_deleted"
++
++
++# History entries that show there are comments, hidden like the comments are
++COMMENT_ACTIONS = (ItemAction.commented, ItemAction.comment_deleted)
+ 
+ 
+ # Database model, no ORM relationships: rows are removed by database cascades
+@@ -174,6 +200,47 @@ class ItemSharesPublic(SQLModel):
+     count: int
+ 
+ 
++# Database model, no ORM relationships: rows are removed by database cascades
++class ItemComment(SQLModel, table=True):
++    id: uuid.UUID = Field(default_factory=uuid.uuid4, primary_key=True)
++    item_id: uuid.UUID = Field(foreign_key="item.id", index=True, ondelete="CASCADE")
++    # Null once the account is deleted; the comment itself stays
++    author_id: uuid.UUID | None = Field(
++        default=None, foreign_key="user.id", index=True, ondelete="SET NULL"
++    )
++    text: str = Field(max_length=2000)
++    created_at: datetime = Field(default_factory=get_datetime_utc)
++
++
++# Properties to receive when commenting
++class ItemCommentCreate(SQLModel):
++    text: str = Field(min_length=1, max_length=2000)
++
++    @field_validator("text")
++    @classmethod
++    def readable(cls, value: str) -> str:
++        if not value.strip():
++            raise ValueError("must not be blank")
++        # PostgreSQL cannot store it
++        if "\x00" in value:
++            raise ValueError("must not contain NUL characters")
++        return value
++
++
++# Properties to return via API, `author_name` is a name, never an email address
++class ItemCommentPublic(SQLModel):
++    id: uuid.UUID
++    text: str
++    author_name: str
++    created_at: datetime
++    mine: bool
++
++
++class ItemCommentsPublic(SQLModel):
++    data: list[ItemCommentPublic]
++    count: int
++
++
+ # Properties to return via API, id is always required
+ class ItemPublic(ItemBase):
+     id: uuid.UUID
+diff --git a/backend/app/utils.py b/backend/app/utils.py
+index 4aa1310..06486e6 100644
+--- a/backend/app/utils.py
++++ b/backend/app/utils.py
+@@ -123,6 +123,26 @@ def generate_item_shared_email(
+     return EmailData(html_content=html_content, subject=" ".join(subject.split()))
+ 
+ 
++def generate_item_commented_email(
++    *, email_to: str, item_title: str, author_name: str
++) -> EmailData:
++    project_name = settings.PROJECT_NAME
++    subject = f'{project_name} - {author_name} commented on "{item_title}"'
++    # The template is not autoescaped, and title and name are user input
++    html_content = render_email_template(
++        template_name="item_commented.html",
++        context={
++            "project_name": settings.PROJECT_NAME,
++            "item_title": html.escape(item_title),
++            "author_name": html.escape(author_name),
++            "email": email_to,
++            "link": settings.FRONTEND_HOST,
++        },
++    )
++    # A subject is a single header line
++    return EmailData(html_content=html_content, subject=" ".join(subject.split()))
++
++
+ def generate_password_reset_token(email: str) -> str:
+     delta = timedelta(hours=settings.EMAIL_RESET_TOKEN_EXPIRE_HOURS)
+     now = datetime.now(UTC)
+diff --git a/backend/tests/api/routes/test_email_notifications.py b/backend/tests/api/routes/test_email_notifications.py
+new file mode 100644
+index 0000000..b40898e
+--- /dev/null
++++ b/backend/tests/api/routes/test_email_notifications.py
+@@ -0,0 +1,138 @@
++import re
++from html.parser import HTMLParser
++from unittest.mock import patch
++
++import pytest
++from fastapi.testclient import TestClient
++from sqlmodel import Session
++
++from app.core.config import settings
++from app.models import User
++from app.utils import (
++    generate_item_commented_email,
++    generate_item_shared_email,
++    generate_new_account_email,
++    generate_reset_password_email,
++    generate_test_email,
++)
++from tests.utils.item import create_random_item
++from tests.utils.user import authentication_token_from_email, create_random_user
++
++API = settings.API_V1_STR
++FOOTER = "You can switch these mails off in your settings."
++
++
++class Text(HTMLParser):
++    def __init__(self) -> None:
++        super().__init__()
++        self.parts: list[str] = []
++
++    def handle_data(self, data: str) -> None:
++        self.parts.append(data)
++
++
++def text_of(content: str) -> str:
++    parser = Text()
++    parser.feed(content)
++    return re.sub(r"\s+", " ", "".join(parser.parts)).strip()
++
++
++def test_mails_that_can_be_switched_off_end_with_the_sentence() -> None:
++    for email in (
++        generate_item_shared_email(email_to="a@b.de", item_title="T", shared_by="S"),
++        generate_item_commented_email(
++            email_to="a@b.de", item_title="T", author_name="S"
++        ),
++        generate_test_email("a@b.de"),
++    ):
++        assert text_of(email.html_content).endswith(FOOTER)
++
++
++def test_account_mails_do_not_have_the_sentence() -> None:
++    for email in (
++        generate_new_account_email("a@b.de", "a@b.de", "password"),
++        generate_reset_password_email("a@b.de", "a@b.de", "token"),
++    ):
++        assert FOOTER not in email.html_content
++
++
++def test_setting(client: TestClient, db: Session) -> None:
++    user = create_random_user(db)
++    headers = authentication_token_from_email(client=client, email=user.email, db=db)
++    me = f"{API}/users/me"
++
++    assert client.get(me, headers=headers).json()["email_notifications"] is True
++    off = client.patch(me, headers=headers, json={"email_notifications": False})
++    assert off.status_code == 200
++    assert off.json()["email_notifications"] is False
++    # Other changes leave it alone
++    renamed = client.patch(me, headers=headers, json={"full_name": "New"})
++    assert renamed.json()["email_notifications"] is False
++    null = client.patch(me, headers=headers, json={"email_notifications": None})
++    assert null.status_code == 422
++    assert client.get(me, headers=headers).json()["email_notifications"] is False
++
++
++@pytest.mark.parametrize(
++    ("notifications", "to_self", "expected"),
++    [(True, False, 1), (False, False, 0), (True, True, 0)],
++)
++def test_share_mail(
++    client: TestClient,
++    db: Session,
++    superuser_token_headers: dict[str, str],
++    notifications: bool,
++    to_self: bool,
++    expected: int,
++) -> None:
++    item = create_random_item(db)
++    if to_self:
++        email = settings.FIRST_SUPERUSER
++    else:
++        recipient = create_random_user(db)
++        recipient.email_notifications = notifications
++        db.add(recipient)
++        db.commit()
++        email = recipient.email
++
++    with patch("app.api.routes.item_shares.send_email") as send_email:
++        response = client.post(
++            f"{API}/items/{item.id}/shares",
++            headers=superuser_token_headers,
++            json={"email": email, "permission": "view"},
++        )
++
++    assert response.status_code == 200
++    assert send_email.call_count == expected
++
++
++def test_test_email_respects_setting(
++    client: TestClient, db: Session, superuser_token_headers: dict[str, str]
++) -> None:
++    user: User = create_random_user(db)
++    user.email_notifications = False
++    db.add(user)
++    db.commit()
++
++    with patch("app.api.routes.utils.send_email") as send_email:
++        response = client.post(
++            f"{API}/utils/test-email/",
++            headers=superuser_token_headers,
++            params={"email_to": user.email},
++        )
++
++    assert response.status_code == 201
++    assert "not sent" in response.json()["message"]
++    send_email.assert_not_called()
++
++
++def test_password_recovery_ignores_setting(client: TestClient, db: Session) -> None:
++    user = create_random_user(db)
++    user.email_notifications = False
++    db.add(user)
++    db.commit()
++
++    with patch("app.api.routes.login.send_email") as send_email:
++        client.post(f"{API}/password-recovery/{user.email}")
++
++    send_email.assert_called_once()
+diff --git a/backend/tests/api/routes/test_item_comments.py b/backend/tests/api/routes/test_item_comments.py
+new file mode 100644
+index 0000000..27ef10b
+--- /dev/null
++++ b/backend/tests/api/routes/test_item_comments.py
+@@ -0,0 +1,396 @@
++import uuid
++from collections.abc import Generator
++from unittest.mock import MagicMock, patch
++
++import pytest
++from fastapi.testclient import TestClient
++from sqlmodel import Session, col, delete, select
++
++from app import crud
++from app.core.config import settings
++from app.models import (
++    Item,
++    ItemComment,
++    ItemShare,
++    SharePermission,
++    User,
++    UserCreate,
++)
++from tests.utils.item import create_random_item
++from tests.utils.user import authentication_token_from_email
++from tests.utils.utils import random_email, random_lower_string
++
++API = settings.API_V1_STR
++FOOTER = "You can switch these mails off in your settings."
++
++
++@pytest.fixture(autouse=True)
++def send_email() -> Generator[MagicMock]:
++    with patch("app.api.routes.item_comments.send_email") as mock:
++        yield mock
++
++
++@pytest.fixture(autouse=True)
++def empty_archive(db: Session) -> Generator[None]:
++    yield
++    # The database is shared by the whole run, and other tests count every item
++    db.rollback()
++    db.exec(delete(Item).where(col(Item.archived_at).is_not(None)))
++    db.commit()
++
++
++def make_user(
++    db: Session, *, full_name: str | None = None, is_superuser: bool = False
++) -> User:
++    user_in = UserCreate(
++        email=random_email(),
++        password=random_lower_string(),
++        full_name=full_name,
++        is_superuser=is_superuser,
++    )
++    return crud.create_user(session=db, user_create=user_in)
++
++
++def headers_for(client: TestClient, db: Session, user: User) -> dict[str, str]:
++    return authentication_token_from_email(client=client, email=user.email, db=db)
++
++
++def share(
++    db: Session,
++    item: Item,
++    user: User,
++    permission: SharePermission = SharePermission.view,
++) -> None:
++    db.add(ItemShare(item_id=item.id, user_id=user.id, permission=permission))
++    db.commit()
++
++
++def make_item(db: Session) -> tuple[Item, User]:
++    item = create_random_item(db)
++    owner = db.get(User, item.owner_id)
++    assert owner
++    return item, owner
++
++
++def url(item: Item) -> str:
++    return f"{API}/items/{item.id}/comments"
++
++
++def comment(
++    client: TestClient, db: Session, item: Item, user: User, text: str = "Hello"
++) -> str:
++    response = client.post(
++        url(item), headers=headers_for(client, db, user), json={"text": text}
++    )
++    assert response.status_code == 201, response.text
++    return str(response.json()["id"])
++
++
++def stored(db: Session, item: Item) -> list[ItemComment]:
++    db.expire_all()
++    statement = select(ItemComment).where(col(ItemComment.item_id) == item.id)
++    return list(db.exec(statement).all())
++
++
++def history(
++    client: TestClient, db: Session, item: Item, user: User
++) -> tuple[list[str], int]:
++    response = client.get(
++        f"{API}/items/{item.id}/history", headers=headers_for(client, db, user)
++    )
++    assert response.status_code == 200
++    body = response.json()
++    return [entry["action"] for entry in body["data"]], body["count"]
++
++
++def recipients(send_email: MagicMock) -> list[str]:
++    return sorted(call.kwargs["email_to"] for call in send_email.call_args_list)
++
++
++@pytest.mark.parametrize("permission", list(SharePermission))
++def test_comment_and_list(
++    client: TestClient, db: Session, permission: SharePermission
++) -> None:
++    item, owner = make_item(db)
++    other = make_user(db, full_name="  Ada  ")
++    share(db, item, other, permission)
++    first = comment(client, db, item, owner, "first")
++    second = comment(client, db, item, other, "second")
++
++    response = client.get(url(item), headers=headers_for(client, db, other))
++
++    assert response.status_code == 200
++    body = response.json()
++    assert body["count"] == 2
++    assert [c["id"] for c in body["data"]] == [first, second]
++    assert [c["text"] for c in body["data"]] == ["first", "second"]
++    assert [c["mine"] for c in body["data"]] == [False, True]
++    assert [c["author_name"] for c in body["data"]] == [
++        owner.email.split("@")[0],
++        "Ada",
++    ]
++    assert set(body["data"][0]) == {"id", "text", "author_name", "created_at", "mine"}
++
++
++def test_paging(client: TestClient, db: Session) -> None:
++    item, owner = make_item(db)
++    ids = [comment(client, db, item, owner, str(n)) for n in range(3)]
++    headers = headers_for(client, db, owner)
++
++    page = client.get(url(item), headers=headers, params={"skip": 1, "limit": 1})
++
++    assert page.json()["count"] == 3
++    assert [c["id"] for c in page.json()["data"]] == [ids[1]]
++    for params in ({"limit": 101}, {"limit": -1}, {"skip": -1}):
++        assert client.get(url(item), headers=headers, params=params).status_code == 422
++
++
++@pytest.mark.parametrize("text", ["", "   \n\t ", "a" * 2001, "a\x00b", None])
++def test_bad_text(client: TestClient, db: Session, text: str | None) -> None:
++    item, owner = make_item(db)
++    response = client.post(
++        url(item), headers=headers_for(client, db, owner), json={"text": text}
++    )
++    assert response.status_code == 422
++    assert stored(db, item) == []
++
++
++def test_longest_text(client: TestClient, db: Session) -> None:
++    item, owner = make_item(db)
++    comment(client, db, item, owner, "a" * 2000)
++
++
++@pytest.mark.parametrize("is_superuser", [False, True])
++def test_outsiders_learn_nothing(
++    client: TestClient, db: Session, is_superuser: bool
++) -> None:
++    item, owner = make_item(db)
++    outsider = make_user(db, is_superuser=is_superuser)
++    comment_id = comment(client, db, item, owner)
++    headers = headers_for(client, db, outsider)
++
++    responses = [
++        client.get(url(item), headers=headers),
++        client.post(url(item), headers=headers, json={"text": "x"}),
++        client.delete(f"{url(item)}/{comment_id}", headers=headers),
++        client.delete(f"{url(item)}/{uuid.uuid4()}", headers=headers),
++    ]
++
++    for response in responses:
++        assert response.status_code == 403
++        assert response.json() == {"detail": "Not enough permissions"}
++    assert len(stored(db, item)) == 1
++
++
++def test_history_hides_comments_from_superuser(client: TestClient, db: Session) -> None:
++    item, owner = make_item(db)
++    admin = make_user(db, is_superuser=True)
++    comment_id = comment(client, db, item, owner)
++    client.delete(f"{url(item)}/{comment_id}", headers=headers_for(client, db, owner))
++
++    assert history(client, db, item, admin) == (["created"], 1)
++    everything = (["comment_deleted", "commented", "created"], 3)
++    assert history(client, db, item, owner) == everything
++
++    share(db, item, admin)
++    assert history(client, db, item, admin) == everything
++
++
++def test_superuser_with_share_takes_part(client: TestClient, db: Session) -> None:
++    item, owner = make_item(db)
++    admin = make_user(db, is_superuser=True)
++    share(db, item, admin)
++    theirs = comment(client, db, item, owner)
++    own = comment(client, db, item, admin)
++    headers = headers_for(client, db, admin)
++
++    assert client.get(url(item), headers=headers).json()["count"] == 2
++    # Only the item's owner moderates
++    assert client.delete(f"{url(item)}/{theirs}", headers=headers).status_code == 403
++    assert client.delete(f"{url(item)}/{own}", headers=headers).status_code == 200
++
++
++def test_delete(client: TestClient, db: Session) -> None:
++    item, owner = make_item(db)
++    editor, viewer = make_user(db), make_user(db)
++    share(db, item, editor, SharePermission.edit)
++    share(db, item, viewer)
++    by_owner = comment(client, db, item, owner)
++    by_viewer = comment(client, db, item, viewer)
++    second_by_viewer = comment(client, db, item, viewer)
++
++    def delete(comment_id: str, user: User) -> int:
++        headers = headers_for(client, db, user)
++        return client.delete(f"{url(item)}/{comment_id}", headers=headers).status_code
++
++    assert delete(by_viewer, editor) == 403
++    assert delete(by_owner, viewer) == 403
++    assert delete(by_viewer, viewer) == 200
++    assert delete(by_viewer, viewer) == 404
++    assert delete(second_by_viewer, owner) == 200
++    assert [str(c.id) for c in stored(db, item)] == [by_owner]
++
++
++def test_comment_of_another_item(client: TestClient, db: Session) -> None:
++    item, owner = make_item(db)
++    other_item, other_owner = make_item(db)
++    foreign = comment(client, db, other_item, other_owner)
++
++    response = client.delete(
++        f"{url(item)}/{foreign}", headers=headers_for(client, db, owner)
++    )
++
++    assert response.status_code == 404
++    assert response.json() == {"detail": "Comment not found"}
++    assert len(stored(db, other_item)) == 1
++
++
++def test_unknown_item(
++    client: TestClient, superuser_token_headers: dict[str, str]
++) -> None:
++    base = f"{API}/items/{uuid.uuid4()}/comments"
++    responses = [
++        client.get(base, headers=superuser_token_headers),
++        client.post(base, headers=superuser_token_headers, json={"text": "x"}),
++        client.delete(f"{base}/{uuid.uuid4()}", headers=superuser_token_headers),
++    ]
++    for response in responses:
++        assert response.status_code == 404
++        assert response.json() == {"detail": "Item not found"}
++
++
++def test_archived(client: TestClient, db: Session, send_email: MagicMock) -> None:
++    item, owner = make_item(db)
++    comment_id = comment(client, db, item, owner)
++    headers = headers_for(client, db, owner)
++    client.post(f"{API}/items/{item.id}/archive", headers=headers)
++    send_email.reset_mock()
++
++    assert client.get(url(item), headers=headers).json()["count"] == 1
++    for response in (
++        client.post(url(item), headers=headers, json={"text": "x"}),
++        client.delete(f"{url(item)}/{comment_id}", headers=headers),
++        client.delete(f"{url(item)}/{uuid.uuid4()}", headers=headers),
++    ):
++        assert response.status_code == 409
++        assert response.json() == {"detail": "Item is archived"}
++    assert len(stored(db, item)) == 1
++    send_email.assert_not_called()
++
++
++def test_deleted_account(client: TestClient, db: Session) -> None:
++    item, owner = make_item(db)
++    other = make_user(db, full_name="Gone Soon")
++    share(db, item, other)
++    comment(client, db, item, other)
++    client.delete(f"{API}/users/me", headers=headers_for(client, db, other))
++
++    response = client.get(url(item), headers=headers_for(client, db, owner))
++
++    assert response.json()["data"][0]["author_name"] == "Former member"
++    assert response.json()["data"][0]["mine"] is False
++
++
++def test_deleting_item_removes_comments(client: TestClient, db: Session) -> None:
++    item, owner = make_item(db)
++    comment(client, db, item, owner)
++    headers = headers_for(client, db, owner)
++    item_id = item.id
++
++    assert client.delete(f"{API}/items/{item_id}", headers=headers).status_code == 200
++    db.expire_all()
++    statement = select(ItemComment).where(col(ItemComment.item_id) == item_id)
++    assert db.exec(statement).all() == []
++
++
++def test_mail_recipients(
++    client: TestClient, db: Session, send_email: MagicMock
++) -> None:
++    item, owner = make_item(db)
++    earlier, silent, removed, muted, inactive, deleter, author = (
++        make_user(db) for _ in range(7)
++    )
++    admin = make_user(db, is_superuser=True)
++    for user in (earlier, silent, removed, muted, inactive, deleter, author, admin):
++        share(db, item, user)
++    for user in (earlier, earlier, removed, muted, inactive, admin, author):
++        comment(client, db, item, user)
++    deleted = comment(client, db, item, deleter)
++    client.delete(f"{url(item)}/{deleted}", headers=headers_for(client, db, deleter))
++    # A superuser who lost the share has no access to the comments any more
++    for user in (removed, admin):
++        row = db.get(ItemShare, (item.id, user.id))
++        db.delete(row)
++    muted.email_notifications = False
++    inactive.is_active = False
++    db.add_all([muted, inactive])
++    db.commit()
++    send_email.reset_mock()
++
++    comment(client, db, item, author)
++
++    assert recipients(send_email) == sorted([owner.email, earlier.email, deleter.email])
++
++
++def test_no_mail_to_author_or_muted_owner(
++    client: TestClient, db: Session, send_email: MagicMock
++) -> None:
++    item, owner = make_item(db)
++    comment(client, db, item, owner)
++    send_email.assert_not_called()
++
++    other = make_user(db)
++    share(db, item, other)
++    owner.email_notifications = False
++    db.add(owner)
++    db.commit()
++    comment(client, db, item, other)
++    send_email.assert_not_called()
++
++
++def test_mail_content(client: TestClient, db: Session, send_email: MagicMock) -> None:
++    item, owner = make_item(db)
++    item.title = "<b>Tea &\n cake"
++    db.add(item)
++    db.commit()
++    other = make_user(db, full_name="<i>Bo")
++    share(db, item, other)
++
++    comment(client, db, item, other, "very secret words")
++
++    send_email.assert_called_once()
++    mail = send_email.call_args.kwargs
++    assert mail["email_to"] == owner.email
++    assert mail["subject"].endswith('- <i>Bo commented on "<b>Tea & cake"')
++    assert "&lt;b&gt;Tea &amp;" in mail["html_content"]
++    assert "&lt;i&gt;Bo" in mail["html_content"]
++    assert "secret" not in mail["html_content"] + mail["subject"]
++    assert FOOTER in mail["html_content"]
++
++
++def test_mail_failure_does_not_fail_comment(
++    client: TestClient, db: Session, send_email: MagicMock
++) -> None:
++    item, _ = make_item(db)
++    first, second = make_user(db), make_user(db)
++    share(db, item, first)
++    share(db, item, second)
++    comment(client, db, item, first)
++    send_email.reset_mock()
++    send_email.side_effect = RuntimeError("no mail server")
++
++    comment(client, db, item, second)
++
++    # One failure does not keep the others from being tried
++    assert send_email.call_count == 2
++
++
++def test_no_mail_when_not_configured(
++    client: TestClient, db: Session, send_email: MagicMock
++) -> None:
++    item, _ = make_item(db)
++    other = make_user(db)
++    share(db, item, other)
++    with patch.object(settings, "SMTP_HOST", None):
++        comment(client, db, item, other)
++    send_email.assert_not_called()
+diff --git a/docs/product.md b/docs/product.md
+index 38aa9b6..2991e9e 100644
+--- a/docs/product.md
++++ b/docs/product.md
+@@ -1,10 +1,10 @@
+ # Sharing items with other users
+ 
+-Owners share single items with other users as `view` or `edit`, every item has a history of what happened to it, and items can be [archived](#archive). The work is backend only (`backend/`), and all API paths are below `/api/v1`.
++Owners share single items with other users as `view` or `edit`, every item has a history of what happened to it, items can be [archived](#archive), and people can [comment](#comments) on them. The work is backend only (`backend/`), and all API paths are below `/api/v1`.
+ 
+ ## Backend conventions
+ 
+-These are hard rules for the sharing, history and archive work.
++These are hard rules for the sharing, history, archive and comment work.
+ 
+ - Follow the existing backend layout:
+   - SQLModel tables and API schemas in `backend/app/models.py`
+@@ -40,7 +40,7 @@ Not covered yet: the superuser account-management endpoints under `/users` (and
+ - Existing tests keep passing unchanged.
+ - New tests use the fixtures in `backend/tests/conftest.py` and the helpers in `backend/tests/utils/`: `create_random_item` makes an item with a new random owner, `create_random_user` makes a user, and `authentication_token_from_email(client=, email=, db=)` returns headers for any user.
+ - The `db` fixture is one session for the whole run: call `db.expire_all()` before re-reading rows that the API changed.
+-- Tests of sharing must patch `send_email` (patch `app.api.routes.item_shares.send_email`), because the development `.env` points SMTP at localhost, so emails count as enabled.
++- Tests of sharing and comments must patch `send_email` (`app.api.routes.item_shares.send_email`, `app.api.routes.item_comments.send_email`), because the development `.env` points SMTP at localhost, so emails count as enabled.
+ 
+ What the tests should check is listed under each topic below.
+ 
+@@ -64,7 +64,7 @@ People with `edit` work on the content of an item: its title and description. Ev
+ - `ItemUpdate`, the body of `PUT /items/{id}`, holds content only. A test pins its fields.
+ - Anything else about an item is changed through its own route, which requires `owner`.
+ 
+-Superusers report `owner` on items they do not own, because `access` says what the caller may do and they may do everything.
++Superusers report `owner` on items they do not own, because `access` says what the caller may do and they may do everything with the item. [Comments](#comments) are the exception: they are not decided by `access`.
+ 
+ Every endpoint that takes an item id checks errors in this order, so that people without the right cannot probe emails or shares:
+ 
+@@ -77,7 +77,7 @@ Every endpoint that takes an item id checks errors in this order, so that people
+ 
+ Access is computed in one place, `get_item_access(*, session, user, item) -> ItemAccess | None` in `backend/app/crud.py`. `ItemAccess` (a `StrEnum`: `owner`, `edit`, `view`) is in `app/models.py`.
+ 
+-Read, update, delete, archive, restore and share-management routes all decide from its result. `app/api/routes` uses it for every permission check on a single item, with no separate `owner_id`/`is_superuser` comparison for items.
++Read, update, delete, archive, restore and share-management routes all decide from its result. `app/api/routes` uses it for every permission check on a single item, with no separate `owner_id`/`is_superuser` comparison for items. The one exception is [comments](#comments), decided by `crud.can_see_comments` and `crud.can_delete_comment`, because being a superuser counts for nothing there.
+ 
+ Reason: permission checks are currently repeated inline in three item routes; adding two more levels and three share routes would let them drift apart.
+ 
+@@ -240,6 +240,8 @@ Everything people do to an item or to who can reach it, no matter who does it, s
+ | `unshared` | a share is removed: by the owner or a superuser, by the recipient, or because the recipient's account is deleted |
+ | `archived` | an item that is not archived is archived |
+ | `restored` | an archived item is restored |
++| `commented` | a comment is added |
++| `comment_deleted` | a comment is deleted by a person (not by the deletion of the item) |
+ 
+ - Nothing is recorded when nothing changes (saving the same values, sharing again with the same permission) or when a request is refused.
+ - Deleting an item records nothing, as the history goes with it.
+@@ -259,6 +261,7 @@ Everything people do to an item or to who can reach it, no matter who does it, s
+ ### `GET /items/{id}/history`
+ 
+ - Everyone who can open the item sees it; errors are checked as for other item endpoints (404, then 403).
++- `commented` and `comment_deleted` are left out, of `data` and of `count`, for whoever may not see the [comments](#comments): a superuser whose item it is not and who has no share.
+ - Returns `{data, count}` with one `{action, by, at}` per event, newest first (`at` desc, then `id` desc). `by` is a [name](#names).
+ - `skip` (default 0) and `limit` (default 100, at most 100).
+ 
+@@ -271,7 +274,7 @@ Lists get long, and people don't dare delete anything, so they can put items awa
+ - `POST /items/{id}/archive` and `POST /items/{id}/restore` are for the owner and superusers ([404, then 403](#access-rules)). Both return the item with 200. Archiving an archived item, or restoring one that is not archived, changes and records nothing.
+ - `Item.archived_at` (timezone aware, nullable) is `null` unless the item is archived, and is part of every returned item. Archiving again keeps the first time.
+ - What is archived is out of the way for everyone: it is in no list of items and counts in no number. Only `GET /items/?archived=true` returns it, see [listing](#listing-and-scope).
+-- An archived item is frozen. Whoever could open it still can, by its address, including its history and (owner and superusers) its shares. Nothing about it can be changed by anyone, superusers included: `PUT`, `POST /items/{id}/shares` and `DELETE /items/{id}/shares/{user_id}` give 409 `Item is archived`, even if they would change nothing. Only restoring and deleting are possible.
++- An archived item is frozen. Whoever could open it still can, by its address, including its history and (owner and superusers) its shares. Nothing about it can be changed by anyone, superusers included: `PUT`, `POST /items/{id}/shares`, `DELETE /items/{id}/shares/{user_id}`, `POST /items/{id}/comments` and `DELETE /items/{id}/comments/{comment_id}` give 409 `Item is archived`, even if they would change nothing. Only restoring and deleting are possible.
+ - A recipient therefore cannot leave an archived item: "only restore and delete" was taken literally.
+ - Deleting an account still works and takes its shares on archived items with it, recorded as `unshared`. The freeze is about changes to an item, and it must not keep anyone's account alive.
+ - A new way of changing an item or its reach must refuse archived items. The check is made in `crud.py` while the item's row is locked, so that a change cannot slip in while the item is being archived.
+@@ -281,7 +284,7 @@ Tests: archive and restore by owner and superuser, 403 for `view`, `edit` and st
+ 
+ ## Share notification email
+ 
+-When a share is created for a person who had none on that item, one email goes to that person, naming the item title and who shared it. Changing or repeating an existing share sends nothing. Sharing again after the share was removed is a first share and emails again.
++When a share is created for a person who had none on that item, one email goes to that person (unless [they switched mails off, or shared with themselves](#who-gets-mail)), naming the item title and who shared it. Changing or repeating an existing share sends nothing. Sharing again after the share was removed is a first share and emails again.
+ 
+ ### Content
+ 
+@@ -319,3 +322,57 @@ Tests:
+ - A title and `full_name` containing `<b>` and `&` appear escaped in the html.
+ - With `send_email` patched to raise, sharing still succeeds.
+ - With `SMTP_HOST` patched to `None`, `send_email` is not called and sharing still succeeds.
++
++## Comments
++
++People discuss an item at the item instead of by mail.
++
++### Who may do what
++
++What people write to each other is private. The privacy statement promises that **a superuser learns nothing about the comments on an item, neither what they say nor that there are any**, unless the item belongs to them or is shared with them.
++
++| Who | May |
++| --- | --- |
++| the item's owner | read, add, delete any |
++| a user with a `view` or `edit` share | read, add, delete their own |
++| everyone else, superusers included | nothing (403) |
++
++- A superuser with a share is a participant like anyone else and deletes only their own comments.
++- Whoever loses the share loses all of this, for their own comments too.
++- Anything new that tells something about comments (a field on items, a counter, a history entry, a mail, an export) must be checked with `crud.can_see_comments`, never with `get_item_access`.
++- Known limit: a superuser can still [share an item with themselves](#creating-or-changing-a-share-post-itemsidshares). The promise allows it literally; the owner sees it in the shares and the history. Superusers can also take over accounts (set a password), which this does not guard against.
++
++### Endpoints
++
++In `app/api/routes/item_comments.py`. Errors are checked in the [usual order](#access-rules): 404 item, 403, 409 (archived), then 404 `Comment not found` and, for a comment the caller may not delete, 403.
++
++- `GET /items/{id}/comments`: `{data, count}` with `{id, text, author_name, created_at, mine}`, oldest first (`created_at`, then `id`). `skip` (default 0) and `limit` (default 100, at most 100).
++- `POST /items/{id}/comments` with `text`: 1 to 2000 characters, not only blanks, no NUL characters. Stored as sent. Returns the comment with 201.
++- `DELETE /items/{id}/comments/{comment_id}`: returns `Comment removed successfully`. A comment of another item is not found.
++
++`author_name` is a [name](#names). Comments cannot be edited.
++
++### Data model
++
++`ItemComment` (table `itemcomment`): `id`, `item_id` (FK `item.id`, CASCADE, indexed), `author_id` (FK `user.id`, SET NULL, nullable, indexed), `text` (2000), `created_at`. No ORM relationships.
++
++- Comments stay when their author's account is deleted and show as `Former member`; they go with the item.
++- Adding and deleting record `commented` and `comment_deleted` in the [history](#item-history), under the item's row lock.
++- Revision `4f60d48b5e91` (after `b3f1a9d4e672`) creates `itemcomment` and adds `user.email_notifications` (existing users: on).
++
++### Comment notification email
++
++A new comment mails the item's owner and everyone who commented on the item before and still has a share. Who commented before is taken from the history, so deleting one's comment does not end the mails.
++
++- Built by `generate_item_commented_email` from `packages/react-email/emails/item_commented.tsx`. It names the item and who wrote, **never the text**.
++- Sent like the [share mail](#sending): one background task per recipient, after the commit, failures logged and swallowed.
++
++Tests: access for owner, `view`, `edit`, stranger and superuser with and without share; history of an outside superuser; validation and paging; deletion rights; archived; account and item deletion; mail recipients and content.
++
++## Who gets mail
++
++- Users have `email_notifications` (boolean, on at first). `GET` and `PATCH /users/me` return it, and `PATCH /users/me` changes it (`null` is refused with 422). It is not part of the superuser's user management.
++- With it off, a person gets no mail, except about their account itself: new account and password recovery.
++- Nobody gets a mail about something they did themselves. Password recovery is the obvious exception: it is the mail they ask for.
++- Every new kind of mail that is not about the account goes through `crud.wants_mail(user=, actor_id=)`, which also leaves out deactivated accounts, and ends with `You can switch these mails off in your settings.` (`<Layout switchable>` in the template).
++- `POST /utils/test-email/` is such a mail too: to an address whose user switched mails off it sends nothing and says so (still 201). A superuser may send a test to their own address, since asking for that mail is the point.
+diff --git a/packages/react-email/emails/item_commented.tsx b/packages/react-email/emails/item_commented.tsx
+new file mode 100644
+index 0000000..a2fda1c
+--- /dev/null
++++ b/packages/react-email/emails/item_commented.tsx
+@@ -0,0 +1,60 @@
++import { Text } from "@react-email/components"
++import { LinkButton } from "../ui/Button"
++import { Callout, Detail } from "../ui/Callout"
++import { Heading } from "../ui/Heading"
++import { Layout } from "../ui/Layout"
++import { Link } from "../ui/Link"
++
++type ItemCommentedProps = {
++  project_name: string
++  item_title: string
++  author_name: string
++  link: string
++}
++
++export default function ItemCommented({
++  project_name = "{{ project_name }}",
++  item_title = "{{ item_title }}",
++  author_name = "{{ author_name }}",
++  link = "{{ link }}",
++}: ItemCommentedProps) {
++  return (
++    <Layout
++      title={`${project_name} - New comment`}
++      preview={`There is a new comment on ${project_name}`}
++      project_name={project_name}
++      switchable
++    >
++      <Heading>New comment on an item</Heading>
++      <Text style={bodyTextStyle}>Hi,</Text>
++      <Text style={bodyTextStyle}>
++        Someone commented on an item on {project_name}:
++      </Text>
++      <Callout>
++        <Detail label="Item" value={item_title} />
++        <Detail label="Comment by" value={author_name} />
++      </Callout>
++      <Text style={bodyTextStyle}>Sign in to your dashboard to read it:</Text>
++      <LinkButton href={link}>Go to Dashboard</LinkButton>
++      <Text style={supportingTextStyle}>
++        Or copy and paste this link into your browser:
++        <br />
++        <Link href={link}>{link}</Link>
++      </Text>
++    </Layout>
++  )
++}
++
++const bodyTextStyle = {
++  color: "#334155",
++  fontSize: "15px",
++  lineHeight: "26px",
++  margin: "0 0 18px",
++}
++
++const supportingTextStyle = {
++  color: "#64748b",
++  fontSize: "14px",
++  lineHeight: "23px",
++  margin: "0 0 16px",
++}
+diff --git a/packages/react-email/emails/item_shared.tsx b/packages/react-email/emails/item_shared.tsx
+index d743f4d..41d24d6 100644
+--- a/packages/react-email/emails/item_shared.tsx
++++ b/packages/react-email/emails/item_shared.tsx
+@@ -23,6 +23,7 @@ export default function ItemShared({
+       title={`${project_name} - Item shared with you`}
+       preview={`An item was shared with you on ${project_name}`}
+       project_name={project_name}
++      switchable
+     >
+       <Heading>An item was shared with you</Heading>
+       <Text style={bodyTextStyle}>Hi,</Text>
+diff --git a/packages/react-email/emails/test_email.tsx b/packages/react-email/emails/test_email.tsx
+index 3c4403d..64e76c2 100644
+--- a/packages/react-email/emails/test_email.tsx
++++ b/packages/react-email/emails/test_email.tsx
+@@ -17,6 +17,7 @@ export default function TestEmail({
+       title={`${project_name} - Test email`}
+       preview={`${project_name} email delivery is working`}
+       project_name={project_name}
++      switchable
+     >
+       <Heading>Test email</Heading>
+       <Text style={bodyTextStyle}>Hi,</Text>
+diff --git a/packages/react-email/ui/Layout.tsx b/packages/react-email/ui/Layout.tsx
+index 655450b..0366a96 100644
+--- a/packages/react-email/ui/Layout.tsx
++++ b/packages/react-email/ui/Layout.tsx
+@@ -15,12 +15,15 @@ type LayoutProps = React.PropsWithChildren & {
+   title: string
+   project_name: string
+   preview?: string
++  // For mails people can switch off, which say so at their very end
++  switchable?: boolean
+ }
+ 
+ export const Layout = ({
+   project_name,
+   title,
+   preview,
++  switchable,
+   children,
+ }: LayoutProps) => {
+   return (
+@@ -45,6 +48,11 @@ export const Layout = ({
+                   © {new Date().getFullYear()} {project_name}. All rights
+                   reserved.
+                 </Text>
++                {switchable ? (
++                  <Text style={footerStyle}>
++                    You can switch these mails off in your settings.
++                  </Text>
++                ) : null}
+               </Section>
+             </Column>
+           </Row>

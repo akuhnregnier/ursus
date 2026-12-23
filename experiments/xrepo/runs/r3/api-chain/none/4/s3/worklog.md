@@ -1,0 +1,7 @@
+# Work log
+
+- **Frontend packages not installed** (minor). Tried `ls node_modules` before changing the email templates, which are generated from `packages/react-email`; nothing was there, although dependencies were announced as installed. Ran `bun install --frozen-lockfile` (worked from the local cache) and checked that `bun run email:export` reproduced the committed HTML before editing.
+- **"Backend only" vs. email sources** (minor, guess). The mail footer lives in `packages/react-email`, outside `backend/`, and the HTML in `backend/` must not be edited by hand. Edited the sources and regenerated. Did not regenerate the frontend API client (earlier feature commits did not either).
+- **Test suite outlasts the default command timeout** (minor). `bash scripts/test.sh` takes about 4.5 minutes; with output piped through `tail` nothing showed until the end. Checked the database for a deadlock, then waited.
+- **Superusers can share items with themselves** (major, open for the owner). Existing behaviour lets a superuser add themself to any item and then read its comments, which the privacy wording ("shared with them") technically permits. Left sharing as it was; it shows in the item's history and share list.
+- **Test email and the new setting** (minor, guess). Treated it as a mail that can be switched off (not sent to users who opted out, carries the sentence), but still sent to the superuser who asks for one to their own address.

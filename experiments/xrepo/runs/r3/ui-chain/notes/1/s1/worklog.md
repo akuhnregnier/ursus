@@ -1,0 +1,7 @@
+# Work log
+
+- Tried to test "Enter in the Create Discussion form saves a draft" with Testing Library. user-event does not do implicit submission through buttons linked with `form=`, so nothing was sent. Wanted a unit test; checked it in real Chromium with a throwaway Playwright script instead. Minor.
+- Port 3000 was already served by a process not started from this checkout (not visible in `ps`; it served different source files). My `yarn dev --port 3000` silently moved to 3001, and `playwright.config.ts` has `reuseExistingServer` outside CI, so my first e2e run ("3 passed") and browser scripts tested the other app. Found it when the served `mocks/index.ts` differed from mine. I saw that one served file and used nothing from it; did not touch the server. Redid all browser checks on port 4317 with `--strictPort` and no reuse. Major.
+- Installed Playwright expects chromium build 1217, the machine has 1243. Ran with a temporary config that set `executablePath`; removed afterwards. Minor.
+- In a real browser, after cancelling a reload, every request failed ("Network Error"): MSW 2.2.14 turns mocking off on `beforeunload` even if the page stays. Fixed in `src/testing/mocks/index.ts`. Major.
+- Playwright `page.goBack()` fired within milliseconds of the first keystroke sometimes left the page without asking (2 of 4); with 500 ms, or with `history.back()`, it asked every time (12 of 12). Treated as an automation artefact, not proven. Minor.
