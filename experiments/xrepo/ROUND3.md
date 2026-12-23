@@ -82,3 +82,6 @@ The chain is the unit: tests within a chain are not independent. With four chain
 - **Flaw of the harness:** sessions share the machine's network. When UI agents ran the browser tests on port 3000, some of them reached the
   server of another chain. All who logged it noticed, left it alone and tested again on their own port, so it cost time in all ways. The next round
   needs a network of its own for each session.
+- The tests that a form asks before text is lost accept `Cancel` besides `Keep editing` since 08:16 UTC. Step 2 says that everything that
+  can't be taken back asks in a dialog with "Cancel"; three chains (`graph/1`, `graph/2`, `notes/2`) had read this as replacing the older name of
+  the button. That is a fair reading. The report names those chains.

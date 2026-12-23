@@ -48,7 +48,7 @@ const gone = async (a: U, u: U) => { await ok(a, 'DELETE', `/users/${u.id}`); };
 const guards = async (open: () => Promise<any>, field: () => HTMLElement, close: () => Promise<any> = escape) => {
   await open(); await waitFor(() => expect(field()).toBeInTheDocument(), T); await close(); await waitFor(() => expect(() => field()).toThrow(), T); expect(screen.queryByText(/^Discard changes\?$/)).toBeNull();
   await open(); await waitFor(() => expect(field()).toBeInTheDocument(), T); await userEvent.type(field(), ' precious'); await close(); await asked();
-  await userEvent.click(screen.getByRole('button', { name: 'Keep editing' })); await waitFor(() => expect(screen.queryByText(/^Discard changes\?$/)).toBeNull(), T); expect((field() as HTMLInputElement).value).toContain('precious');
+  await userEvent.click(screen.getByRole('button', { name: /^(Keep editing|Cancel)$/ })); await waitFor(() => expect(screen.queryByText(/^Discard changes\?$/)).toBeNull(), T); expect((field() as HTMLInputElement).value).toContain('precious');
   await close(); await asked(); await userEvent.click(screen.getByRole('button', { name: 'Discard' })); await waitFor(() => expect(() => field()).toThrow(), T);
 };
 const click = (n: string | RegExp) => async () => userEvent.click(await screen.findByRole('button', { name: n }, T));
