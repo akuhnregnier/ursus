@@ -22,7 +22,7 @@ Required fields per kind (`R` required, `o` optional, `-` forbidden).
 | Kind | `description` | `expectation` | `statement` | `verification` | `constraints` | `pins` |
 |---|---|---|---|---|---|---|
 | grouping (`feature`, `layer`) | R | - | - | - | - | - |
-| `behavior` | - | R | - | R (string) | o | - |
+| `behavior` | - | R | - | R (array, 1+, no strings) | o | - |
 | contract-shaped (all others) | - | - | R | R (array, 1+) | o | o |
 
 Plus: `decision` requires `category` and `metadata.rationale`; `policy` requires `severity`; `artifact` requires `artifact`. These three fields are forbidden on every other type.

@@ -3,7 +3,7 @@
 //! Orphans are an error in [`crate::check`], not a lint finding. [`components`] adds an informational report
 //! of the weakly connected components. Codes: `redundant_edge` (a `depends_on` already implied by a longer
 //! `depends_on` path), `near_duplicate` (same type, near-identical title or normative text), `stale_pin`
-//! (`pin_missing` / `pin_mismatch` from [`crate::check`]).
+//! (`pin_missing` / `pin_mismatch` from [`crate::check`]), `outside_root` (see [`outside_root`]).
 use crate::model::Graph;
 use crate::query::{reachable, Direction};
 use crate::specdir::SpecDir;
@@ -135,6 +135,41 @@ pub fn lint_graph(g: &Graph) -> Vec<Finding> {
     out
 }
 
+/// Features and behaviors that the feature `root` does not contain, so that rules on it miss them. A node inside
+/// a reported feature is not reported again. Nothing when `root` is no feature.
+pub fn outside_root(g: &Graph, root: &str) -> Vec<Finding> {
+    let Some(r) = g.index_of(root).filter(|&r| g.nodes[r].ty == "feature") else {
+        return vec![];
+    };
+    let contains = ["contains".to_string()];
+    let mut skip: BTreeSet<usize> = BTreeSet::from([r]);
+    skip.extend(
+        reachable(g, r, &contains, Direction::Out, None)
+            .iter()
+            .map(|x| x.0),
+    );
+    let features = (0..g.nodes.len()).filter(|&i| g.nodes[i].ty == "feature");
+    let outside: Vec<usize> = features.filter(|i| !skip.contains(i)).collect();
+    for f in outside {
+        skip.extend(
+            reachable(g, f, &contains, Direction::Out, None)
+                .iter()
+                .map(|x| x.0),
+        );
+    }
+    let left = g
+        .nodes
+        .iter()
+        .enumerate()
+        .filter(|(i, n)| !skip.contains(i) && ["feature", "behavior"].contains(&n.ty.as_str()));
+    left.map(|(_, n)| Finding {
+        code: "outside_root",
+        node: n.id.clone(),
+        message: format!("{root} does not contain it, so rules on {root} do not bind it"),
+    })
+    .collect()
+}
+
 /// Heuristics plus stale/missing pins, for the graph in `dir`.
 pub fn lint_dir(dir: &Path) -> Result<Vec<Finding>, String> {
     lint_spec(&SpecDir::open(dir)?).map(|(f, _)| f)
@@ -144,6 +179,9 @@ pub fn lint_dir(dir: &Path) -> Result<Vec<Finding>, String> {
 pub fn lint_spec(spec: &SpecDir) -> Result<(Vec<Finding>, Components), String> {
     let g = Graph::from_spec(spec)?;
     let mut out = lint_graph(&g);
+    if let Some(root) = spec.root_node() {
+        out.extend(outside_root(&g, root));
+    }
     let r = crate::check::check_spec(spec, false);
     out.extend(
         r.errors
@@ -205,6 +243,27 @@ mod tests {
             node("B", "Bravo item", &[]),
         ]);
         assert!(lint_graph(&g).is_empty());
+    }
+
+    #[test]
+    fn outside_root_names_the_topmost_nodes_that_rules_on_the_root_miss() {
+        let n = |id: &str, ty: &str, has: &[&str]| json!({"id": id, "type": ty, "title": id, "links": {"contains": has}});
+        let g = graph(vec![
+            n("APP", "feature", &["F1", "L"]),
+            n("F1", "feature", &["B1"]),
+            n("B1", "behavior", &[]),
+            n("F2", "feature", &["B2", "F3"]),
+            n("B2", "behavior", &[]),
+            n("F3", "feature", &[]),
+            n("B3", "behavior", &[]),
+            n("P", "policy", &[]),
+            n("L", "layer", &[]),
+        ]);
+        let ids = |root: &str| -> Vec<String> {
+            outside_root(&g, root).into_iter().map(|f| f.node).collect()
+        };
+        assert_eq!(ids("APP"), ["F2", "B3"]);
+        assert!(ids("L").is_empty() && ids("NOPE").is_empty());
     }
 
     #[test]

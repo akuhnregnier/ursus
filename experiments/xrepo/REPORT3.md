@@ -111,6 +111,14 @@ The first row shows a limit of every kind of record: the rule "nobody loses what
 
 **Then test again:** the same chains with the new skill texts show whether 1 and 2 help (about 35 USD for six graph chains). The question behind it, whether a graph beats notes at all, needs a project whose notes no longer fit into one reading.
 
+## Since then: the five changes are made
+
+All five are in ursus (skills, CLI, docs). Whether 1 and 2 help is **not tested yet**; their examples come from other subjects than the hidden tests, so the same chains can be used.
+
+- **`affected --since`**, over the same 30 steps: names 29 % of the unedited nodes on average instead of 96 %, in 1.1 kB per step (`probes/r3/affected-size-after.py`).
+  It names a rule and a count when the rule binds more than ten nodes. The 7 nodes of round two that it had found are all still named, not only counted.
+- **Rules of the whole product** need no change of the format: `graph.json` already had an unused field `root`. Rules constrain that feature; `new` and `lint` name what it does not contain.
+
 ## Limits and mishaps
 
 - `notes` and `graph` have three chains per project, `none` four: the account's usage limit ended the sessions twice while the chains ran. Steps that were cut off started again from the state before them.

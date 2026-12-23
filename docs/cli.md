@@ -37,7 +37,7 @@ Errors are printed on stderr as `error: ...`. When the reader of the output goes
 ursus init ID --title T --description D [-g DIR]
 ```
 
-Starts a graph in `DIR/specgraph` (default: the current directory) with `ID` as its first feature, since a graph needs at least one node. Refuses when there is a graph already.
+Starts a graph in `DIR/specgraph` (default: the current directory) with `ID` as its first feature, since a graph needs at least one node. The feature becomes the graph's `root`: the product itself, which [rules for the whole product](constraints.md#rules-for-the-whole-product) constrain. Refuses when there is a graph already.
 
 ### `check`
 
@@ -116,9 +116,12 @@ What to revisit after a change to the nodes `ID...`; the reverse of `context`. P
 
 **`--since REV`** finds the changed nodes itself. It compares the graph directory as it is now (uncommitted edits included) with the one at git revision `REV`, and lists only what the edits reach and nobody edited:
 
-- `Changed`: new nodes, and nodes whose text, `constraints`, `constrains` or `supersedes` differ. `Changed only in what binds no other node`: verification, title, metadata or other links differ; these reach nothing. `Removed`: judged by what they reached before.
+- `Changed`: new nodes, and nodes whose text, `constraints`, `severity` or `category` differ. `Changed, but not in what they say`: only verification, title, metadata or links differ. `Removed`: judged by what they reached before.
 - nodes *built on* a change (they implement or depend on it), each with the changed nodes it hangs on: read each one;
-- changed rules, each with the unedited nodes it *binds* (or bound before): run the rule's verification and read the nodes it concerns.
+- *changed or removed rules*, each with the unedited nodes it binds or bound: run the rule's verification and read the nodes it concerns;
+- *rules that say the same* but bind other nodes than before, because a link was added or removed somewhere: only the nodes that it `now binds` or `no longer binds`. Read these against the rule.
+
+Up to ten nodes are named per rule, more are counted. `--json` names all: `changed`, `minor`, `removed`, `built_on` (`id`, `title`, `nodes`) and `rules` (`id`, `title`, `changed`, `binds`, `released`).
 
 Before a commit that is `ursus affected --since HEAD`; for a branch, `--since` its base.
 
@@ -141,10 +144,10 @@ With `--staged MSGFILE` it checks the staged change against that message file in
 ```text
 ursus new TYPE ID --title T [--description D] [--expectation E] [--statement S]
           [--category C] [--severity hard|soft] [--verification V]... [--assert P]...
-          [--rationale R] [--parent P] [-g PATH]
+          [--rationale R] [--constraint RULE]... [--parent P] [--link EDGE:TARGET]... [-g PATH]
 ```
 
-Creates `ID.json` in the folder that already holds most nodes of this type, or in `nodes/<plural of TYPE>/` when there are none, and adds its index entry. With `--parent P` it also adds `P contains ID`.
+Creates `ID.json` in the folder that already holds most nodes of this type, or in `nodes/<plural of TYPE>/` when there are none, and adds its index entry. With `--parent P` it also adds `P contains ID`; `--link EDGE:TARGET` adds a link of the new node, `--constraint` a rule for it alone. When the graph has a `root` feature that does not contain the new feature or behavior, a note says so.
 
 The node is validated against the node schema before anything is written. An invalid node writes nothing, exits `2`, and lists the violations.
 
@@ -154,6 +157,7 @@ The node is validated against the node schema before anything is written. An inv
 | `behavior` | `expectation` and `verification` |
 | `decision` | `statement`, `category`, `verification`, `rationale` |
 | `policy` | `statement`, `severity`, `verification` |
+| `artifact` | cannot be made with `new`: it needs an `artifact` field |
 | other contract types | `statement` and `verification` |
 
 Each `--verification` becomes one [check](node-types.md#verification-entries). `--assert` (repeatable) states a property that the check must prove; it needs exactly one `--verification`, further checks with their own `asserts` go into the node file. The id matches `^[A-Z][A-Z0-9-]*`. Features and layers are limited to 20 characters.
@@ -184,7 +188,7 @@ ursus remove ID [--unlink] [-g PATH]
 Deletes the node file, its index entry, its own links and the `contains` links to it.
 
 - While any other link points to the node, it refuses (exit `2`, nothing written) and lists those links: each is a statement of the linking node, which has to be changed first. `--unlink` drops them, and pins on the node, instead.
-- It refuses for the graph's `root` and for the last node.
+- It refuses for the graph's `root` (name another one in `graph.json` first) and for the last node.
 - It prints the links that went, members that are in no group any more, and `text still names ID: NODE FIELD` for every text that mentions the id.
 
 When to remove and when to supersede: [workflow](workflow.md#remove-or-rename-a-node).
@@ -253,6 +257,7 @@ Advisory minimalism and vetting heuristics. Each finding is printed as `[code] n
 |---|---|
 | `redundant_edge` | a `depends_on` is implied by a longer `depends_on` path |
 | `near_duplicate` | two nodes of the same type have a Jaccard similarity of at least 0.8 on title and text tokens |
+| `outside_root` | the graph's `root` is a feature and does not contain this feature or behavior, so [rules for the whole product](constraints.md#rules-for-the-whole-product) miss it. What is inside a reported feature is not reported again |
 | `stale_pin` | a pin is missing or differs from its source (`pin_missing` or `pin_mismatch`) |
 
 - `--strict`: Exits `1` when there are findings. Without it, `lint` always exits `0`. The components report below never affects the exit status.

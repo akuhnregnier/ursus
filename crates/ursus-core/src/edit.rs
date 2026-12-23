@@ -50,7 +50,7 @@ impl Dir {
     }
 
     /// Start a graph: `dir` itself when it is named `specgraph`, else `dir/specgraph`, with `node` as its first
-    /// node (a graph needs one). Refuses when there is a graph already; an invalid node leaves nothing behind.
+    /// node and `root` (a graph needs one). Refuses when there is a graph already; an invalid node leaves nothing behind.
     /// Returns the graph dir.
     pub fn init(dir: &Path, node: Map<String, Value>) -> Result<PathBuf, String> {
         if let Ok(old) = find_graph_dir(dir) {
@@ -66,6 +66,14 @@ impl Dir {
         let mut d = Dir {
             spec: SpecDir::empty(root.clone()),
         };
+        if let Some(index) = d.spec.index.as_object_mut() {
+            // the product: rules on it bind whatever it contains
+            index.shift_insert(
+                2,
+                "root".into(),
+                node.get("id").cloned().unwrap_or_default(),
+            );
+        }
         if let Err(e) = d.new_node(node, None) {
             if !existed {
                 let _ = std::fs::remove_dir(&root); // only succeeds while it is empty
@@ -180,6 +188,21 @@ impl Dir {
                 return Err(format!("no parent node {p}"));
             }
         }
+        for (edge, list) in node
+            .get("links")
+            .and_then(Value::as_object)
+            .into_iter()
+            .flatten()
+        {
+            for to in list
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+            {
+                self.check_link(&id, edge, to)?;
+            }
+        }
         node.shift_insert(0, "$schema".into(), json!(Kind::Node.id()));
         let node = Value::Object(node);
         schema::validate(Kind::Node, &node)
@@ -224,7 +247,8 @@ impl Dir {
         found.map_or_else(|| format!("nodes/{}", vocab::dir_of(ty)), |d| d.0)
     }
 
-    fn check_edge(&self, from: &str, edge: &str, to: &str) -> Result<(), String> {
+    /// Whether the node `from` may link to `to`; `from` need not exist yet.
+    fn check_link(&self, from: &str, edge: &str, to: &str) -> Result<(), String> {
         let names = vocab::edge_names();
         if !names.contains(&edge) {
             return Err(format!(
@@ -232,20 +256,18 @@ impl Dir {
                 names.join(", ")
             ));
         }
-        for id in [from, to] {
-            if !self.contains(id) {
-                return Err(format!("no node {id}"));
-            }
+        if from == to {
+            return Err("self links are not allowed".into());
+        }
+        if !self.contains(to) {
+            return Err(format!("no node {to}"));
         }
         Ok(())
     }
 
     /// Add `from -edge-> to`. Returns false when the link already existed.
     pub fn link(&mut self, from: &str, edge: &str, to: &str) -> Result<bool, String> {
-        self.check_edge(from, edge, to)?;
-        if from == to {
-            return Err("self links are not allowed".into());
-        }
+        self.check_link(from, edge, to)?;
         let mut node = self.read_node(from)?;
         let obj = node.as_object_mut().ok_or("node file is not an object")?;
         let links = obj.entry("links").or_insert_with(|| json!({}));
@@ -267,7 +289,7 @@ impl Dir {
 
     /// Remove `from -edge-> to`. Returns false when there was no such link.
     pub fn unlink(&mut self, from: &str, edge: &str, to: &str) -> Result<bool, String> {
-        self.check_edge(from, edge, to)?;
+        self.check_link(from, edge, to)?;
         let mut node = self.read_node(from)?;
         let Some(links) = node.get_mut("links").and_then(Value::as_object_mut) else {
             return Ok(false);
@@ -307,7 +329,7 @@ impl Dir {
     }
 
     fn is_root(&self, id: &str) -> bool {
-        self.spec.index.get("root").and_then(Value::as_str) == Some(id)
+        self.spec.root_node() == Some(id)
     }
 
     /// Delete a node: file, index entry and the `contains` links to it. Any other link to it is a statement of
@@ -317,7 +339,9 @@ impl Dir {
         let path = self.rel_path(id)?;
         let node = self.read_node(id)?;
         if self.is_root(id) {
-            return Err(format!("{id} is the root of the graph (graph.json)"));
+            return Err(format!(
+                "{id} is the root of the graph; name another `root` in graph.json first"
+            ));
         }
         if self.entries().len() == 1 {
             return Err(format!("{id} is the only node; a graph needs one"));
@@ -540,6 +564,9 @@ pub struct NodeSpec {
     /// What the one `verification` must prove.
     pub asserts: Vec<String>,
     pub rationale: Option<String>,
+    pub constraints: Vec<String>,
+    /// Links of the node, as `(edge, target)`.
+    pub links: Vec<(String, String)>,
 }
 
 impl NodeSpec {
@@ -566,6 +593,9 @@ impl NodeSpec {
                 m.insert(k.into(), json!(v));
             }
         }
+        if !self.constraints.is_empty() {
+            m.insert("constraints".into(), json!(self.constraints));
+        }
         if !self.verification.is_empty() {
             let structured = self.ty == "behavior" || !self.asserts.is_empty();
             let check = |v: &String| match (structured, self.asserts.is_empty()) {
@@ -578,6 +608,17 @@ impl NodeSpec {
         }
         if let Some(r) = self.rationale {
             m.insert("metadata".into(), json!({"rationale": r}));
+        }
+        if !self.links.is_empty() {
+            let mut links = Map::new();
+            for (edge, to) in self.links {
+                let list = links.entry(edge).or_insert_with(|| json!([]));
+                let list = list.as_array_mut().expect("made above");
+                if !list.contains(&json!(to)) {
+                    list.push(json!(to));
+                }
+            }
+            m.insert("links".into(), Value::Object(links));
         }
         Ok(m)
     }

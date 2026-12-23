@@ -3,7 +3,7 @@
 A spec graph is read by agents with a limited context and maintained by people with limited patience. Every node must earn its place. These are the properties ursus aims for. Each is marked with how far tools can see it today.
 
 !!! warning "Status of this page"
-    The format itself defines structural limits (listed per property). The "heuristic" parts are guidance; [`ursus lint`](cli.md#lint) reports some of them (redundant edges, near-duplicates, stale pins, components).
+    The format itself defines structural limits (listed per property). The "heuristic" parts are guidance; [`ursus lint`](cli.md#lint) reports some of them (redundant edges, near-duplicates, stale pins, nodes outside the root feature, components).
 
 ## 1. Atomic
 
@@ -30,6 +30,8 @@ Prefer one targeted test that asserts the outcome, with a name that cannot silen
 ## 3. State once
 
 Cross-cutting rules are one policy or decision attached with `constrains` and propagated, not copied into each behavior. Duplicated constraint text is a smell. *Support:* [propagation](constraints.md). *Heuristic:* near-duplicate text.
+
+**A rule says whom it binds, including what comes later.** "Whatever is added from now on" is part of the rule. A closed list of what exists today does not decide the next case, and an exception named by a reusable thing (a message, a component) lets that thing spread. Name the place that is excepted.
 
 ## 4. Decisions only where implementers would diverge
 
@@ -62,6 +64,7 @@ A node derived from an artifact or another node carries a pin; a stale or missin
 - [ ] Every new node is needed: removing it would let an implementation diverge or a check disappear.
 - [ ] Every behavior has a runnable verification that is not weak (it fails if the behavior breaks).
 - [ ] No rule is stated twice; shared rules are constrainers on a grouping node. A behavior that `implements` a domain node may restate the domain invariant it makes testable (with its own verification); that is not a second statement of the rule.
+- [ ] A rule decides the next case too: no closed list of what exists where the person meant everything to come.
 - [ ] Each decision has a rationale and does not compete with another active decision that reaches the same nodes; if it does, one supersedes the other.
 - [ ] No text is an instruction for one change or describes a state that has passed ("today", "not yet", "remove the ...").
 - [ ] `check --strict` passes.

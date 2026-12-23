@@ -15,7 +15,7 @@ The graph is the contract between a person and an agent: people decide what the 
     - the foundations the work relies on (scaffolding).
 
     A unit of work is often several nodes or a feature: `ursus context A B C`, or `ursus context FEATURE --subtree`, prints shared rules once. If the code may lack some of what these depend on, `--basis` prints that in full too.
-3. **Implement** only what the node says. Anything others could notice that is not in the graph is a decision for a person. If nobody can answer, the agent chooses, writes the choice into the graph in the same commit and lists it under `Open decisions:`; the same goes for nodes that contradict each other or the code.
+3. **Implement** only what the node says. Anything others could notice that is not in the graph is a decision for a person. If nobody can answer, the agent chooses, writes the choice into the graph in the same commit and lists it under `Open decisions:`; the same goes for nodes that contradict each other or the code, after looking for a way that satisfies both ([When a request meets a rule](#when-a-request-meets-a-rule)).
 4. **Verify** by running every check in the node's `verification`, making sure that each of its `asserts` is covered by a test, and the verification of each effective constraint's source. If a verification is weak (see [minimalism](minimalism.md#2-executable-verification): a string grep, a filter that can match nothing, a check that passes without the behavior), strengthen it in the same change instead of trusting it.
 5. **Update the graph in the same commit.** If the work changed what the spec says, edit the nodes in the commit that changes the code (see [Keep spec and code in one commit](#keep-spec-and-code-in-one-commit)), and run `ursus affected` on every node you changed ([After changing any node](#after-changing-any-node-run-affected)).
 6. **Check the graph** with `--strict` if the work touched it.
@@ -29,6 +29,16 @@ The graph is the contract between a person and an agent: people decide what the 
 5. Write what holds, not what to do. A node is read long after its commit, so instructions for one change ("remove the wrapper", "replace the test of ..."), the state before it ("today the list is unsorted") and the order of building ("does not exist yet") go into the commit message or the task, never into a node.
 6. Run the check; fix every finding at its code ([error codes](validation.md#integrity-codes)).
 7. If nodes pinned by others changed, update the dependents' pins deliberately (a stale pin is the signal that the derived work must be revisited).
+
+## When a request meets a rule
+
+A new request often seems to contradict an older rule. In this order:
+
+1. **Look for a way that keeps both.** "Invoices are never deleted" and "customers can have their data erased" fit together if the invoice stays and the name on it is erased.
+2. **Ask the person** if there is none.
+3. **If nobody can answer,** follow the request, change the rule no more than it needs, and list old wording, new wording and reason under `Open decisions:` in the commit body.
+
+A rule that is narrowed without a word is the worst outcome: graph and code agree, no check objects, and everyone later takes the narrower text for the person's own.
 
 ## Remove or rename a node
 
@@ -71,7 +81,7 @@ Run the `ursus-coherence` skill as three independent reviewers on a small, fast 
 
 Any node can reach others: a constraint or decision reaches what it constrains, a dependency reaches its dependents, a layer reaches everything below it. The graph records no per-node "checked against version N", so nothing marks the reached nodes stale; do it every time, before committing:
 
-1. `ursus affected --since HEAD` before committing (or `--since BASE` for a branch) lists every node that the edits reach and that was not edited itself, first those built on a changed node, then those bound by a changed rule. `ursus affected ID...` shows everything a node reaches, also before you change it: nodes it constrains (directly, inherited, through layers), nodes receiving it as a layer decision, what `implements` it, and transitive `depends_on` dependents. It does not follow `derived_from` (stale pins show those) or `verified_by`.
+1. `ursus affected --since HEAD` before committing (or `--since BASE` for a branch) lists what the edits reach and nobody edited: nodes built on a changed node, changed rules with what they bind (many are only counted), and nodes that a rule now binds or no longer binds because of a changed link. `ursus affected ID...` shows everything a node reaches, also before you change it: nodes it constrains (directly, inherited, through layers), nodes receiving it as a layer decision, what `implements` it, and transitive `depends_on` dependents. It does not follow `derived_from` (stale pins show those) or `verified_by`.
 2. **Review** each listed node against the change: does its `expectation`, `verification` or code still hold? Nothing reached is an answer too. Tightening or adding a rule needs a look; loosening or rewording one usually needs none.
 3. **Act** on what the review finds, in the same commit: edit the node, fix the code, or record why nothing changes in the commit message. Do not leave a reached node unreviewed.
 4. For a rule that reaches many nodes, run the changed node's own `verification` once over the whole code base and review what it flags, instead of reading each descendant. A rule that can only be checked by reading each descendant's code is too vague to be a constraint.

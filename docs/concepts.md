@@ -30,7 +30,7 @@ specgraph/
 - `graph.json` is canonical for where each node lives. Each entry is `{id, path}` with optional `sha256` and `expectedType`. Paths are relative POSIX paths ending in `.json` with no leading slash and no `..`.
 - The directory names under `nodes/` are convention. The checker follows the paths in `graph.json`, so subdirectories (for example one per feature) are fine.
 - One file per node; the node's own `id` must equal the id in `graph.json` (`id_mismatch` otherwise).
-- Optional top-level `graph.json` fields: `root` (must name an existing node, else `root_missing`), `nodeSearchPaths`, `defaults`. The checker does not otherwise use them.
+- Optional top-level `graph.json` fields: `root` (must name an existing node, else `root_missing`): the feature that stands for the product, see [rules for the whole product](constraints.md#rules-for-the-whole-product). `nodeSearchPaths` and `defaults` are not used by the checker.
 
 ## Identifiers
 

@@ -36,6 +36,22 @@ struct Cli {
     cmd: Cmd,
 }
 
+/// Kept equal to the node schema by a test.
+const NEW_HELP: &str = "\
+Required besides --title, by type:
+  feature, layer   --description
+  behavior         --expectation --verification
+  decision         --statement --category --verification --rationale
+  policy           --statement --severity --verification
+  domain, foundation, design_token, ui_contract, api_contract, data_model, equivalence_contract, pipeline
+                   --statement --verification
+  artifact         cannot be made here: it needs an `artifact` field, so write its file and index entry";
+
+fn parse_link(s: &str) -> Result<(String, String), String> {
+    let (edge, to) = s.split_once(':').ok_or("expected EDGE:TARGET")?;
+    Ok((edge.to_owned(), to.to_owned()))
+}
+
 #[derive(Subcommand)]
 // parsed once per run, so its size does not matter
 #[allow(clippy::large_enum_variant)]
@@ -58,7 +74,8 @@ enum Cmd {
         #[arg(required = true)]
         term: Vec<String>,
     },
-    /// Start a graph in specgraph/ (under `-g`, default the current directory) with its first feature.
+    /// Start a graph in specgraph/ (under `-g`, default the current directory) with its first feature, which becomes the
+    /// graph's root: the product, or the part of it that the graph describes.
     Init {
         id: String,
         #[arg(long)]
@@ -102,6 +119,7 @@ enum Cmd {
         staged: Option<PathBuf>,
     },
     /// Create a node (validated against the schema before writing) and index it.
+    #[command(after_help = NEW_HELP)]
     New {
         /// Node type, e.g. feature, behavior, decision.
         ty: String,
@@ -128,9 +146,15 @@ enum Cmd {
         asserts: Vec<String>,
         #[arg(long)]
         rationale: Option<String>,
+        /// A rule for this node alone (repeatable; not for features and layers).
+        #[arg(long = "constraint", value_name = "RULE")]
+        constraints: Vec<String>,
         /// Add `PARENT contains ID`.
         #[arg(long)]
         parent: Option<String>,
+        /// A link of the new node (repeatable), e.g. `--link depends_on:OTHER`.
+        #[arg(long = "link", value_name = "EDGE:TARGET", value_parser = parse_link)]
+        links: Vec<(String, String)>,
     },
     /// Add a link: `ursus link FROM depends_on TO`.
     Link {
@@ -165,7 +189,7 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
-    /// Minimalism/vetting heuristics: redundant depends_on, near-duplicates, stale pins; and unconnected islands.
+    /// Minimalism/vetting heuristics: redundant depends_on, near-duplicates, stale pins, nodes outside the root feature; and unconnected islands.
     Lint {
         /// Exit 1 when there are findings.
         #[arg(long)]
@@ -279,14 +303,14 @@ fn affected_since(dir: &Path, rev: &str, as_json: bool) -> Result<(), String> {
     }
     for (label, ids) in [
         ("Changed", &s.changed),
-        ("Changed only in what binds no other node", &s.minor),
+        ("Changed, but not in what they say", &s.minor),
         ("Removed", &s.removed),
     ] {
         if !ids.is_empty() {
             println!("{label}: {}", ids.join(", "));
         }
     }
-    if s.built_on.is_empty() && s.bound.is_empty() {
+    if s.built_on.is_empty() && s.rules.is_empty() {
         println!("Nothing else is reached.");
     }
     if !s.built_on.is_empty() {
@@ -295,11 +319,35 @@ fn affected_since(dir: &Path, rev: &str, as_json: bool) -> Result<(), String> {
             println!("{}\t{}\tvia {}", v.id, v.title, v.nodes.join(", "));
         }
     }
-    if !s.bound.is_empty() {
-        println!("\nNot edited, but bound by a changed rule. Run the rule's verification over the code and read the nodes it concerns:");
-        for v in &s.bound {
-            println!("{}\t{}\tbinds {}", v.id, v.title, v.nodes.join(", "));
+    // a rule of the whole product binds nearly every node: naming them all would bury the rest
+    let mut cut = false;
+    let mut names = |v: &[String]| match v.len() {
+        0..=10 => v.join(", "),
+        n => {
+            cut = true;
+            format!("{n} nodes")
         }
+    };
+    let (changed, linked): (Vec<_>, Vec<_>) = s.rules.iter().partition(|r| r.changed);
+    for (title, binds, rules) in [
+        ("Changed or removed rules, with the nodes they bind or bound that were not edited. Run the rule's verification over the code and read the nodes it concerns:", "binds", changed),
+        ("Rules that say the same but bind other nodes than before. Read these nodes against the rule:", "now binds", linked),
+    ] {
+        if !rules.is_empty() {
+            println!("\n{title}");
+        }
+        for r in rules {
+            for (what, nodes) in [(binds, &r.binds), ("no longer binds", &r.released)] {
+                if !nodes.is_empty() {
+                    println!("{}\t{}\t{what} {}", r.id, r.title, names(nodes));
+                }
+            }
+        }
+    }
+    if cut {
+        println!(
+            "\n(`--json` names every node; `ursus affected ID` those that the rule ID binds now)"
+        );
     }
     Ok(())
 }
@@ -615,7 +663,9 @@ fn run(cli: Cli) -> Result<u8, String> {
             verification,
             asserts,
             rationale,
+            constraints,
             parent,
+            links,
         } => {
             let spec = NodeSpec {
                 id,
@@ -629,9 +679,20 @@ fn run(cli: Cli) -> Result<u8, String> {
                 verification,
                 asserts,
                 rationale,
+                constraints,
+                links,
             };
+            let id = spec.id.clone();
             let rel = Dir::open(dir)?.new_node(spec.into_map()?, parent.as_deref())?;
             println!("created {rel}");
+            let spec = SpecDir::open(dir)?;
+            if let Some(root) = spec.root_node() {
+                let found = lint::outside_root(&Graph::from_spec(&spec)?, root);
+                for f in found.iter().filter(|f| f.node == id) {
+                    let how = format!("`--parent`, or `ursus link GROUP contains {id}`");
+                    eprintln!("note: {id}: {} ({how})", f.message);
+                }
+            }
         }
         Cmd::Link { from, edge, to } => {
             let added = Dir::open(dir)?.link(&from, &edge, &to)?;

@@ -522,6 +522,20 @@ pub fn affected_by(g: &Graph, x: usize) -> (Hits, Hits) {
     (constrained, decided)
 }
 
+/// For every node, the nodes that bind it: effective constraints and propagated layer decisions. One pass.
+pub fn binding(g: &Graph) -> Vec<BTreeSet<usize>> {
+    let ix = Index::new(g);
+    let of = |i| {
+        let r = ix.resolve(i);
+        let rules = r.constraints.iter().filter(|c| c.text.is_none());
+        let rules = rules.map(|c| c.source);
+        rules
+            .chain(r.decisions.iter().map(|d| d.decision))
+            .collect()
+    };
+    (0..g.nodes.len()).map(of).collect()
+}
+
 /// Mask of nodes on which node `id` is an effective constraint (`id` itself is set when a layer makes it constrain itself).
 pub fn constrained_by_mask(g: &Graph, id: &str) -> Vec<bool> {
     let mut mask = vec![false; g.nodes.len()];

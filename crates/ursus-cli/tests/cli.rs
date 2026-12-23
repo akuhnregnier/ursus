@@ -195,7 +195,7 @@ fn affected_since_lists_what_the_edits_reach_and_nobody_edited() {
     };
     edit("run the test", "run another test");
     let (_, text) = since("HEAD");
-    assert!(text.contains("binds no other node: SHOP-01"), "{text}");
+    assert!(text.contains("not in what they say: SHOP-01"), "{text}");
     assert!(text.contains("Nothing else is reached."), "{text}");
     edit("listed by name", "listed by price");
     let (code, text) = since("HEAD");
@@ -204,6 +204,44 @@ fn affected_since_lists_what_the_edits_reach_and_nobody_edited() {
     assert!(text.contains("SHOP-02\tGoods\tvia SHOP-01"), "{text}");
     assert_eq!(since("nope").0, Some(2));
     assert_eq!(run(&["affected"]).0, Some(2));
+    // a new rule on a group names few nodes and counts many
+    git(&["commit", "-qam", "edited"]);
+    let ok = |args: &[&str]| assert_eq!(run(args).0, Some(0), "{args:?}");
+    let mut rule = vec!["new", "policy", "POL-1", "--title", "Fair", "--severity"];
+    rule.extend([
+        "hard",
+        "--statement",
+        "Be fair.",
+        "--verification",
+        "run it",
+    ]);
+    ok(&[&rule[..], &["--link", "constrains:SHOP"]].concat());
+    let (_, text) = since("HEAD");
+    assert!(
+        text.contains("POL-1\tFair\tbinds SHOP, SHOP-01, SHOP-02\n"),
+        "{text}"
+    );
+    let good = |id: &str| {
+        let mut a = vec![
+            "new", "behavior", id, "--title", "Goods", "--parent", "SHOP",
+        ];
+        a.extend(["--expectation", "Goods are sold.", "--verification", "run"]);
+        ok(&a);
+    };
+    (10..20).for_each(|i| good(&format!("SHOP-{i}")));
+    git(&["add", "-A"]);
+    git(&["commit", "-qm", "rule"]);
+    // the same rule on one more node: only that node
+    ok(&["link", "POL-1", "constrains", "LONE"]);
+    let (_, text) = since("HEAD");
+    assert!(text.contains("POL-1\tFair\tnow binds LONE\n"), "{text}");
+    assert!(!text.contains("nodes\n"), "{text}");
+    ok(&["unlink", "POL-1", "constrains", "SHOP"]);
+    let (_, text) = since("HEAD");
+    assert!(text.contains("no longer binds 13 nodes\n"), "{text}");
+    assert!(run(&["affected", "--since", "HEAD", "--json"])
+        .1
+        .contains("SHOP-19"));
 }
 
 #[test]
@@ -330,6 +368,26 @@ fn init_starts_a_strictly_valid_graph_found_from_subdirectories() {
     assert_eq!(run(&sub, &["check", "--strict"]).0, Some(0));
     assert_eq!(run(&sub, &["fmt", "--check"]).0, Some(0));
     assert!(run(&sub, &["show", "SHOP"]).1.contains("Sells things."));
+    // the first feature is the root, and what it does not contain is pointed out
+    let index = std::fs::read_to_string(repo.join("specgraph/graph.json")).unwrap();
+    assert!(index.contains("\"root\": \"SHOP\""), "{index}");
+    let feature = |id: &str, more: &[&str]| {
+        let mut a = vec!["new", "feature", id, "--title", "Part"];
+        a.extend(["--description", "A part."]);
+        run(repo, &[&a[..], more].concat())
+    };
+    let (code, text) = feature("IN", &["--parent", "SHOP"]);
+    assert_eq!((code, text.contains("note:")), (Some(0), false), "{text}");
+    let (code, text) = feature("OUT", &["--link", "depends_on:IN"]);
+    assert_eq!(code, Some(0), "{text}");
+    assert!(
+        text.contains("note: OUT: SHOP does not contain it"),
+        "{text}"
+    );
+    let (code, text) = run(repo, &["lint", "--strict"]);
+    assert_eq!(code, Some(1));
+    assert!(text.contains("[outside_root] OUT:"), "{text}");
+    assert!(!text.contains("[outside_root] IN:"), "{text}");
     let (code, text) = run(repo, &[&init[..], &["Again."]].concat());
     assert_eq!(code, Some(2));
     assert!(text.contains("already holds a graph"), "{text}");
@@ -499,6 +557,14 @@ fn remove_refuses_while_the_node_is_used_and_cleans_up() {
     assert!(!file.exists());
     assert_eq!(run(&["show", "SHOP-01"]).0, Some(2));
     assert_eq!(run(&["check", "--strict"]).0, Some(0));
+    let (code, text) = run(&["remove", "SHOP", "--unlink"]);
+    assert_eq!(code, Some(2));
+    assert!(text.contains("name another `root`"), "{text}");
+    let index = tmp.path().join("specgraph/graph.json");
+    let mut g: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&index).unwrap()).unwrap();
+    g.as_object_mut().unwrap().remove("root");
+    std::fs::write(&index, g.to_string()).unwrap();
     let (code, text) = run(&["remove", "SHOP", "--unlink"]);
     assert_eq!(code, Some(0), "{text}");
     assert!(text.contains("in no group any more: SHOP-02"), "{text}");
@@ -679,6 +745,115 @@ fn new_keeps_command_and_asserts_apart() {
     let (code, text) = run(&["check"]);
     assert_eq!(code, Some(1));
     assert!(text.contains("A-1") && text.contains("schema"), "{text}");
+}
+
+#[test]
+fn new_takes_own_rules_and_links_and_writes_nothing_when_one_is_wrong() {
+    let (tmp, run) = shop();
+    let new = |id: &str, more: &[&str]| {
+        let mut a = vec!["new", "behavior", id, "--title", "Sorting", "--expectation"];
+        a.extend(["Goods can be sorted.", "--verification", "run it"]);
+        run(&[&a[..], more].concat())
+    };
+    let file = |id: &str| {
+        tmp.path()
+            .join(format!("specgraph/nodes/behaviors/{id}.json"))
+    };
+    let (code, text) = new(
+        "A-1",
+        &[
+            "--constraint",
+            "At most 3 keys: a, b, c",
+            "--constraint",
+            "Stable",
+            "--link",
+            "depends_on:SHOP-01",
+            "--link",
+            "depends_on:SHOP-02",
+            "--link",
+            "constrains:LONE",
+        ],
+    );
+    assert_eq!(code, Some(0), "{text}");
+    let n: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(file("A-1")).unwrap()).unwrap();
+    assert_eq!(
+        n["constraints"],
+        serde_json::json!(["At most 3 keys: a, b, c", "Stable"])
+    );
+    assert_eq!(
+        n["links"],
+        serde_json::json!({"depends_on": ["SHOP-01", "SHOP-02"], "constrains": ["LONE"]})
+    );
+    assert_eq!(run(&["check", "--strict"]).0, Some(0));
+    for (link, why) in [
+        ("depends_on:NOPE", "no node NOPE"),
+        ("needs:SHOP-01", "unknown edge type needs"),
+        ("depends_on:A-2", "self links"),
+        ("SHOP-01", "EDGE:TARGET"),
+    ] {
+        let (code, text) = new("A-2", &["--link", link]);
+        assert_eq!(code, Some(2), "{link}");
+        assert!(text.contains(why), "{link}: {text}");
+        assert!(!file("A-2").exists());
+    }
+    assert_eq!(run(&["show", "A-2"]).0, Some(2));
+}
+
+/// The help is what agents read first: following it for a type gives a valid node, leaving one flag out does not.
+#[test]
+fn new_help_names_what_each_type_requires() {
+    let help = out(ursus().args(["new", "--help"]));
+    let part = help
+        .split("Required besides --title, by type:")
+        .nth(1)
+        .unwrap();
+    let mut types = vec![];
+    let mut pending: Vec<String> = vec![];
+    let (_tmp, run) = shop();
+    for line in part.lines() {
+        let (names, flags) = line.split_at(line.find("--").unwrap_or(line.len()));
+        if names.trim_start().starts_with("artifact") {
+            types.push("artifact".to_owned());
+            continue;
+        }
+        let names = names.split([',', ' ']).filter(|w| !w.is_empty());
+        pending.extend(names.map(str::to_owned));
+        let flags: Vec<&str> = flags.split_whitespace().collect();
+        if flags.is_empty() {
+            continue;
+        }
+        for (k, ty) in pending.drain(..).enumerate() {
+            let make = |id: &str, without: Option<&str>| {
+                let mut a = vec!["new", &ty, id, "--title", "Some title"];
+                for f in flags.iter().filter(|f| Some(**f) != without) {
+                    a.extend([
+                        *f,
+                        match *f {
+                            "--category" => "stack",
+                            "--severity" => "hard",
+                            _ => "long enough text",
+                        },
+                    ]);
+                }
+                run(&a)
+            };
+            let id = format!("T{}-{k}", types.len());
+            for f in &flags {
+                assert_eq!(make(&id, Some(f)).0, Some(2), "{ty} without {f}");
+            }
+            let (code, text) = make(&id, None);
+            assert_eq!(code, Some(0), "{ty}: {text}");
+            types.push(ty);
+        }
+    }
+    types.sort();
+    let mut all: Vec<&str> = ursus_core::vocab::NODE_TYPES
+        .iter()
+        .map(|t| t.name)
+        .collect();
+    all.sort();
+    assert_eq!(types, all);
 }
 
 /// The web framework and the database of one layer: same category, nothing to resolve.

@@ -1,10 +1,12 @@
 //! Graph queries, kept edge-name agnostic: transitive dependency closure (`depends_on` BFS keeping the minimal
 //! depth), group subgraph (transitive `contains` closure) and text search. Pinned by `tests/golden/query`.
-use crate::constraints::{affected_by, effective_constraints, propagated_decisions, Origin};
+use crate::constraints::{
+    affected_by, binding, effective_constraints, propagated_decisions, Origin,
+};
 use crate::model::Graph;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 /// Which way to follow edges.
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -584,18 +586,18 @@ pub fn affected(g: &Graph, ids: &[usize]) -> Affected {
 /// What a set of graph edits reaches (`ursus affected --since`), see [`since`].
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct Since {
-    /// Nodes that are new or whose normative text, `constrains` or `supersedes` differ.
+    /// Nodes that are new or whose normative text differs.
     pub changed: Vec<String>,
-    /// Nodes that differ only in what binds nobody else (verification, title, metadata, other links).
+    /// Nodes that differ, but not in what they say (verification, title, metadata, links).
     pub minor: Vec<String>,
     pub removed: Vec<String>,
     /// Untouched nodes that implement or depend on a changed or removed one, with those nodes.
     pub built_on: Vec<Via>,
-    /// Changed or removed rules, each with the untouched nodes it binds or bound.
-    pub bound: Vec<Via>,
+    /// Rules that say something else than before, or that bind other nodes than before.
+    pub rules: Vec<RuleChange>,
 }
 
-/// A node and the nodes that connect it to a change.
+/// A node and the changed nodes it is built on.
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 pub struct Via {
     pub id: String,
@@ -603,19 +605,26 @@ pub struct Via {
     pub nodes: Vec<String>,
 }
 
+/// A rule whose text or reach differs, with nodes that were not edited themselves.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct RuleChange {
+    pub id: String,
+    pub title: String,
+    /// The rule is new, gone or says something else, so `binds` lists all it binds; else only what it did not
+    /// bind before.
+    pub changed: bool,
+    pub binds: Vec<String>,
+    /// Nodes it bound before and does not bind any more.
+    pub released: Vec<String>,
+}
+
 /// Compare the graph `old` with `new` and list the nodes the edits reach that were not edited themselves.
 pub fn since(old: &Graph, new: &Graph) -> Since {
     // `$schema` and key order never matter; the rest is compared as text to others and as the whole node
-    let others_see = |n: &Value| {
+    let says = |n: &Value| {
         let part = |k: &str| n.get(k).cloned().unwrap_or(Value::Null);
-        let links = |k: &str| {
-            let mut v = strings(&part("links"), k);
-            v.sort();
-            v
-        };
         let text = ["type", "statement", "expectation", "description"].map(part);
-        let rest = ["constraints", "severity", "category"].map(part);
-        (text, rest, links("constrains"), links("supersedes"))
+        (text, ["constraints", "severity", "category"].map(part))
     };
     let whole = |n: &Value| {
         let mut n = n.clone();
@@ -623,7 +632,7 @@ pub fn since(old: &Graph, new: &Graph) -> Since {
         n
     };
     let mut out = Since::default();
-    let mut edited: Vec<&str> = vec![];
+    let mut edited: BTreeSet<&str> = BTreeSet::new();
     let mut sources: Vec<(&Graph, usize)> = vec![];
     for (i, n) in new.nodes.iter().enumerate() {
         let before = old.index_of(&n.id);
@@ -633,44 +642,70 @@ pub fn since(old: &Graph, new: &Graph) -> Since {
         if same(&|a, b| whole(a) == whole(b)) {
             continue;
         }
-        edited.push(&n.id);
-        if same(&|a, b| others_see(a) == others_see(b)) {
+        edited.insert(&n.id);
+        if same(&|a, b| says(a) == says(b)) {
             out.minor.push(n.id.clone());
             continue;
         }
         out.changed.push(n.id.clone());
-        // what the old version bound matters too: a rule may have been taken off a node
+        // what was built on the old version matters too
         sources.extend(before.map(|b| (old, b)));
         sources.push((new, i));
     }
     for (i, n) in old.nodes.iter().enumerate() {
         if new.index_of(&n.id).is_none() {
-            edited.push(&n.id);
+            edited.insert(&n.id);
             out.removed.push(n.id.clone());
             sources.push((old, i));
         }
     }
-    let add = |list: &mut Vec<Via>, id: &str, title: &str, node: &str| {
-        let i = list.iter().position(|v| v.id == id).unwrap_or_else(|| {
-            list.push(Via {
-                id: id.to_owned(),
-                title: title.to_owned(),
-                nodes: vec![],
-            });
-            list.len() - 1
-        });
-        if !list[i].nodes.iter().any(|x| x == node) {
-            list[i].nodes.push(node.to_owned());
-        }
-    };
     for (g, i) in sources {
-        let (a, by) = (affected(g, &[i]), &g.nodes[i]);
-        let open = |r: &&Reached| !edited.contains(&r.id.as_str());
-        for r in a.implementers.iter().chain(&a.dependents).filter(open) {
-            add(&mut out.built_on, &r.id, &r.title, &by.id);
+        let (a, by) = (affected(g, &[i]), &g.nodes[i].id);
+        let reached = a.implementers.into_iter().chain(a.dependents);
+        for r in reached.filter(|r| !edited.contains(r.id.as_str())) {
+            match out.built_on.iter_mut().find(|v| v.id == r.id) {
+                Some(v) if v.nodes.contains(by) => {}
+                Some(v) => v.nodes.push(by.clone()),
+                None => out.built_on.push(Via {
+                    id: r.id,
+                    title: r.title,
+                    nodes: vec![by.clone()],
+                }),
+            }
         }
-        for r in a.constrained.iter().chain(&a.decided).filter(open) {
-            add(&mut out.bound, &by.id, &by.label, &r.id);
+    }
+    // rule -> unedited nodes it binds, in node order; any link can change this, not only the rule's own
+    let bound = |g: &Graph| {
+        let mut m: HashMap<String, Vec<String>> = HashMap::new();
+        for (n, by) in g.nodes.iter().zip(binding(g)) {
+            if !edited.contains(n.id.as_str()) {
+                for r in by.into_iter().filter(|&r| g.nodes[r].id != n.id) {
+                    let list = m.entry(g.nodes[r].id.clone()).or_default();
+                    list.push(n.id.clone());
+                }
+            }
+        }
+        m
+    };
+    let (was, now) = (bound(old), bound(new));
+    let gone = old.nodes.iter().filter(|n| new.index_of(&n.id).is_none());
+    for n in new.nodes.iter().chain(gone) {
+        let changed = out.changed.contains(&n.id) || out.removed.contains(&n.id);
+        let of = |m: &HashMap<String, Vec<String>>| m.get(&n.id).cloned().unwrap_or_default();
+        let (before, mut binds) = (of(&was), of(&now));
+        let mut released = before.clone();
+        released.retain(|x| !binds.contains(x));
+        if !changed {
+            binds.retain(|x| !before.contains(x));
+        }
+        if !(binds.is_empty() && released.is_empty()) {
+            out.rules.push(RuleChange {
+                id: n.id.clone(),
+                title: n.label.clone(),
+                changed,
+                binds,
+                released,
+            });
         }
     }
     out
@@ -936,6 +971,11 @@ mod tests {
         let seen = |v: &[Via]| -> Vec<(String, Vec<String>)> {
             v.iter().map(|x| (x.id.clone(), x.nodes.clone())).collect()
         };
+        let rules = |r: &Since| -> Vec<(String, bool, Vec<String>, Vec<String>)> {
+            let of =
+                |x: &RuleChange| (x.id.clone(), x.changed, x.binds.clone(), x.released.clone());
+            r.rules.iter().map(of).collect()
+        };
         let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
         // verification and title bind nobody else
         set(&mut nodes, "DOM-1", "title", json!("Domain"));
@@ -945,7 +985,7 @@ mod tests {
             (r.minor, r.changed),
             (s(&["B-3", "DOM-1"]), Vec::<String>::new())
         );
-        assert!(r.built_on.is_empty() && r.bound.is_empty());
+        assert!(r.built_on.is_empty() && r.rules.is_empty());
         // B-1 is edited itself, so only API-1 is left to look at; the policy binds all of F
         set(&mut nodes, "DOM-1", "statement", json!("changed"));
         set(&mut nodes, "B-1", "expectation", json!("changed"));
@@ -959,17 +999,47 @@ mod tests {
                 ("API-1".into(), s(&["DOM-1"]))
             ]
         );
-        assert_eq!(seen(&r.bound), [("POL-1".into(), s(&["F", "B-2"]))]);
+        assert_eq!(
+            rules(&r),
+            [("POL-1".into(), true, s(&["F", "B-2"]), s(&[]))]
+        );
         // a removed node reaches what built on it before
         nodes.retain(|n| n["id"] != "POL-1");
         let r = since(&old, &build(&nodes));
         assert_eq!(r.removed, ["POL-1"]);
-        assert_eq!(seen(&r.bound), [("POL-1".into(), s(&["F", "B-2"]))]);
-        // taking a rule off a node reaches that node
-        let mut free = unit().nodes.iter().map(|n| n.data.clone()).collect();
-        set(&mut free, "POL-1", "links", json!({"constrains": ["B-3"]}));
-        let r = since(&old, &build(&free));
-        assert_eq!(r.bound[0].nodes, ["F", "B-1", "B-2", "B-3"]);
+        assert_eq!(
+            rules(&r),
+            [("POL-1".into(), true, s(&[]), s(&["F", "B-2"]))]
+        );
+    }
+
+    #[test]
+    fn since_lists_only_the_nodes_whose_rules_differ_when_no_text_changed() {
+        let old = unit();
+        let edited = |id: &str, links: Value| {
+            let mut nodes: Vec<Value> = old.nodes.iter().map(|n| n.data.clone()).collect();
+            nodes.iter_mut().find(|n| n["id"] == id).unwrap()["links"] = links;
+            since(&old, &build(&nodes))
+        };
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let rule = |r: &Since| {
+            assert_eq!((r.rules.len(), r.rules[0].id.as_str()), (1, "POL-1"));
+            assert!(!r.rules[0].changed && r.changed.is_empty() && r.built_on.is_empty());
+            (r.rules[0].binds.clone(), r.rules[0].released.clone())
+        };
+        // a further target: the nodes it bound already are not listed again
+        let r = edited("POL-1", json!({"constrains": ["F", "B-4"]}));
+        assert_eq!(r.minor, ["POL-1"]);
+        assert_eq!(rule(&r), (s(&["B-4"]), s(&[])));
+        // a rule taken off most nodes
+        let r = edited("POL-1", json!({"constrains": ["B-3"]}));
+        assert_eq!(rule(&r), (s(&[]), s(&["F", "B-1", "B-2"])));
+        // a node that joins a group gets the rules of the group, though neither the rule nor the node was edited
+        let r = edited(
+            "F",
+            json!({"contains": ["B-1", "B-2", "B-3", "B-4", "POL-1"]}),
+        );
+        assert_eq!(rule(&r), (s(&["B-4"]), s(&[])));
     }
 
     #[test]

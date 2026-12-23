@@ -96,6 +96,10 @@ impl SpecDir {
             cache: ReadCache::default(),
         }
     }
+    /// The id that the index names as the graph's `root` node.
+    pub fn root_node(&self) -> Option<&str> {
+        self.index.get("root").and_then(Value::as_str)
+    }
     pub fn root(&self) -> &Path {
         &self.root
     }

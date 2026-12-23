@@ -67,6 +67,18 @@ Each effective constraint reports:
 
 Own strings come first, then constraining nodes ordered by (distance, node order in the graph).
 
+## Rules for the whole product
+
+A rule that holds everywhere constrains the feature that stands for the product, and every feature is somewhere below it:
+
+```text
+POL-A11Y --constrains--> APP --contains--> CHECKOUT, CATALOG, ... --contains--> their behaviors
+```
+
+One link is enough, and a feature added later is bound as soon as `APP` contains it. Linking the rule to each feature instead works only until somebody forgets one, and nothing would report that.
+
+`ursus init` makes the first feature the graph's `root`. In a graph without one, set `"root": "APP"` in `graph.json`. With a root, `ursus new` and [`ursus lint`](cli.md#lint) (`outside_root`) name the features and behaviors that it does not contain.
+
 ## Reading it in practice
 
 - To state a rule once for a whole subtree, create a node (policy, decision, design token) and `constrains` the grouping node that covers the subtree.
