@@ -15,6 +15,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
+use crate::vocab::forbidden_link;
 pub use crate::vocab::{FOUNDATION_DEPENDS_ALLOWED, IMPLEMENTS_ALLOWED, VERIFIED_BY_ALLOWED};
 
 /// One finding. `code` is stable (see `tests/golden/README.md`); `node` is the node the finding is about
@@ -328,22 +329,11 @@ pub fn check(graph: &Value, files: &dyn Files, strict: bool) -> Report {
                     Some(_) => {}
                 }
             }
-            if matches!(et, "implements" | "verified_by") {
-                let (allowed, code) = if et == "implements" {
-                    (&IMPLEMENTS_ALLOWED[..], "implements_invalid")
-                } else {
-                    (&VERIFIED_BY_ALLOWED[..], "verified_by_invalid")
-                };
-                if let Some(ft) = node.get("type").and_then(Value::as_str) {
-                    for t in list.iter().filter_map(Value::as_str) {
-                        if let Some(tt) = ty_of(t).filter(|tt| !allowed.contains(&(ft, *tt))) {
-                            out.err(
-                                code,
-                                from,
-                                Some(t),
-                                format!("{ft} {from} must not {et} {tt} {t}"),
-                            );
-                        }
+            if let Some(ft) = node.get("type").and_then(Value::as_str) {
+                for t in list.iter().filter_map(Value::as_str) {
+                    let bad = ty_of(t).and_then(|tt| forbidden_link((from, ft), et, (t, tt)));
+                    if let Some((code, message)) = bad {
+                        out.err(code, from, Some(t), message);
                     }
                 }
             }
@@ -357,28 +347,6 @@ pub fn check(graph: &Value, files: &dyn Files, strict: bool) -> Report {
             }
             if et == "depends_on" {
                 let targets: Vec<&str> = list.iter().filter_map(Value::as_str).collect();
-                let from_ty = node.get("type").and_then(Value::as_str);
-                for &t in &targets {
-                    match (from_ty, ty_of(t)) {
-                        (Some("layer"), Some("feature")) => out.err(
-                            "layer_depends_feature",
-                            from,
-                            Some(t),
-                            format!("layer {from} must not depend on feature {t}"),
-                        ),
-                        (Some("foundation"), Some(tt))
-                            if !FOUNDATION_DEPENDS_ALLOWED.contains(&tt) =>
-                        {
-                            out.err(
-                                "foundation_depends_invalid",
-                                from,
-                                Some(t),
-                                format!("foundation {from} must not depend on {tt} {t}"),
-                            )
-                        }
-                        _ => {}
-                    }
-                }
                 depends.push((from, targets));
             }
         }

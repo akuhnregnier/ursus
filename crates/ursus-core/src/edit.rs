@@ -66,14 +66,8 @@ impl Dir {
         let mut d = Dir {
             spec: SpecDir::empty(root.clone()),
         };
-        if let Some(index) = d.spec.index.as_object_mut() {
-            // the product: rules on it bind whatever it contains
-            index.shift_insert(
-                2,
-                "root".into(),
-                node.get("id").cloned().unwrap_or_default(),
-            );
-        }
+        // the product: rules on it bind whatever it contains
+        d.put_root(node.get("id").cloned().unwrap_or_default());
         if let Err(e) = d.new_node(node, None) {
             if !existed {
                 let _ = std::fs::remove_dir(&root); // only succeeds while it is empty
@@ -201,6 +195,7 @@ impl Dir {
                 .filter_map(Value::as_str)
             {
                 self.check_link(&id, edge, to)?;
+                self.check_link_types((&id, &ty), edge, to)?;
             }
         }
         node.shift_insert(0, "$schema".into(), json!(Kind::Node.id()));
@@ -265,10 +260,36 @@ impl Dir {
         Ok(())
     }
 
+    /// Whether the types of the two nodes allow the link, as [`crate::check`] sees it. Not asked for [`Dir::unlink`]:
+    /// a wrong link can always be taken back.
+    fn check_link_types(&self, from: (&str, &str), edge: &str, to: &str) -> Result<(), String> {
+        let node = self.read_node(to)?;
+        let Some(ty) = node.get("type").and_then(Value::as_str) else {
+            return Ok(());
+        };
+        let Some((_, why)) = vocab::forbidden_link(from, edge, (to, ty)) else {
+            return Ok(());
+        };
+        let pairs = vocab::EDGE_TYPES.iter().find(|e| e.name == edge);
+        let pairs = pairs.map_or(&[][..], |e| e.allowed);
+        let allowed: Vec<String> = pairs.iter().map(|(a, b)| format!("{a} -> {b}")).collect();
+        let mut msg = why;
+        if !allowed.is_empty() {
+            msg += &format!(" (allowed: {})", allowed.join(", "));
+        }
+        if edge == "implements" && ["decision", "policy", "design_token"].contains(&ty) {
+            msg += &format!("; a {ty} binds a node by `{to} constrains {}`, or through a group that contains it", from.0);
+        }
+        Err(msg)
+    }
+
     /// Add `from -edge-> to`. Returns false when the link already existed.
     pub fn link(&mut self, from: &str, edge: &str, to: &str) -> Result<bool, String> {
         self.check_link(from, edge, to)?;
         let mut node = self.read_node(from)?;
+        if let Some(ty) = node.get("type").and_then(Value::as_str) {
+            self.check_link_types((from, ty), edge, to)?;
+        }
         let obj = node.as_object_mut().ok_or("node file is not an object")?;
         let links = obj.entry("links").or_insert_with(|| json!({}));
         let list = links
@@ -332,6 +353,35 @@ impl Dir {
         self.spec.root_node() == Some(id)
     }
 
+    /// Make the feature `id` the graph's root. Returns false when it already was.
+    pub fn set_root(&mut self, id: &str) -> Result<bool, String> {
+        let node = self.read_node(id)?;
+        let ty = node.get("type").and_then(Value::as_str).unwrap_or("");
+        if ty != "feature" {
+            return Err(format!(
+                "{id} is a {ty}; the root is the feature that stands for the product"
+            ));
+        }
+        if self.is_root(id) {
+            return Ok(false);
+        }
+        self.put_root(json!(id));
+        self.save_index()?;
+        Ok(true)
+    }
+
+    /// `root` in the index, in front of the nodes when it is new.
+    fn put_root(&mut self, id: Value) {
+        if let Some(index) = self.spec.index.as_object_mut() {
+            if let Some(old) = index.get_mut("root") {
+                *old = id;
+                return;
+            }
+            let at = index.keys().position(|k| k == "nodes");
+            index.shift_insert(at.unwrap_or(index.len()), "root".into(), id);
+        }
+    }
+
     /// Delete a node: file, index entry and the `contains` links to it. Any other link to it is a statement of
     /// the linking node, so it refuses while there are some, unless `unlink` says to drop those (and pins on the
     /// node) too. Refuses for the graph's root and its last node. Nothing is written when it refuses.
@@ -340,7 +390,7 @@ impl Dir {
         let node = self.read_node(id)?;
         if self.is_root(id) {
             return Err(format!(
-                "{id} is the root of the graph; name another `root` in graph.json first"
+                "{id} is the root of the graph; name another one first: `ursus root ID`"
             ));
         }
         if self.entries().len() == 1 {
@@ -409,7 +459,7 @@ impl Dir {
         entry["id"] = json!(new);
         entry["path"] = json!(new_rel);
         if root {
-            self.spec.index["root"] = json!(new);
+            self.put_root(json!(new));
         }
         self.write_node(new, &node)?;
         let mut changed: Vec<String> = Vec::new();

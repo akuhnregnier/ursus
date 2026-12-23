@@ -559,7 +559,7 @@ fn remove_refuses_while_the_node_is_used_and_cleans_up() {
     assert_eq!(run(&["check", "--strict"]).0, Some(0));
     let (code, text) = run(&["remove", "SHOP", "--unlink"]);
     assert_eq!(code, Some(2));
-    assert!(text.contains("name another `root`"), "{text}");
+    assert!(text.contains("`ursus root ID`"), "{text}");
     let index = tmp.path().join("specgraph/graph.json");
     let mut g: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&index).unwrap()).unwrap();
@@ -791,6 +791,10 @@ fn new_takes_own_rules_and_links_and_writes_nothing_when_one_is_wrong() {
         ("needs:SHOP-01", "unknown edge type needs"),
         ("depends_on:A-2", "self links"),
         ("SHOP-01", "EDGE:TARGET"),
+        (
+            "implements:SHOP-01",
+            "behavior A-2 must not implements behavior SHOP-01",
+        ),
     ] {
         let (code, text) = new("A-2", &["--link", link]);
         assert_eq!(code, Some(2), "{link}");
@@ -900,4 +904,96 @@ fn unrelated_decisions_of_one_category_share_a_layer() {
         brief.contains("DEC-WEB") && brief.contains("DEC-DB"),
         "{brief}"
     );
+}
+
+#[test]
+fn links_that_check_rejects_are_refused_and_can_be_taken_back() {
+    let (tmp, run) = shop();
+    let policy = |id: &str| {
+        let a = ["new", "policy", id, "--title", "Quiet", "--statement"];
+        let b = [
+            "No sounds.",
+            "--severity",
+            "hard",
+            "--verification",
+            "run it",
+        ];
+        run(&[&a[..], &b, &["--link", "constrains:SHOP"]].concat())
+    };
+    assert_eq!(policy("POL-QUIET").0, Some(0));
+    let file = tmp.path().join("specgraph/nodes/behaviors/SHOP-01.json");
+    let before = std::fs::read_to_string(&file).unwrap();
+    let (code, text) = run(&["link", "SHOP-01", "implements", "POL-QUIET"]);
+    assert_eq!(code, Some(2), "{text}");
+    for part in [
+        "behavior SHOP-01 must not implements policy POL-QUIET",
+        "behavior -> domain",
+        "POL-QUIET constrains SHOP-01",
+    ] {
+        assert!(text.contains(part), "{part}: {text}");
+    }
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), before);
+    assert_eq!(
+        run(&["link", "SHOP-01", "verified_by", "POL-QUIET"]).0,
+        Some(0)
+    );
+    assert_eq!(run(&["check", "--strict"]).0, Some(0));
+    // written by hand: check names it, unlink takes it out
+    let mut n: serde_json::Value = serde_json::from_str(&before).unwrap();
+    n["links"]["implements"] = serde_json::json!(["POL-QUIET"]);
+    std::fs::write(&file, n.to_string()).unwrap();
+    let (code, text) = run(&["check"]);
+    assert_eq!(
+        (code, text.contains("implements_invalid")),
+        (Some(1), true),
+        "{text}"
+    );
+    assert_eq!(
+        run(&["unlink", "SHOP-01", "implements", "POL-QUIET"]).0,
+        Some(0)
+    );
+    assert_eq!(run(&["check", "--strict"]).0, Some(0));
+}
+
+#[test]
+fn root_names_the_product_of_a_graph_that_has_none() {
+    let (tmp, run) = shop();
+    let index = tmp.path().join("specgraph/graph.json");
+    let read = || -> serde_json::Value {
+        serde_json::from_str(&std::fs::read_to_string(&index).unwrap()).unwrap()
+    };
+    let mut without = read();
+    without.as_object_mut().unwrap().shift_remove("root");
+    std::fs::write(&index, without.to_string()).unwrap();
+    assert_eq!(run(&["fmt"]).0, Some(0));
+    // said, but no finding: a graph is valid without a root
+    let text = run(&["lint"]).1;
+    assert!(text.contains("root: none (`ursus root ID`"), "{text}");
+    assert!(!text.contains("[outside_root]"), "{text}");
+
+    let part = ["new", "feature", "OUT", "--title", "Outside"];
+    let more = ["--description", "Apart.", "--link", "depends_on:SHOP-01"];
+    assert_eq!(run(&[&part[..], &more].concat()).0, Some(0));
+    for (id, why) in [("NOPE", "no node NOPE"), ("SHOP-01", "is a behavior")] {
+        let (code, text) = run(&["root", id]);
+        assert_eq!((code, text.contains(why)), (Some(2), true), "{text}");
+        assert!(read().get("root").is_none());
+    }
+    let (code, text) = run(&["root", "SHOP"]);
+    assert_eq!(code, Some(0), "{text}");
+    assert!(text.contains("SHOP is now the root"), "{text}");
+    assert!(
+        text.contains("note: OUT: SHOP does not contain it"),
+        "{text}"
+    );
+    assert_eq!(read()["root"], "SHOP");
+    assert_eq!(run(&["fmt", "--check"]).0, Some(0));
+    assert_eq!(run(&["check", "--strict"]).0, Some(0));
+    assert!(run(&["lint"]).1.contains("root: SHOP\n"));
+    assert!(run(&["root", "SHOP"]).1.contains("already the root"));
+    // another one takes over, and only then can the first be removed
+    assert_eq!(run(&["remove", "SHOP", "--unlink"]).0, Some(2));
+    assert_eq!(run(&["root", "OUT"]).0, Some(0));
+    assert_eq!(read()["root"], "OUT");
+    assert_eq!(run(&["remove", "SHOP", "--unlink"]).0, Some(0));
 }

@@ -187,6 +187,33 @@ pub const VERIFIED_BY_ALLOWED: [(&str, &str); 5] = [
     ("policy", "decision"),
 ];
 
+/// Why a node of type `from.1` must not link to one of type `to.1`, as error code and message; ids are `.0`.
+/// The one home of the type rules of links: the checker reports them, the editor refuses them.
+pub fn forbidden_link(
+    from: (&str, &str),
+    edge: &str,
+    to: (&str, &str),
+) -> Option<(&'static str, String)> {
+    let pair = (from.1, to.1);
+    let code = match edge {
+        "implements" if !IMPLEMENTS_ALLOWED.contains(&pair) => "implements_invalid",
+        "verified_by" if !VERIFIED_BY_ALLOWED.contains(&pair) => "verified_by_invalid",
+        "depends_on" if pair == ("layer", "feature") => "layer_depends_feature",
+        "depends_on" if pair.0 == "foundation" && !FOUNDATION_DEPENDS_ALLOWED.contains(&pair.1) => {
+            "foundation_depends_invalid"
+        }
+        _ => return None,
+    };
+    let verb = match edge {
+        "depends_on" => "depend on",
+        e => e,
+    };
+    Some((
+        code,
+        format!("{} {} must not {verb} {} {}", from.1, from.0, to.1, to.0),
+    ))
+}
+
 /// Edge type names, in vocabulary order.
 pub fn edge_names() -> Vec<&'static str> {
     EDGE_TYPES.iter().map(|e| e.name).collect()

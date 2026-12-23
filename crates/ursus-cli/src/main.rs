@@ -168,6 +168,8 @@ enum Cmd {
         edge: String,
         to: String,
     },
+    /// Make a feature the graph's root: the product, so that a rule on it binds everything it contains. Names the features and behaviors it does not contain.
+    Root { id: String },
     /// Delete a node and its place in groups. Refuses while other nodes link to it.
     Remove {
         id: String,
@@ -189,7 +191,7 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
-    /// Minimalism/vetting heuristics: redundant depends_on, near-duplicates, stale pins, nodes outside the root feature; and unconnected islands.
+    /// Minimalism/vetting heuristics: redundant depends_on, near-duplicates, stale pins, nodes outside the root feature; then the root and unconnected islands.
     Lint {
         /// Exit 1 when there are findings.
         #[arg(long)]
@@ -230,6 +232,26 @@ fn show(g: &Graph, id: &str, as_json: bool) -> Result<(), String> {
 fn print_mentions(dir: &Path, id: &str) -> Result<(), String> {
     for (node, field) in query::mentions(&Graph::from_dir(dir)?, id) {
         println!("text still names {id}: {node} {field}");
+    }
+    Ok(())
+}
+
+/// A note for every node that the graph's root misses, or only for the node `only`.
+fn print_outside_root(dir: &Path, only: Option<&str>) -> Result<(), String> {
+    let spec = SpecDir::open(dir)?;
+    let Some(root) = spec.root_node() else {
+        return Ok(());
+    };
+    for f in lint::outside_root(&Graph::from_spec(&spec)?, root) {
+        if only.is_none_or(|id| id == f.node) {
+            let parent = if only.is_some() {
+                "`--parent`, or "
+            } else {
+                ""
+            };
+            let how = format!("{parent}`ursus link GROUP contains {}`", f.node);
+            eprintln!("note: {}: {} ({how})", f.node, f.message);
+        }
     }
     Ok(())
 }
@@ -685,14 +707,7 @@ fn run(cli: Cli) -> Result<u8, String> {
             let id = spec.id.clone();
             let rel = Dir::open(dir)?.new_node(spec.into_map()?, parent.as_deref())?;
             println!("created {rel}");
-            let spec = SpecDir::open(dir)?;
-            if let Some(root) = spec.root_node() {
-                let found = lint::outside_root(&Graph::from_spec(&spec)?, root);
-                for f in found.iter().filter(|f| f.node == id) {
-                    let how = format!("`--parent`, or `ursus link GROUP contains {id}`");
-                    eprintln!("note: {id}: {} ({how})", f.message);
-                }
-            }
+            print_outside_root(dir, Some(&id))?;
         }
         Cmd::Link { from, edge, to } => {
             let added = Dir::open(dir)?.link(&from, &edge, &to)?;
@@ -701,6 +716,11 @@ fn run(cli: Cli) -> Result<u8, String> {
         Cmd::Unlink { from, edge, to } => {
             let removed = Dir::open(dir)?.unlink(&from, &edge, &to)?;
             println!("{}", if removed { "unlinked" } else { "no such link" });
+        }
+        Cmd::Root { id } => {
+            let set = Dir::open(dir)?.set_root(&id)?;
+            println!("{id} is {} the root", if set { "now" } else { "already" });
+            print_outside_root(dir, None)?;
         }
         Cmd::Remove { id, unlink } => {
             let r = Dir::open(dir)?.remove(&id, unlink)?;
@@ -741,11 +761,18 @@ fn run(cli: Cli) -> Result<u8, String> {
         }
         Cmd::Stats { json } => stats(&Graph::from_dir(dir)?, json),
         Cmd::Lint { strict } => {
-            let (found, c) = lint::lint_spec(&SpecDir::open(dir)?)?;
+            let spec = SpecDir::open(dir)?;
+            let (found, c) = lint::lint_spec(&spec)?;
             for f in &found {
                 println!("[{}] {}: {}", f.code, f.node, f.message);
             }
             println!("{} finding(s)", found.len());
+            println!(
+                "root: {}",
+                spec.root_node().unwrap_or(
+                    "none (`ursus root ID` names the feature that stands for the product; a rule on it binds everything in it)"
+                )
+            );
             println!("components: {} (largest {} node(s))", c.count, c.largest);
             for island in &c.islands {
                 println!("island ({} node(s)): {}", island.len(), island.join(" "));

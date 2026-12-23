@@ -174,10 +174,18 @@ ursus unlink FROM EDGE TO [-g PATH]
 
 Edits `FROM`'s `links.EDGE`. `EDGE` is one of `contains`, `depends_on`, `constrains`, `implements`, `derived_from`, `verified_by`, `supersedes`.
 
-- Both nodes must exist, and self links are refused.
+- Both nodes must exist, and self links are refused. So are links between types that `check` rejects ([edge types](edge-types.md)): the message names the allowed pairs. `unlink` takes back any link.
 - Both commands are idempotent. Linking twice prints `already linked`; unlinking a missing link prints `no such link`.
 - `unlink` removes empty link lists and an empty `links` object.
 - The index `sha256` follows the change.
+
+### `root`
+
+```text
+ursus root ID [-g PATH]
+```
+
+Makes the feature `ID` the graph's `root`: the product itself, which [rules for the whole product](constraints.md#rules-for-the-whole-product) constrain. `ursus init` sets it for a new graph; this is for a graph without one, or to change it. A note names each feature or behavior that `ID` does not contain. Any other type of node is refused.
 
 ### `remove`
 
@@ -188,7 +196,7 @@ ursus remove ID [--unlink] [-g PATH]
 Deletes the node file, its index entry, its own links and the `contains` links to it.
 
 - While any other link points to the node, it refuses (exit `2`, nothing written) and lists those links: each is a statement of the linking node, which has to be changed first. `--unlink` drops them, and pins on the node, instead.
-- It refuses for the graph's `root` (name another one in `graph.json` first) and for the last node.
+- It refuses for the graph's `root` (name another one with [`root`](#root) first) and for the last node.
 - It prints the links that went, members that are in no group any more, and `text still names ID: NODE FIELD` for every text that mentions the id.
 
 When to remove and when to supersede: [workflow](workflow.md#remove-or-rename-a-node).
@@ -264,15 +272,16 @@ Advisory minimalism and vetting heuristics. Each finding is printed as `[code] n
 
 Orphans are not a lint finding: [`check`](#check) reports them as errors.
 
-After the findings, `lint` prints the weakly connected components (edge direction ignored; dangling links connect nothing):
+After the findings, `lint` prints the graph's root, or that it has none, and the weakly connected components (edge direction ignored; dangling links connect nothing):
 
 ```text
+root: APP
 components: 3 (largest 180 node(s))
 island (2 node(s)): ZED ZED-01
 island (1 node(s)): LONE
 ```
 
-`components: N (largest M node(s))` gives the count and the size of the largest component. Every other component is listed as an `island`, biggest first, with its node ids in graph order. Informational only: a graph with several components is not an error, but islands are worth a look.
+`components: N (largest M node(s))` gives the count and the size of the largest component. Every other component is listed as an `island`, biggest first, with its node ids in graph order. Both are informational only: a graph without a root or with several components is not an error, but set a [root](#root) when there are rules for the whole product, and islands are worth a look.
 
 ## Decisions
 

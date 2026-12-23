@@ -77,7 +77,7 @@ POL-A11Y --constrains--> APP --contains--> CHECKOUT, CATALOG, ... --contains--> 
 
 One link is enough, and a feature added later is bound as soon as `APP` contains it. Linking the rule to each feature instead works only until somebody forgets one, and nothing would report that.
 
-`ursus init` makes the first feature the graph's `root`. In a graph without one, set `"root": "APP"` in `graph.json`. With a root, `ursus new` and [`ursus lint`](cli.md#lint) (`outside_root`) name the features and behaviors that it does not contain.
+`ursus init` makes the first feature the graph's `root`. In a graph without one, `ursus root APP` sets it. With a root, `ursus new` and [`ursus lint`](cli.md#lint) (`outside_root`) name the features and behaviors that it does not contain.
 
 ## Reading it in practice
 
