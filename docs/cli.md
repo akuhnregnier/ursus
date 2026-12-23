@@ -63,9 +63,9 @@ Error codes: `duplicate_id`, `invalid_ref`, `missing_path`, `root_missing`, `mis
 ursus show ID [--json] [-g PATH]
 ```
 
-Prints the node as JSON (with `$schema` stripped), then `links out` and `linked from`, each as an edge, id and title. Dangling targets are listed. Unknown ids exit `2`.
+Prints what the node says (title, text, `constraints`), then `links out` and `linked from`, each as an edge, id and title. Dangling targets are listed. Unknown ids exit `2`.
 
-- `--json`: Prints `{node, links_out, links_in}` instead.
+- `--json`: Prints `{node, links_out, links_in}` instead, the node with all its fields: also `verification`, `metadata` (rationale) and `pins`.
 
 ### `search`
 
@@ -79,26 +79,31 @@ Nodes that contain every `TERM`, as a case-insensitive substring of id, title, d
 
 ```text
 ursus context ID... [--subtree] [--basis] [--json] [-g PATH]
-ursus context ID... --outline [--json] [-g PATH]
+ursus context ID... --checks [--subtree] [--json] [-g PATH]
+ursus context [ID...] --outline [--json] [-g PATH]
 ```
 
-Everything an agent needs to implement one or more nodes, each node's text exactly once:
+Everything an agent needs to implement or judge one or more nodes, each node's text exactly once:
 
-- with several nodes, first the `Shared rules` that bind all of them; in the nodes they are then only `the shared ones`;
-- the requested nodes in full, each followed by the ids that matter to it: `Rules` (nodes that constrain it, with origin `direct`, `inherited`, `layer`, `direct+layer`, or `layer-decision` for a decision that arrives through a layer), `Implements`, `Depends on`, `Within` and `Contains`;
-- the referenced nodes. Rules and `implements` targets come in full, with `constraints`, `verification` and rationale; `depends_on` targets without `verification` and `metadata`;
-- the groups around the nodes with their description, and which other members they have that are not part of this brief;
-- nodes that the text names but that are not included.
+- **the requested nodes**: title, text and `constraints`, and the ids they implement, build on and contain. With several nodes also `Rules`, where `the shared ones` stands for those that bind all of them;
+- **Binding**: every rule that binds them (constraining nodes, direct, inherited or through a layer, and decisions that arrive through a layer), the contracts and domains they implement, transitively, and the rules on those: a node cannot fulfil a contract and break a rule on it;
+- **Built on**: their direct `depends_on` targets with the contracts these fulfil, and what the implemented contracts themselves depend on, such as a data model;
+- the **groups** around the nodes with their description, and what else is in them: other work;
+- **Named or linked above but not included**: ids and titles of everything one step further (nodes that the text names, dependencies of dependencies or of rules, `verified_by` and `derived_from` targets). `ursus show ID` prints one.
+
+Left out are fields that say nothing about what to build: `verification`, `metadata`, `pins` and the links as such. `ursus show ID --json` has them.
+
+`--checks` prints what to run once the work is done, each check once: the `verification` of the requested nodes with what it must prove (`asserts`), and that of every rule and contract that binds them.
 
 `--subtree` takes each ID with everything it contains, for example a whole feature.
 
-`--basis` also prints everything the nodes transitively depend on in full, with its own rules, contracts and verification, under the heading `Basis`. The graph does not record what the code already has, so use it when some of that may be missing, for example when only some features of a new product are built.
+`--basis` also prints everything the nodes transitively depend on in full, with its own rules and contracts, under the heading `Basis`. The graph does not record what the code already has, so use it when some of that may be missing, for example when only some features of a new product are built.
 
-`--outline` is for finding your way in a feature or a whole product, whose full text is too long to read. It prints each ID with everything it contains as an indented list of ids, types and titles, and below it every rule that binds something there: its statement and `constraints`, and what it binds. The other text and all verification are left out, so read the nodes you work on with a plain `context` afterwards.
+`--outline` is for finding your way in a feature or a whole product. It prints each ID with everything it contains as an indented list of ids, types and titles, and below it every rule that binds something there, with its text and what it binds. Without an ID it starts at the graph's `root`, or, if there is none, at every node that is in no group. Read the nodes you work on with a plain `context` afterwards.
 
 A node that another one replaces carries `(superseded by ID)`. A replaced rule appears only where its successor does not reach (see [constraints](constraints.md#superseded-guidance-is-dropped)); the successor is then printed too.
 
-With `--json` it returns `nodes` (each with `node`, `basis`, `rules`, `implements`, `depends_on`, `within`, `contains`), `shared`, `referenced`, `groups`, `mentioned` and `superseded`; `rules` lists the shared ones too, and each with its `path`. With `--outline` it returns `nodes` (with `depth`) and `rules` (with `binds`).
+With `--json` it returns `nodes` (each with its text, `basis`, `rules`, `implements`, `depends_on`, `within`, `contains`), `shared`, `binding`, `relied`, `groups` and `named`. Each entry of `rules` has an `origin` (`direct`, `inherited`, `layer`, `direct+layer`, `layer-decision`, or `contract` for a rule on something the node implements) and the `path` it took. With `--outline` it returns `nodes` (with `depth`) and `rules` (with `binds`), with `--checks` a list of `run`, `nodes` and `asserts`.
 
 ### `affected`
 
@@ -107,7 +112,7 @@ ursus affected ID... [--json] [-g PATH]
 ursus affected --since REV [--json] [-g PATH]
 ```
 
-What to revisit after a change to the nodes `ID...`; the reverse of `context`. Prints one `GROUP<TAB>ID<TAB>hops<TAB>title` line per node, nearest first within each group, or `nothing reached`:
+What to revisit after a change to the nodes `ID...`; the reverse of `context`, except that a rule on a contract lists the contract and not each of its implementers. Prints one `GROUP<TAB>ID<TAB>hops<TAB>title` line per node, nearest first within each group, or `nothing reached`:
 
 - `constrained`: nodes on which `ID` is an effective constraint (through `constrains`, inherited down `contains`, or a layer), with the constraint distance;
 - `decided`: nodes that receive `ID` as a decision propagated through layers;

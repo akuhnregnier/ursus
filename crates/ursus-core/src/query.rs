@@ -283,17 +283,55 @@ fn reached(g: &Graph, v: impl IntoIterator<Item = (usize, usize)>) -> Vec<Reache
 pub struct Rule {
     pub id: String,
     /// `direct`, `inherited`, `layer` or `direct+layer` as in [`ConstraintView`]; `layer-decision` for a
-    /// decision that arrives through a layer without constraining anything.
+    /// decision that arrives through a layer without constraining anything, `contract` for a rule on something
+    /// that the subject implements.
     pub origin: &'static str,
     /// Node ids from the rule to the subject (empty for a `layer-decision`).
     pub path: Vec<String>,
     pub via_layers: Vec<String>,
 }
 
-/// One requested node of a [`Brief`]: the node itself and which other nodes matter to it, by id.
+/// What a node says, without what only tools or its authors need (links, verification, rationale, pins).
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct Text {
+    pub id: String,
+    #[serde(rename = "type")]
+    pub ty: String,
+    pub title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub severity: Option<String>,
+    /// Its `expectation`, `statement` or `description`.
+    pub text: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub constraints: Vec<String>,
+    /// Ids of the nodes that replace it.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub superseded_by: Vec<String>,
+}
+
+/// The [`Text`] of node `i`. Panics if the index is out of range.
+pub fn text(g: &Graph, i: usize) -> Text {
+    let n = &g.nodes[i];
+    let field = |k: &str| n.data.get(k).and_then(Value::as_str).map(str::to_owned);
+    let main = ["expectation", "statement", "description"];
+    let own = n.data.get("constraints").and_then(Value::as_array);
+    let own = own.into_iter().flatten().filter_map(Value::as_str);
+    Text {
+        id: n.id.clone(),
+        ty: n.ty.clone(),
+        title: n.label.clone(),
+        severity: field("severity"),
+        text: main.iter().find_map(|k| field(k)).unwrap_or_default(),
+        constraints: own.map(str::to_owned).collect(),
+        superseded_by: superseded_by(g, i),
+    }
+}
+
+/// One requested node of a [`Brief`] and which other nodes matter to it, by id.
 #[derive(Clone, Debug, Serialize)]
 pub struct Context {
-    pub node: Value,
+    #[serde(flatten)]
+    pub node: Text,
     /// Not asked for, but something asked for depends on it (see [`context`]).
     pub basis: bool,
     pub rules: Vec<Rule>,
@@ -307,20 +345,11 @@ pub struct Context {
     pub contains: Vec<Reached>,
 }
 
-/// A rule that binds every node of a [`Brief`] (except itself, if it is one of them).
-#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
-pub struct Shared {
-    pub id: String,
-    pub title: String,
-    /// As in [`Rule`]; `None` when it reaches some nodes directly and others through a group.
-    pub origin: Option<&'static str>,
-    pub via_layers: Vec<String>,
-}
-
 /// A group around the requested nodes.
 #[derive(Clone, Debug, Serialize)]
 pub struct Group {
-    pub node: Value,
+    #[serde(flatten)]
+    pub node: Text,
     /// Direct members of a requested node's parent that are not in the brief: they exist, but are other work.
     pub others: Vec<Reached>,
 }
@@ -329,31 +358,83 @@ pub struct Group {
 #[derive(Clone, Debug, Serialize)]
 pub struct Brief {
     pub nodes: Vec<Context>,
-    /// Rules that bind all of several `nodes`; they are in the `rules` of each node as well.
-    pub shared: Vec<Shared>,
-    /// Rules and `implements` targets in full, `depends_on` targets without `verification` and `metadata`
-    /// (relied on, not to be built or verified here).
-    pub referenced: Vec<Value>,
+    /// Rules that bind all of several `nodes` (except a rule itself); each node's `rules` has them as well.
+    pub shared: Vec<String>,
+    /// What the nodes must satisfy: rules, `implements` targets, and what these implement.
+    pub binding: Vec<Text>,
+    /// What the nodes build on: direct `depends_on` targets with the contracts they fulfil, and direct
+    /// `depends_on` targets of the contracts in `binding` that a node implements.
+    pub relied: Vec<Text>,
     pub groups: Vec<Group>,
-    /// Nodes named in the text above whose own text is not included.
-    pub mentioned: Vec<Reached>,
-    /// Nodes in full above that another node replaces, with the ids of those that `supersedes` them.
-    pub superseded: BTreeMap<String, Vec<String>>,
+    /// Nodes that the text above names or that are linked a step further, whose own text is not included.
+    pub named: Vec<Reached>,
 }
 
-/// A rule in an [`Outline`], with its normative text only.
+/// One entry of [`checks`].
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct Check {
+    /// The command, or the check as compact JSON when it is more than a command.
+    pub run: String,
+    /// Nodes whose `verification` has it.
+    pub nodes: Vec<String>,
+    /// What it must prove for the requested nodes.
+    pub asserts: Vec<String>,
+}
+
+/// What proves the nodes `asked`: their own `verification`, then that of what binds them, each check once.
+/// Panics if an index is out of range.
+pub fn checks(g: &Graph, asked: &[usize]) -> Vec<Check> {
+    let binding = context(g, asked, false).binding;
+    let binding = binding.iter().filter_map(|b| g.index_of(&b.id));
+    let mut out: Vec<Check> = vec![];
+    for i in asked.iter().copied().chain(binding) {
+        let entries = g.nodes[i].data.get("verification");
+        for entry in entries.and_then(Value::as_array).into_iter().flatten() {
+            let mut rest = entry.clone();
+            let mut asserts = vec![];
+            if let Some(o) = rest.as_object_mut() {
+                asserts = o
+                    .shift_remove("asserts")
+                    .and_then(|a| a.as_array().cloned())
+                    .unwrap_or_default();
+                if o.get("kind") == Some(&Value::from("command")) {
+                    o.shift_remove("kind");
+                }
+            }
+            let run = match &rest {
+                Value::String(s) => s.clone(),
+                Value::Object(o) if o.len() == 1 && o.contains_key("command") => {
+                    o["command"].as_str().unwrap_or_default().to_owned()
+                }
+                other => other.to_string(),
+            };
+            let k = out.iter().position(|c| c.run == run).unwrap_or_else(|| {
+                out.push(Check {
+                    run,
+                    nodes: vec![],
+                    asserts: vec![],
+                });
+                out.len() - 1
+            });
+            if !out[k].nodes.contains(&g.nodes[i].id) {
+                out[k].nodes.push(g.nodes[i].id.clone());
+            }
+            if asked.contains(&i) {
+                let new = asserts.iter().filter_map(Value::as_str).map(str::to_owned);
+                out[k].asserts.extend(new);
+            }
+        }
+    }
+    out
+}
+
+/// A rule in an [`Outline`].
 #[derive(Clone, Debug, Serialize)]
 pub struct OutlineRule {
-    pub id: String,
-    #[serde(rename = "type")]
-    pub ty: String,
-    pub title: String,
-    pub severity: Option<String>,
-    pub text: String,
-    pub constraints: Vec<String>,
+    #[serde(flatten)]
+    pub rule: Text,
     /// The nodes of the outline that it binds, in their order there.
     pub binds: Vec<String>,
-    pub superseded_by: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -375,6 +456,20 @@ pub struct Outline {
     pub rules: Vec<OutlineRule>,
 }
 
+/// Where an outline of the whole graph starts: at `root`, else at every node that no group contains.
+pub fn tops(g: &Graph, root: Option<&str>) -> Vec<usize> {
+    if let Some(r) = root.and_then(|r| g.index_of(r)) {
+        return vec![r];
+    }
+    let held: Vec<usize> = g
+        .edges
+        .iter()
+        .filter(|e| e.ty == "contains")
+        .map(|e| e.to)
+        .collect();
+    (0..g.nodes.len()).filter(|i| !held.contains(i)).collect()
+}
+
 /// The outline of the nodes `asked` and everything they contain. Panics if an index is out of range.
 pub fn outline(g: &Graph, asked: &[usize]) -> Outline {
     let mut order: Vec<(usize, usize)> = vec![];
@@ -391,31 +486,14 @@ pub fn outline(g: &Graph, asked: &[usize]) -> Outline {
     let mut rules: Vec<OutlineRule> = vec![];
     for &(i, _) in &order {
         for r in rules_of(g, i) {
-            if let Some(known) = rules.iter_mut().find(|x| x.id == r.id) {
-                known.binds.push(g.nodes[i].id.clone());
-                continue;
+            let id = g.nodes[i].id.clone();
+            match rules.iter_mut().find(|x| x.rule.id == r.id) {
+                Some(known) => known.binds.push(id),
+                None => rules.push(OutlineRule {
+                    rule: text(g, g.index_of(&r.id).expect("id taken from the graph")),
+                    binds: vec![id],
+                }),
             }
-            let j = g.index_of(&r.id).expect("id taken from the graph");
-            let d = &g.nodes[j].data;
-            let text = |k: &str| d.get(k).and_then(Value::as_str).map(str::to_owned);
-            let own = d.get("constraints").and_then(Value::as_array);
-            rules.push(OutlineRule {
-                ty: g.nodes[j].ty.clone(),
-                title: text("title").unwrap_or_default(),
-                severity: text("severity"),
-                text: ["statement", "expectation", "description"]
-                    .iter()
-                    .find_map(|k| text(k))
-                    .unwrap_or_default(),
-                constraints: own
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|c| c.as_str().map(str::to_owned))
-                    .collect(),
-                binds: vec![g.nodes[i].id.clone()],
-                superseded_by: superseded_by(g, j),
-                id: r.id,
-            });
         }
     }
     let node = |&(i, depth): &(usize, usize)| OutlineNode {
@@ -458,34 +536,38 @@ fn rules_of(g: &Graph, i: usize) -> Vec<Rule> {
     rules
 }
 
-/// The rules that bind each of `nodes`, when there are several. One that takes different layers to them is left
-/// out, since no one line could say how it gets there.
-fn shared_rules(g: &Graph, nodes: &[Context]) -> Vec<Shared> {
-    let mut out: Vec<Shared> = vec![];
-    if nodes.len() < 2 {
-        return out;
-    }
-    for r in nodes.iter().flat_map(|c| &c.rules) {
-        if out.iter().any(|s| s.id == r.id) {
-            continue;
+/// [`rules_of`] node `i` and, with origin `contract`, of the `contracts` it implements: it cannot fulfil a
+/// contract and break a rule on it.
+fn rules_with_contracts(g: &Graph, i: usize, contracts: &[(usize, usize)]) -> Vec<Rule> {
+    let mut rules = rules_of(g, i);
+    for &(c, _) in contracts {
+        for mut r in rules_of(g, c) {
+            let j = g.index_of(&r.id).expect("id taken from the graph");
+            let replaced = superseded_by(g, j)
+                .iter()
+                .any(|s| rules.iter().any(|x| x.id == *s));
+            let known =
+                j == i || contracts.iter().any(|x| x.0 == j) || rules.iter().any(|x| x.id == r.id);
+            if !known && !replaced {
+                r.origin = "contract";
+                r.path.push(g.nodes[i].id.clone());
+                rules.push(r);
+            }
         }
-        let subjects = nodes.iter().filter(|c| c.node["id"] != r.id.as_str());
-        let on_each: Option<Vec<&Rule>> = subjects
-            .map(|c| c.rules.iter().find(|x| x.id == r.id))
-            .collect();
-        let Some(on_each) = on_each.filter(|v| v.iter().all(|x| x.via_layers == r.via_layers))
-        else {
-            continue;
-        };
-        let same = on_each.iter().all(|x| x.origin == r.origin);
-        out.push(Shared {
-            id: r.id.clone(),
-            title: g
-                .index_of(&r.id)
-                .map_or(String::new(), |j| g.nodes[j].label.clone()),
-            origin: same.then_some(r.origin),
-            via_layers: r.via_layers.clone(),
-        });
+    }
+    rules
+}
+
+/// The rules that bind each of `nodes`, when there are several.
+fn shared_rules(nodes: &[Context]) -> Vec<String> {
+    let mut out: Vec<String> = vec![];
+    for r in nodes.iter().flat_map(|c| &c.rules) {
+        let on_each = nodes
+            .iter()
+            .all(|c| c.node.id == r.id || c.rules.iter().any(|x| x.id == r.id));
+        if nodes.len() > 1 && on_each && !out.contains(&r.id) {
+            out.push(r.id.clone());
+        }
     }
     out
 }
@@ -536,37 +618,61 @@ pub fn context(g: &Graph, asked: &[usize], basis: bool) -> Brief {
     let wanted = wanted.as_slice();
     let nodes: Vec<Context> = wanted
         .iter()
-        .map(|&i| Context {
-            node: g.nodes[i].data.clone(),
-            basis: !asked.contains(&i),
-            rules: rules_of(g, i),
-            implements: reached(g, follow(i, "implements", Direction::Out)),
-            depends_on: reached(g, follow(i, "depends_on", Direction::Out)),
-            within: reached(g, follow(i, "contains", Direction::In)),
-            contains: reached(g, members(i)),
+        .map(|&i| {
+            let contracts = follow(i, "implements", Direction::Out);
+            Context {
+                node: text(g, i),
+                basis: !asked.contains(&i),
+                rules: rules_with_contracts(g, i, &contracts),
+                implements: reached(g, contracts),
+                depends_on: reached(g, follow(i, "depends_on", Direction::Out)),
+                within: reached(g, follow(i, "contains", Direction::In)),
+                contains: reached(g, members(i)),
+            }
         })
         .collect();
 
-    let push = |v: &mut Vec<usize>, id: &str| {
-        let j = at(id);
+    let push = |v: &mut Vec<usize>, j: usize| {
         if !wanted.contains(&j) && !v.contains(&j) {
             v.push(j);
         }
     };
+    let next = |i: usize, edge: &str| -> Vec<usize> {
+        let found = reachable(g, i, &[edge.to_owned()], Direction::Out, Some(1));
+        found.into_iter().map(|x| x.0).collect()
+    };
     let (mut binding, mut relied, mut around) = (vec![], vec![], vec![]);
     for c in &nodes {
-        c.rules.iter().for_each(|r| push(&mut binding, &r.id));
-        c.implements.iter().for_each(|r| push(&mut binding, &r.id));
-        c.depends_on.iter().for_each(|r| push(&mut relied, &r.id));
-        c.within.iter().for_each(|r| push(&mut around, &r.id));
+        c.rules.iter().for_each(|r| push(&mut binding, at(&r.id)));
+        for r in &c.implements {
+            push(&mut binding, at(&r.id));
+        }
+        c.within.iter().for_each(|r| push(&mut around, at(&r.id)));
     }
-    // a replaced rule whose successor does not reach the node itself: the successor's text has to come along
     let mut k = 0;
     while k < binding.len() {
+        // a rule that is itself a contract, with what that means; and a replaced rule whose successor does not
+        // reach the node itself, with the successor
+        for j in next(binding[k], "implements") {
+            push(&mut binding, j);
+        }
         for id in superseded_by(g, binding[k]) {
-            push(&mut binding, &id);
+            push(&mut binding, at(&id));
         }
         k += 1;
+    }
+    for c in &nodes {
+        for r in c.depends_on.iter().filter(|r| r.hops == 1) {
+            push(&mut relied, at(&r.id));
+            for (j, _) in follow(at(&r.id), "implements", Direction::Out) {
+                push(&mut relied, j);
+            }
+        }
+        for r in &c.implements {
+            for j in next(at(&r.id), "depends_on") {
+                push(&mut relied, j);
+            }
+        }
     }
     relied.retain(|j| !binding.contains(j));
     around.retain(|j| !binding.contains(j) && !relied.contains(j));
@@ -585,51 +691,62 @@ pub fn context(g: &Graph, asked: &[usize], basis: bool) -> Brief {
                 parents.contains(&g.nodes[j].id.as_str()) && !seen.iter().any(|v| v.contains(k))
             });
             Group {
-                node: g.nodes[j].data.clone(),
+                node: text(g, j),
                 others: reached(g, others),
             }
         })
         .collect();
-    let referenced: Vec<Value> = binding
-        .iter()
-        .map(|&j| g.nodes[j].data.clone())
-        .chain(relied.iter().map(|&j| {
-            let mut d = g.nodes[j].data.clone();
-            if let Some(o) = d.as_object_mut() {
-                o.shift_remove("verification");
-                o.shift_remove("metadata");
-            }
-            d
-        }))
-        .collect();
 
-    let mut known: Vec<usize> = [wanted, &binding, &relied, &around].concat();
-    let superseded = known
-        .iter()
-        .map(|&j| (g.nodes[j].id.clone(), superseded_by(g, j)))
-        .filter(|(_, by)| !by.is_empty())
-        .collect();
-    let mut mentioned = vec![];
-    let printed = nodes.iter().map(|c| &c.node);
-    for n in printed
-        .chain(&referenced)
-        .chain(groups.iter().map(|x| &x.node))
-    {
-        for j in named_nodes(g, n) {
-            if !known.contains(&j) {
-                known.push(j);
-                mentioned.push((j, 0));
-            }
+    // everything one step further that is not above is at least named
+    let printed: Vec<usize> = [wanted, &binding, &relied, &around].concat();
+    let mut named: Vec<(usize, usize)> = vec![];
+    let mut name = |j: usize| {
+        if !printed.contains(&j) && !named.iter().any(|x| x.0 == j) {
+            named.push((j, 0));
         }
+    };
+    for &i in &printed {
+        named_nodes(g, &printed_fields(&g.nodes[i].data))
+            .into_iter()
+            .for_each(&mut name);
     }
+    for c in &nodes {
+        c.depends_on.iter().for_each(|r| name(at(&r.id)));
+    }
+    for &i in wanted {
+        let further = ["verified_by", "derived_from"];
+        further.iter().flat_map(|e| next(i, e)).for_each(&mut name);
+    }
+    for &i in binding.iter().chain(&relied) {
+        next(i, "depends_on").into_iter().for_each(&mut name);
+    }
+    let texts = |v: &[usize]| v.iter().map(|&j| text(g, j)).collect();
     Brief {
-        shared: shared_rules(g, &nodes),
+        shared: shared_rules(&nodes),
         nodes,
-        referenced,
+        binding: texts(&binding),
+        relied: texts(&relied),
         groups,
-        mentioned: reached(g, mentioned),
-        superseded,
+        named: reached(g, named),
     }
+}
+
+/// A node without the fields that [`Text`] leaves out, so that an id only named there counts as not named.
+fn printed_fields(node: &Value) -> Value {
+    let mut n = node.clone();
+    if let Some(o) = n.as_object_mut() {
+        o.retain(|k, _| {
+            let shown = [
+                "title",
+                "expectation",
+                "statement",
+                "description",
+                "constraints",
+            ];
+            k == "id" || shown.contains(&k.as_str())
+        });
+    }
+    n
 }
 
 /// Calls `f` with each id-like word (letters, digits and `-`) in the text fields of `node`, and the field.
@@ -916,8 +1033,8 @@ mod tests {
     fn names(v: &[Reached]) -> Vec<&str> {
         v.iter().map(|r| r.id.as_str()).collect()
     }
-    fn ids(v: &[Value]) -> Vec<&str> {
-        v.iter().map(|n| n["id"].as_str().unwrap()).collect()
+    fn ids(v: &[Text]) -> Vec<&str> {
+        v.iter().map(|n| n.id.as_str()).collect()
     }
 
     #[test]
@@ -941,15 +1058,13 @@ mod tests {
         );
         assert_eq!(names(&c.nodes[0].implements), ["API-1", "DOM-1"]);
         assert_eq!(names(&c.nodes[0].depends_on), ["B-3"]);
-        assert_eq!(ids(&c.referenced), ["POL-1", "API-1", "DOM-1", "B-3"]);
-        // a rule comes with its constraints[] and verification, a dependency without verification
-        assert_eq!(c.referenced[0]["constraints"], json!(["really"]));
-        assert_eq!(c.referenced[0]["verification"], json!(["run pol"]));
-        assert_eq!(c.referenced[3]["constraints"], json!(["rely on me"]));
-        assert!(c.referenced[3].get("verification").is_none());
-        assert_eq!(c.groups[0].node["description"], "scope note");
+        assert_eq!(ids(&c.binding), ["POL-1", "API-1", "DOM-1"]);
+        assert_eq!(ids(&c.relied), ["B-3"]);
+        assert_eq!(c.binding[0].constraints, ["really"]);
+        assert_eq!(c.relied[0].constraints, ["rely on me"]);
+        assert_eq!(c.groups[0].node.text, "scope note");
         assert_eq!(names(&c.groups[0].others), ["B-2"]);
-        assert_eq!(names(&c.mentioned), ["DOM-FAR"]);
+        assert_eq!(names(&c.named), ["DOM-FAR"]);
     }
 
     #[test]
@@ -957,10 +1072,10 @@ mod tests {
         let g = unit();
         let c = context(&g, &at(&g, &["B-1", "B-2", "B-3"]), false);
         assert_eq!(c.nodes.len(), 3);
-        assert_eq!(ids(&c.referenced), ["POL-1", "API-1", "DOM-1"]);
         assert!(c.groups[0].others.is_empty());
-        // POL-1 binds and is a dependency of B-2: once, as a rule with its verification
-        assert!(c.referenced[0].get("verification").is_some());
+        // POL-1 binds and is a dependency of B-2: once, as a rule
+        assert_eq!(ids(&c.binding), ["POL-1", "API-1", "DOM-1"]);
+        assert!(c.relied.is_empty());
         // the policy sits in the feature it constrains: it is no rule for itself
         assert!(context(&g, &at(&g, &["POL-1"]), false).nodes[0]
             .rules
@@ -973,7 +1088,7 @@ mod tests {
         nodes[1]["expectation"] = json!("after B-2, see DOM-FAR");
         let g = build(&nodes);
         let c = context(&g, &at(&g, &["B-1"]), false);
-        assert_eq!(names(&c.mentioned), ["B-2", "DOM-FAR"]);
+        assert_eq!(names(&c.named), ["B-2", "DOM-FAR"]);
         assert_eq!(names(&c.groups[0].others), ["B-2"]);
     }
 
@@ -986,19 +1101,18 @@ mod tests {
             json!({"id": "DOM-1", "type": "domain", "title": "Dom", "statement": "dom"}),
         ]);
         let c = context(&g, &at(&g, &["B-1"]), true);
-        let got: Vec<_> = c.nodes.iter().map(|n| (&n.node["id"], n.basis)).collect();
-        assert_eq!(
-            got,
-            [
-                (&json!("B-1"), false),
-                (&json!("B-2"), true),
-                (&json!("B-3"), true)
-            ]
-        );
-        assert!(c.nodes[1].node.get("verification").is_some());
-        assert_eq!(ids(&c.referenced), ["DOM-1"]);
+        let got: Vec<_> = c
+            .nodes
+            .iter()
+            .map(|n| (n.node.id.as_str(), n.basis))
+            .collect();
+        assert_eq!(got, [("B-1", false), ("B-2", true), ("B-3", true)]);
+        assert_eq!(ids(&c.binding), ["DOM-1"]);
+        // without it: the direct dependency with the contract it fulfils, and the farther one by name
         let short = context(&g, &at(&g, &["B-1"]), false);
-        assert_eq!(ids(&short.referenced), ["B-2", "B-3"]);
+        assert!(short.binding.is_empty());
+        assert_eq!(ids(&short.relied), ["B-2", "DOM-1"]);
+        assert_eq!(names(&short.named), ["B-3"]);
     }
 
     #[test]
@@ -1014,12 +1128,12 @@ mod tests {
         };
         let g = nodes(json!({"constrains": ["F"], "supersedes": ["DEC-1"]}));
         let c = context(&g, &at(&g, &["B-1"]), false);
-        assert_eq!(ids(&c.referenced), ["DEC-2"]);
+        assert_eq!(ids(&c.binding), ["DEC-2"]);
         // the successor binds only B-2: the old rule still reaches B-1, marked, with the successor's text
         let g = nodes(json!({"constrains": ["B-2"], "supersedes": ["DEC-1"]}));
         let c = context(&g, &at(&g, &["B-1"]), false);
-        assert_eq!(ids(&c.referenced), ["DEC-1", "DEC-2"]);
-        assert_eq!(c.superseded["DEC-1"], ["DEC-2"]);
+        assert_eq!(ids(&c.binding), ["DEC-1", "DEC-2"]);
+        assert_eq!(c.binding[0].superseded_by, ["DEC-2"]);
     }
 
     #[test]
@@ -1058,33 +1172,108 @@ mod tests {
     #[test]
     fn context_names_the_rules_that_bind_every_node() {
         let g = product();
-        let shared = |ids: &[&str], subtree| {
-            let b = context(&g, &select(&g, &at(&g, ids), subtree), false);
-            b.shared
-                .into_iter()
-                .map(|s| (s.id, s.origin))
-                .collect::<Vec<_>>()
-        };
-        // P-1 is itself in the subtree and doesn't bind itself; it reaches APP directly, the others through it
-        assert_eq!(shared(&["APP"], true), [("P-1".to_string(), None)]);
-        assert_eq!(
-            shared(&["B-1", "B-2"], false),
-            [
-                ("P-1".to_string(), Some("inherited")),
-                ("P-2".to_string(), Some("inherited"))
-            ]
-        );
-        // P-L reaches both, but through different layers; that stays with each node
-        assert_eq!(
-            shared(&["B-1", "B-3"], false),
-            [("P-1".to_string(), Some("inherited"))]
-        );
+        let shared =
+            |ids: &[&str], subtree| context(&g, &select(&g, &at(&g, ids), subtree), false).shared;
+        // P-1 is itself in the subtree and doesn't bind itself
+        assert_eq!(shared(&["APP"], true), ["P-1"]);
+        assert_eq!(shared(&["B-1", "B-2"], false), ["P-1", "P-2"]);
+        // P-L reaches both, through different layers
+        assert_eq!(shared(&["B-1", "B-3"], false), ["P-1", "P-L"]);
         assert!(
             shared(&["B-1"], false).is_empty(),
             "one node shares nothing"
         );
         let b = context(&g, &at(&g, &["B-1", "B-2"]), false);
         assert!(b.nodes[1].rules.iter().any(|r| r.id == "P-1"));
+    }
+
+    #[test]
+    fn context_follows_contracts_to_their_rules_and_data() {
+        let n = |id: &str, ty: &str, text: &str, links: Value| json!({"id": id, "type": ty, "title": id, "statement": text, "links": links});
+        let g = build(&[
+            n(
+                "B-1",
+                "behavior",
+                "one",
+                json!({"implements": ["UI-1"], "depends_on": ["B-2"], "verified_by": ["PIPE"]}),
+            ),
+            n(
+                "B-2",
+                "behavior",
+                "two",
+                json!({"implements": ["API-2"], "depends_on": ["B-9"]}),
+            ),
+            n("UI-1", "ui_contract", "ui", json!({"depends_on": ["DM-1"]})),
+            n(
+                "API-2",
+                "api_contract",
+                "api",
+                json!({"depends_on": ["DM-2"]}),
+            ),
+            n("DM-1", "data_model", "data", json!({})),
+            n("DM-2", "data_model", "data", json!({})),
+            n(
+                "DT-1",
+                "design_token",
+                "colour",
+                json!({"constrains": ["UI-1"], "depends_on": ["FND-1"]}),
+            ),
+            n("OLD", "decision", "old", json!({"constrains": ["UI-1"]})),
+            n(
+                "NEW",
+                "decision",
+                "new",
+                json!({"constrains": ["B-1"], "supersedes": ["OLD"]}),
+            ),
+            n("FND-1", "foundation", "base", json!({})),
+            n("PIPE", "pipeline", "pipe", json!({})),
+            n("B-9", "behavior", "far", json!({})),
+            n("FAR", "domain", "unrelated", json!({})),
+        ]);
+        let c = context(&g, &at(&g, &["B-1"]), false);
+        // OLD binds the contract only, and its successor binds the behavior
+        let rules: Vec<_> = c.nodes[0]
+            .rules
+            .iter()
+            .map(|r| (r.id.as_str(), r.origin))
+            .collect();
+        assert_eq!(rules, [("NEW", "direct"), ("DT-1", "contract")]);
+        assert_eq!(ids(&c.binding), ["NEW", "DT-1", "UI-1"]);
+        assert_eq!(ids(&c.relied), ["B-2", "API-2", "DM-1"]);
+        assert_eq!(names(&c.named), ["B-9", "PIPE", "FND-1", "DM-2"]);
+    }
+
+    #[test]
+    fn context_names_an_id_that_only_an_unprinted_field_mentions_nowhere() {
+        let g = build(&[
+            json!({"id": "B-1", "type": "behavior", "title": "One", "expectation": "one", "verification": [{"command": "run", "asserts": ["as B-2 says"]}], "metadata": {"rationale": "B-3 wants it"}}),
+            json!({"id": "B-2", "type": "behavior", "title": "Two", "expectation": "two"}),
+            json!({"id": "B-3", "type": "behavior", "title": "Three", "expectation": "three"}),
+        ]);
+        assert!(context(&g, &at(&g, &["B-1"]), false).named.is_empty());
+    }
+
+    #[test]
+    fn checks_lists_each_check_once_with_what_the_asked_nodes_need() {
+        let run = |c: &str, a: &str| json!({"command": c, "asserts": [a]});
+        let g = build(&[
+            json!({"id": "B-1", "type": "behavior", "title": "One", "expectation": "one", "verification": [run("test one", "it works"), {"kind": "http", "method": "GET", "url": "/x", "expectStatus": 200}]}),
+            json!({"id": "P-1", "type": "policy", "title": "Pol", "statement": "p", "verification": [run("test one", "of others"), "test all"], "links": {"constrains": ["B-1"]}}),
+            json!({"id": "P-2", "type": "policy", "title": "Other", "statement": "p", "verification": ["never"]}),
+        ]);
+        let c = checks(&g, &at(&g, &["B-1"]));
+        let got: Vec<_> = c.iter().map(|c| c.run.as_str()).collect();
+        let http = r#"{"kind":"http","method":"GET","url":"/x","expectStatus":200}"#;
+        assert_eq!(got, ["test one", http, "test all"]);
+        assert_eq!(c[0].nodes, ["B-1", "P-1"]);
+        assert_eq!(c[0].asserts, ["it works"]);
+    }
+
+    #[test]
+    fn outline_of_the_whole_graph_starts_at_the_root_or_at_what_no_group_holds() {
+        let g = product();
+        assert_eq!(tops(&g, Some("F1")), at(&g, &["F1"]));
+        assert_eq!(tops(&g, None), at(&g, &["APP", "L1", "L2", "P-2"]));
     }
 
     #[test]
@@ -1104,12 +1293,15 @@ mod tests {
                 ("F2", 1)
             ]
         );
-        let rule = |id: &str| o.rules.iter().find(|r| r.id == id).unwrap();
+        let rule = |id: &str| o.rules.iter().find(|r| r.rule.id == id).unwrap();
         assert_eq!(rule("P-1").binds, ["APP", "B-3", "F1", "B-1", "B-2", "F2"]);
         assert_eq!(rule("P-2").binds, ["F1", "B-1", "B-2", "P-1"]);
         assert_eq!(rule("P-L").binds, ["B-3", "B-1"]);
         assert_eq!(
-            (rule("P-2").text.as_str(), &rule("P-2").constraints[..]),
+            (
+                rule("P-2").rule.text.as_str(),
+                &rule("P-2").rule.constraints[..]
+            ),
             ("P-2 says", &["own".to_string()][..])
         );
         // a part that a rule from outside binds has that rule too
@@ -1117,7 +1309,7 @@ mod tests {
         assert_eq!(part.nodes.len(), 2);
         assert_eq!(part.rules.len(), 2);
         // P-2 is a rule of F1, and B-2 is in both
-        let p2 = part.rules.iter().find(|r| r.id == "P-2").unwrap();
+        let p2 = part.rules.iter().find(|r| r.rule.id == "P-2").unwrap();
         assert_eq!(p2.binds, ["B-2"]);
     }
 
@@ -1136,7 +1328,8 @@ mod tests {
             .map(|r| (r.id.as_str(), r.origin))
             .collect();
         assert_eq!(rules, [("DEC-2", "layer"), ("DEC-1", "layer-decision")]);
-        assert_eq!(ids(&c.referenced), ["DEC-2", "DEC-1", "L"]);
+        assert_eq!(ids(&c.binding), ["DEC-2", "DEC-1"]);
+        assert_eq!(ids(&c.relied), ["L"]);
     }
 
     #[test]

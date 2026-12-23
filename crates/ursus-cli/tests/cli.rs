@@ -403,17 +403,17 @@ fn context_prints_shared_rules_once_and_takes_a_subtree() {
     let ctx = |args: &[&str]| out(ursus().arg("context").args(args).arg("-g").arg(&g));
     let two = ctx(&["RECIPES-01", "RECIPES-02"]);
     assert_eq!(two.matches("DEC-DATA-01 [decision]:").count(), 1, "{two}");
-    assert_eq!(
-        two.matches("\"rationale\"").count(),
-        two.matches("[decision]:").count()
-    );
+    // only what helps to build it
+    for noise in ["verification", "rationale", "$schema", "\"links\""] {
+        assert!(!two.contains(noise), "{noise}: {two}");
+    }
     let sub = ctx(&["RECIPES", "--subtree"]);
     assert!(sub.contains("# RECIPES-01 [behavior]:"), "{sub}");
     assert!(!ctx(&["RECIPES"]).contains("# RECIPES-01 [behavior]:"));
     let json: serde_json::Value =
         serde_json::from_str(&ctx(&["RECIPES-01", "RECIPES-02", "--json"])).unwrap();
     assert_eq!(json["nodes"].as_array().unwrap().len(), 2);
-    assert!(!json["referenced"].as_array().unwrap().is_empty());
+    assert!(!json["binding"].as_array().unwrap().is_empty());
 }
 
 #[test]
@@ -427,7 +427,7 @@ fn context_says_what_the_code_may_not_have_and_prints_the_basis() {
     let (_, text) = run(&["context", "SHOP-02", "--basis"]);
     let basis = text.split("# Basis:").nth(1).expect("a basis");
     assert!(basis.contains("## SHOP-01 [behavior]"), "{text}");
-    assert!(basis.contains("run the test"), "with verification: {text}");
+    assert!(basis.contains("Goods are listed by name."), "{text}");
 }
 
 #[test]
@@ -1009,19 +1009,24 @@ fn context_names_shared_rules_once_and_outlines_a_product() {
     policy("POL-ALL", "constrains:SHOP");
     policy("POL-ONE", "constrains:SHOP-01");
     let (_, text) = run(&["context", "SHOP-01", "SHOP-02"]);
-    let top = text.split("# SHOP-01 [behavior]").next().unwrap();
-    assert!(top.contains("POL-ALL [inherited]: Quiet"), "{text}");
-    assert!(!top.contains("POL-ONE"), "{text}");
-    assert!(
-        text.contains("Rules: the shared ones, POL-ONE [direct]\n"),
+    assert!(text.contains("Rules: the shared ones, POL-ONE\n"), "{text}");
+    assert!(text.contains("bind every node above: POL-ALL\n"), "{text}");
+    assert!(text.contains("Rules: the shared ones\n"), "{text}");
+    assert_eq!(
+        text.matches("## POL-ALL [policy, hard]").count(),
+        1,
         "{text}"
     );
-    assert!(text.contains("Rules: the shared ones\n"), "{text}");
-    assert_eq!(text.matches("## POL-ALL [policy]").count(), 1, "{text}");
     // one node shares nothing
     let (_, text) = run(&["context", "SHOP-02"]);
-    assert!(text.contains("Rules: POL-ALL [inherited]\n"), "{text}");
+    assert!(text.contains("## POL-ALL [policy, hard]"), "{text}");
     assert!(!text.contains("hared"), "{text}");
+
+    let (_, text) = run(&["context", "SHOP-01", "--checks"]);
+    assert_eq!(
+        text,
+        "run the test\n  for SHOP-01\nears\n  for POL-ALL, POL-ONE\n"
+    );
 
     let (code, text) = run(&["context", "SHOP", "--outline"]);
     assert_eq!(code, Some(0));
@@ -1036,6 +1041,8 @@ fn context_names_shared_rules_once_and_outlines_a_product() {
     for absent in ["Goods are listed", "ears", "LONE"] {
         assert!(!text.contains(absent), "{absent}: {text}");
     }
+    assert_eq!(run(&["context", "--outline"]).1, text, "from the root");
+    assert_eq!(run(&["context"]).0, Some(2));
     let (_, json) = run(&["context", "SHOP", "--outline", "--json"]);
     let json: serde_json::Value = serde_json::from_str(&json).unwrap();
     assert_eq!(json["nodes"].as_array().unwrap().len(), 3);

@@ -20,7 +20,7 @@ The rules below are those pinned by the golden data (23 query graphs) recorded f
 - It is transitive over any number of `contains` levels.
 - It is a **union** over several parents: a node contained by two features inherits constraints from both.
 - `constrains` itself **never flows over `depends_on`**: a dependency does not pick up its dependents' constraints, nor the reverse.
-- The constraint is borne by the constraining node (its `statement` and its `constraints[]`; `ursus context` prints the whole node), with the path `constrainer -> attach point -> ... -> N` along which it travelled. If several routes exist the shortest is reported.
+- The constraint is borne by the constraining node (its `statement` and its `constraints[]`; `ursus context` prints both), with the path `constrainer -> attach point -> ... -> N` along which it travelled. If several routes exist the shortest is reported.
 - The constraint is marked **inherited** when the attach point is not N itself.
 
 ```text

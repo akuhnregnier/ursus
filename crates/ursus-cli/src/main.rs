@@ -62,7 +62,7 @@ enum Cmd {
         #[arg(long)]
         strict: bool,
     },
-    /// A node and its neighbours (links out and in).
+    /// What a node says, and its neighbours (links out and in). `--json` has all its fields.
     Show {
         id: String,
         #[arg(long)]
@@ -86,7 +86,7 @@ enum Cmd {
     /// What an agent needs to implement one or more nodes: the nodes, every rule that binds them, what they
     /// implement and depend on. Each node is printed once.
     Context {
-        #[arg(required = true)]
+        #[arg(required_unless_present = "outline")]
         id: Vec<String>,
         /// Take each ID with everything it contains.
         #[arg(long)]
@@ -94,10 +94,14 @@ enum Cmd {
         /// Also print in full everything the nodes depend on: for code that does not have all of it yet.
         #[arg(long)]
         basis: bool,
-        /// Only an overview of each ID with everything it contains: ids and titles, and the text of the rules that
-        /// bind there. For finding the nodes to read in full.
+        /// Only an overview of each ID (without one: of the whole graph) with everything it contains: ids and titles,
+        /// and the text of the rules that bind there. For finding the nodes to read in full.
         #[arg(long, conflicts_with = "basis")]
         outline: bool,
+        /// Only the checks that prove the nodes: their verification, with what it must prove, and that of every rule
+        /// and contract that binds them. Each check once.
+        #[arg(long, conflicts_with_all = ["basis", "outline"])]
+        checks: bool,
         #[arg(long)]
         json: bool,
     },
@@ -211,14 +215,34 @@ fn print_json(v: &impl serde::Serialize) {
     println!("{}", serde_json::to_string_pretty(v).unwrap());
 }
 
+/// A node as an implementer or reviewer reads it.
+fn print_text(level: &str, t: &query::Text) {
+    let severity = t
+        .severity
+        .as_ref()
+        .map_or(String::new(), |s| format!(", {s}"));
+    let by = replaced(&t.superseded_by);
+    println!("{level} {} [{}{severity}]: {}{by}\n", t.id, t.ty, t.title);
+    if !t.text.is_empty() {
+        println!("{}", t.text);
+    }
+    t.constraints.iter().for_each(|c| println!("- {c}"));
+}
+
+fn replaced(by: &[String]) -> String {
+    match by {
+        [] => String::new(),
+        by => format!(" (superseded by {})", by.join(", ")),
+    }
+}
+
 fn show(g: &Graph, id: &str, as_json: bool) -> Result<(), String> {
-    let v = query::show(g, node_idx(g, id)?);
+    let i = node_idx(g, id)?;
+    let v = query::show(g, i);
     if as_json {
         print_json(&v);
     } else {
-        let mut d = v.node.clone();
-        d.as_object_mut().map(|o| o.shift_remove("$schema"));
-        print_json(&d);
+        print_text("#", &query::text(g, i));
         for (title, list) in [("links out", &v.links_out), ("linked from", &v.links_in)] {
             println!("--- {title}:");
             for l in list {
@@ -378,33 +402,11 @@ fn affected_since(dir: &Path, rev: &str, as_json: bool) -> Result<(), String> {
     Ok(())
 }
 
-/// Heading and body (without what the heading or the lines below it say) of a node.
-fn print_node(level: &str, n: &serde_json::Value, b: &query::Brief) {
-    let s = |k: &str| n[k].as_str().unwrap_or("");
-    let by = match b.superseded.get(s("id")) {
-        Some(by) => format!(" (superseded by {})", by.join(", ")),
-        None => String::new(),
-    };
-    println!("{level} {} [{}]: {}{by}\n", s("id"), s("type"), s("title"));
-    let mut d = n.clone();
-    if let Some(o) = d.as_object_mut() {
-        for k in ["$schema", "id", "type", "title", "links"] {
-            o.shift_remove(k);
-        }
-    }
-    print_json(&d);
-}
-
-fn outline(g: &Graph, ids: &[String], as_json: bool) -> Result<(), String> {
-    let o = query::outline(g, &indices(g, ids)?);
+fn outline(g: &Graph, nodes: &[usize], as_json: bool) {
+    let o = query::outline(g, nodes);
     if as_json {
-        print_json(&o);
-        return Ok(());
+        return print_json(&o);
     }
-    let replaced = |by: &[String]| match by {
-        [] => String::new(),
-        by => format!(" (superseded by {})", by.join(", ")),
-    };
     println!("# Nodes\n");
     for n in &o.nodes {
         let by = replaced(&n.superseded_by);
@@ -420,113 +422,116 @@ fn outline(g: &Graph, ids: &[String], as_json: bool) -> Result<(), String> {
         println!("\n# Rules that bind them\n");
     }
     for r in &o.rules {
-        let severity = r
-            .severity
-            .as_ref()
-            .map_or(String::new(), |s| format!(", {s}"));
-        let by = replaced(&r.superseded_by);
-        println!("## {} [{}{severity}]: {}{by}\n", r.id, r.ty, r.title);
-        println!("{}", r.text);
-        r.constraints.iter().for_each(|c| println!("- {c}"));
+        print_text("##", &r.rule);
         // a rule does not bind itself
-        let others = o.nodes.iter().filter(|n| n.id != r.id).count();
+        let others = o.nodes.iter().filter(|n| n.id != r.rule.id).count();
         let binds = match r.binds.len() {
             n if n == others => "all of them".to_owned(),
             0..=10 => r.binds.join(", "),
-            n => format!("{n} of them (`ursus affected {}` names them)", r.id),
+            n => format!("{n} of them (`ursus affected {}` names them)", r.rule.id),
         };
         println!("\nBinds: {binds}\n");
     }
-    println!("This is an overview. Before you change or build a node, read it with `ursus context ID...`: its text, contracts and verification are not above.");
-    Ok(())
+    println!("This is an overview. Before you change or build a node, read it with `ursus context ID...`: its text and contracts are not above.");
 }
 
-fn context(
-    g: &Graph,
-    ids: &[String],
-    subtree: bool,
-    basis: bool,
-    as_json: bool,
-) -> Result<(), String> {
-    let b = query::context(g, &query::select(g, &indices(g, ids)?, subtree), basis);
+fn checks(g: &Graph, ids: &[usize], as_json: bool) {
+    let all = query::checks(g, ids);
     if as_json {
-        print_json(&b);
-        return Ok(());
+        return print_json(&all);
+    }
+    for c in &all {
+        println!("{}\n  for {}", c.run, c.nodes.join(", "));
+        c.asserts.iter().for_each(|a| println!("  - {a}"));
+    }
+    if all.is_empty() {
+        println!("no checks");
+    }
+}
+
+fn context(g: &Graph, nodes: &[usize], basis: bool, as_json: bool) {
+    let b = query::context(g, nodes, basis);
+    if as_json {
+        return print_json(&b);
     }
     let line = |label: &str, items: Vec<String>| {
         if !items.is_empty() {
             println!("{label}: {}", items.join(", "));
         }
     };
-    let hops = |v: &[query::Reached]| -> Vec<String> {
-        let far = |r: &query::Reached| match r.hops {
-            1 => r.id.clone(),
-            n => format!("{} ({n} hops)", r.id),
-        };
-        v.iter().map(far).collect()
+    let near = |v: &[query::Reached]| -> Vec<String> {
+        let direct = v.iter().filter(|r| r.hops == 1);
+        direct.map(|r| r.id.clone()).collect()
     };
     let titled = |v: &[query::Reached]| -> Vec<String> {
         v.iter()
             .map(|r| format!("{} ({})", r.id, r.title))
             .collect()
     };
-    let origin = |id: &str, origin: Option<&str>, via: &[String]| match (origin, via) {
-        (None, _) => id.to_owned(),
-        (Some(o), []) => format!("{id} [{o}]"),
-        (Some(o), via) => format!("{id} [{o} via {}]", via.join(" > ")),
-    };
-    if !b.shared.is_empty() {
-        println!("# Shared rules: each binds every node below up to the referenced ones, and is printed in full once below\n");
-        for s in &b.shared {
-            println!("{}: {}", origin(&s.id, s.origin, &s.via_layers), s.title);
-        }
-        println!();
-    }
     let mut in_basis = false;
     for c in &b.nodes {
         if c.basis && !in_basis {
             in_basis = true;
             println!("# Basis: what the nodes above depend on. Build what the code does not have yet, use the rest as it is\n");
         }
-        print_node(if c.basis { "##" } else { "#" }, &c.node, &b);
+        print_text(if c.basis { "##" } else { "#" }, &c.node);
         println!();
-        let shared = |r: &&query::Rule| b.shared.iter().any(|s| s.id == r.id);
-        let (all, own): (Vec<_>, Vec<_>) = c.rules.iter().partition(shared);
-        let mut rules: Vec<String> = Vec::new();
-        if !all.is_empty() {
-            rules.push("the shared ones".into());
+        // the rules of a single node are all in the section below
+        if b.nodes.len() > 1 {
+            let mut rules: Vec<String> = vec![];
+            if c.rules.iter().any(|r| b.shared.contains(&r.id)) {
+                rules.push("the shared ones".into());
+            }
+            let own = c.rules.iter().filter(|r| !b.shared.contains(&r.id));
+            rules.extend(own.map(|r| r.id.clone()));
+            line("Rules", rules);
+            line("In", near(&c.within));
         }
-        rules.extend(
-            own.iter()
-                .map(|r| origin(&r.id, Some(r.origin), &r.via_layers)),
+        line(
+            "Implements",
+            c.implements.iter().map(|r| r.id.clone()).collect(),
         );
-        line("Rules", rules);
-        line("Implements", hops(&c.implements));
-        line("Depends on", hops(&c.depends_on));
-        line("Within", hops(&c.within));
-        line("Contains", titled(&c.contains));
+        line("Depends on", near(&c.depends_on));
+        line("Contains", near(&c.contains));
         println!();
     }
-    if !b.referenced.is_empty() {
-        println!("# Referenced nodes: rules and contracts are binding. Dependencies are other nodes these build on; the graph does not say whether the code has them (if not: --basis)\n");
-        for n in &b.referenced {
-            print_node("##", n, &b);
+    let section = |title: &str, texts: &[query::Text]| {
+        if !texts.is_empty() {
+            println!("# {title}\n");
+        }
+        for t in texts {
+            print_text("##", t);
             println!();
         }
+    };
+    section("Binding: rules and contracts", &b.binding);
+    line(
+        "Shared rules, which bind every node above",
+        b.shared.clone(),
+    );
+    if !b.shared.is_empty() {
+        println!();
     }
+    section(
+        "Built on: dependencies and their contracts. The graph does not say whether the code has them (if not: --basis)",
+        &b.relied,
+    );
     if !b.groups.is_empty() {
         println!("# Groups these nodes are in\n");
         for x in &b.groups {
-            print_node("##", &x.node, &b);
-            line("\nAlso contains, not part of this brief", titled(&x.others));
+            print_text("##", &x.node);
+            match x.others.len() {
+                0..=10 => line("\nOther work in it", titled(&x.others)),
+                n => println!(
+                    "\nOther work in it: {n} nodes (`ursus context {} --outline`)",
+                    x.node.id
+                ),
+            }
             println!();
         }
     }
-    line(
-        "Named in the text above but not included",
-        titled(&b.mentioned),
-    );
-    Ok(())
+    line("Named or linked above but not included", titled(&b.named));
+    println!("What to run when the work is done: the same command with `--checks`");
 }
 
 fn stats(g: &Graph, as_json: bool) {
@@ -736,14 +741,31 @@ fn run(cli: Cli) -> Result<u8, String> {
             outline: true,
             json,
             ..
-        } => outline(&Graph::from_dir(dir)?, &id, json)?,
+        } => {
+            let spec = SpecDir::open(dir)?;
+            let g = Graph::from_spec(&spec)?;
+            let nodes = match id.is_empty() {
+                true => query::tops(&g, spec.root_node()),
+                false => indices(&g, &id)?,
+            };
+            outline(&g, &nodes, json);
+        }
         Cmd::Context {
             id,
             subtree,
             basis,
+            checks: only_checks,
             json,
             ..
-        } => context(&Graph::from_dir(dir)?, &id, subtree, basis, json)?,
+        } => {
+            let g = Graph::from_dir(dir)?;
+            let nodes = query::select(&g, &indices(&g, &id)?, subtree);
+            if only_checks {
+                checks(&g, &nodes, json);
+            } else {
+                context(&g, &nodes, basis, json);
+            }
+        }
         Cmd::Affected { id, since, json } => match since {
             Some(rev) => affected_since(dir, &rev, json)?,
             None => affected(&Graph::from_dir(dir)?, &id, json)?,
