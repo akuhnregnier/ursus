@@ -85,3 +85,18 @@ The chain is the unit: tests within a chain are not independent. With four chain
 - The tests that a form asks before text is lost accept `Cancel` besides `Keep editing` since 08:16 UTC. Step 2 says that everything that
   can't be taken back asks in a dialog with "Cancel"; three chains (`graph/1`, `graph/2`, `notes/2`) had read this as replacing the older name of
   the button. That is a fair reading. The report names those chains.
+
+## Second run of the graph chains (`r3b`)
+
+Written on 2026-12-23 after the five changes of REPORT3.md and before any session of this run.
+
+- Six chains, three per project, way `graph` only. Requests, prompts, starting graph, hidden tests and model are those of round three; only ursus
+  differs (CLI, skills, docs as of the commit that made the five changes). Compared with the `graph` chains of round three, and with `notes`.
+- **Main question:** do the two losses go away? Round three: `no message after a reply` 3 of 3 UI chains, `comments are recorded` 2 of 3 API chains;
+  5 of 6 chains lost at least one agreement. The changes count as helpful if at most 1 of 6 chains loses one, and as useless if 4 or more do.
+  Anything between is open. With six chains, 5 of 6 against 1 of 6 is about p = 0.08 (Fisher, two-sided), 0 of 6 about 0.015.
+- **Also:** new losses; cost; whether agents use a root feature for product rules; how often they complain about `affected`; whether changed rules are listed
+  under `Open decisions:`.
+- **Known weakness:** the changes were made by someone who knew the two hidden tests. The skill texts use examples from other subjects, but they were
+  written for exactly this kind of mistake. A good result shows that these mistakes can be prevented, not that there are no others.
+- The sessions share the machine's network as before, so that this stays comparable.
