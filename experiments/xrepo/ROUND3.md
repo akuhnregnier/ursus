@@ -105,3 +105,17 @@ Written on 2026-12-23 after the five changes of REPORT3.md and before any sessio
 `no message after marking and reporting` (like `reports in the app`) stopped at a question that one app asks before it sends a report. Corrected copies ran on the final
 code of the three UI chains (`probes/r3b/fixed_tests.py`, results in `accept5fixed/`); the frozen file and `accept5/` are unchanged. Round three is not
 affected: none of its failures of these tests came from the two causes.
+
+## Third run of the graph chains (`r3c`)
+
+Written on 2026-12-23 before any session of this run.
+
+- Six chains as in `r3b`: same requests, prompts, starting graphs, hidden tests and model; only ursus differs (`context` prints only what helps to build and
+  follows contracts, `--checks`, `--outline`, `ursus root`, links that `check` rejects are refused; the skills have the nodes written before the code and `context` run on them).
+- **Question 1, is `context` used as meant?** Measured by `probes/r3b/context_usage.py` over the 30 sessions. `r3b`: 8 ran it before the first code change, 4 wrote
+  the new nodes before the code, 17 cut its output, 30 read the node files directly. The skill works if at least 24 of 30 run `context` before the first code change,
+  and does not if fewer than 15 do; between is open. The other numbers are reported without a limit.
+- **Question 2, does it still hold?** No more than 1 of 6 chains may lose an earlier agreement (`r3b`: 0 of 6 with two tests corrected). A shorter `context` that loses more
+  is a step back, whatever question 1 says. Judged with the corrected copies of the two UI tests (`probes/r3b/fixed_tests.py`), decided now; the frozen results are reported as well.
+- **Also:** cost (`r3b`: 4.58 USD API, 5.93 UI), output of ursus read per session, complaints in the work logs, what was asked for but failed.
+- **Known weakness:** as in `r3b`; and the order of work is prescribed by the skill, so a change in question 2 cannot be told apart from a change through `context` itself.
