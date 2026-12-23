@@ -11,7 +11,8 @@ Mechanical checks (`ursus check --strict`, `ursus sync`) only see that code and 
 2. **Context.** `ursus context ID...` with all touched nodes; `ursus affected --since BASE` (the base of the range): it lists the nodes that the edits reach and that were not edited. Read each against the change. For a node the change removes or renames, search the graph and the repository for the old id.
 3. **Judge**, per touched node and for the diff as a whole:
     - `contradicts-node`: the code does not do what a node says. Fix the code.
-    - `stale-node`: the code is right and the node no longer says so, or two nodes contradict each other (compare each hard policy with the nodes it binds). Also a sentence that was only true during the work: an instruction, "today", "not yet". Fix the graph.
+    - `stale-node`: the code is right and the node no longer says so, or two nodes contradict each other (compare each hard policy with the nodes it binds). Fix the graph.
+    - `leftover-text`: a sentence that was only meant for the work (an instruction, "today", "not yet") and demands nothing of the code any more. Delete it. If it would lead a reader to build or believe something wrong, it is a `stale-node`.
     - `unrecorded-decision`: a choice others can notice stands only in the commit message or the code.
     - `missing-node`: a behaviour, decision or policy was added or changed with no node (a person's decision, not yours to invent: propose it via `ursus-author`).
     - `code-beyond-spec`: the code does more than the nodes allow.
@@ -21,5 +22,5 @@ Mechanical checks (`ursus check --strict`, `ursus sync`) only see that code and 
     - `unrelated-spec-edit`: a graph edit that does not correspond to the code change.
 4. **Evidence only.** Keep a finding only if you confirmed it: a command you ran and its output, or a file:line that contradicts a node's text. Drop speculation ("might", "could", "untested edge case" without a node that states it); a missing test is a finding only when a node's `verification` claims to cover it.
 5. **Report** two separate verdicts and a table of findings (node id, kind, file:line, evidence):
-    - **Code and graph:** `agree`, `disagree` or `unsure`. `disagree` needs a finding of any kind but `weak-verification`. Block on it; `unsure` is a question for a person.
+    - **Code and graph:** `agree`, `disagree` or `unsure`. `disagree` needs a finding of any kind but `weak-verification` and `leftover-text`. Block on it; `unsure` is a question for a person.
     - **Tests:** `hold` or `gaps`. `gaps` lists each property that can break without **any** test of the project failing; a property that only another node's test catches is a note, not a gap. Gaps do not block by themselves: mark the ones that matter to a user (`important`: who may do what, data lost or shown to others, a number the request names) and leave the rest as `minor`.
