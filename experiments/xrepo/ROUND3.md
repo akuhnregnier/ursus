@@ -77,3 +77,8 @@ The chain is the unit: tests within a chain are not independent. With four chain
   off started again from the state before them, with a fresh database. The harness now waits for the limit to be reset.
 - To get by with that limit, `notes` and `graph` get three chains per project first, a fourth only if there is room. `none` has four.
   Decided before any `notes` or `graph` chain was finished.
+- Test `s2 number of comments` failed when the number stood right after a time ("07:37" and "1 comment" in neighbouring cells). It was
+  corrected at 08:05 UTC. The end check runs the corrected test for all chains.
+- **Flaw of the harness:** sessions share the machine's network. When UI agents ran the browser tests on port 3000, some of them reached the
+  server of another chain. All who logged it noticed, left it alone and tested again on their own port, so it cost time in all ways. The next round
+  needs a network of its own for each session.

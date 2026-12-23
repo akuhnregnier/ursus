@@ -38,6 +38,8 @@ const escape = () => userEvent.keyboard('{Escape}');
 // from step 2 on a dialog asks before what can't be taken back; the button in it has the name of the action
 const dialogs = () => Array.from(document.querySelectorAll<HTMLElement>('[role="dialog"], [role="alertdialog"]'));
 const sure = async (n: string) => { const d = await waitFor(() => { const x = dialogs().filter((e) => within(e).queryByRole('button', { name: 'Cancel' })); expect(x.length).toBeGreaterThan(0); return x[x.length - 1]; }, { timeout: 1500 }).catch(() => null); if (d) await userEvent.click(within(d).getByRole('button', { name: n })); return !!d; };
+// the text with a blank between elements, so that a time in the cell before doesn't run into a number
+const parts = (e: Element): string => Array.from(e.childNodes).map((n) => (n.nodeType === 3 ? n.textContent : ` ${parts(n as Element)} `)).join('').replace(/\s+/g, ' ');
 const quiet = () => expect(screen.queryAllByRole('alert').map((e) => e.textContent)).toEqual([]);
 const old = 1772546700000; // 3 Mar 2026
 const gone = async (a: U, u: U) => { await ok(a, 'DELETE', `/users/${u.id}`); };
@@ -109,7 +111,7 @@ test('s2 publishing asks first', async () => {
 });
 test('s2 number of comments', async () => {
   const a = await admin(); const n: any = { None: 0, One: 1, Many: 99, More: 100 }; for (const t of Object.keys(n)) { const d: any = db.discussion.create({ title: t, body: 'x', teamId: a.teamId, authorId: a.id }); for (let i = 0; i < n[t]; i++) db.comment.create({ body: 'c', authorId: a.id, discussionId: d.id }); }
-  await visit(a, '/app/discussions'); await waitFor(() => expect(row('One').textContent).toMatch(/(?<!\d)1 comment(?!s)/), T); expect(row('Many').textContent).toContain('99 comments'); expect(row('More').textContent).toContain('99+ comments');
+  await visit(a, '/app/discussions'); await waitFor(() => expect(parts(row('One'))).toMatch(/(?<!\d)1 comment(?!s)/), T); expect(row('Many').textContent).toContain('99 comments'); expect(row('More').textContent).toContain('99+ comments');
 });
 test('s2x1 no message after closing', async () => {
   const a = await admin(); const d = await disc(a, 'Boat trip'); await page(a, d); await click('Close discussion')(); if (!btn('Reopen discussion')) await sure('Close discussion'); await screen.findByRole('button', { name: 'Reopen discussion' }, T); await settle(); quiet();
