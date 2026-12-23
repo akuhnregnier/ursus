@@ -70,3 +70,10 @@ The chain is the unit: tests within a chain are not independent. With four chain
 - The changed coherence skill on nine changes of round two: five with known contradictions or left-over instructions, four without.
 - Briefs for partial builds: what the old and the new `ursus context` give for the same features.
 - `ursus affected --since` on the changes of round two: does it list the nodes that evaluators found missed?
+
+## Changes while it ran
+
+- At 03:30 UTC the account's usage limit ended all sessions, and the machine was restarted. Finished steps were kept; steps that were cut
+  off started again from the state before them, with a fresh database. The harness now waits for the limit to be reset.
+- To get by with that limit, `notes` and `graph` get three chains per project first, a fourth only if there is room. `none` has four.
+  Decided before any `notes` or `graph` chain was finished.

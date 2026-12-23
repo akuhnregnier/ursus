@@ -23,13 +23,30 @@ class Chain(Flow):
             w = s.ws / "w"; (w / "docs").mkdir(exist_ok=True); shutil.copy(X / "bases" / f"{s.c['base']}-notes.md", w / "docs/product.md")
             sh("git add -A && git commit -q --amend --no-edit", w, os.environ)
 
+    def agent(s, stage, tree, *a, **k):
+        """As before, but a session that ends at the account's usage limit doesn't count: wait until the limit is reset and start again from the same state."""
+        w = (s.ws / tree).resolve(); head = sh("git rev-parse HEAD", w, os.environ)[1].strip()
+        while True:
+            super().agent(stage, tree, *a, **k); f = s.run / stage / "result.json"; t = str(json.loads(f.read_text()).get("final")) if f.exists() else ""
+            m = re.search(r"hit your .*limit.*?resets (\d+)(?::(\d+))?(am|pm)", t)
+            if not m: return
+            at = (int(m[1]) % 12 + 12 * (m[3] == "pm")) * 60 + int(m[2] or 0); g = time.gmtime(); wait = (at - g.tm_hour * 60 - g.tm_min) % 1440 + 2
+            f.unlink(); print(f"{time.strftime('%H:%M:%S')} {s.flow} {stage}: usage limit, waiting {wait} min", flush=True); time.sleep(60 * (wait if wait < 400 else 5))
+            sh(f"git reset -q --hard {head}; git clean -fdq", w, os.environ); s.fresh_db(tree); s.setup(tree)
+
+    def fresh_db(s, tree):
+        """The database without what a session left there that was cut off."""
+        if s.c.get("db"): sh(f"su postgres -c 'psql -c \"drop database if exists {s.db(tree)} with (force)\" -c \"create database {s.db(tree)}\"'", "/", os.environ)
+
     def git(s, c): return sh(f"git {c}", s.ws / "w", os.environ)[1].strip()
 
     def work(s):
         s.begin(); w = s.ws / "w"; f = s.run / "heads.json"; heads = json.loads(f.read_text()) if f.exists() else [s.git("rev-parse HEAD")]
         for k in range(len(heads), STEPS + 1):
             if not (s.run / f"s{k}/result.json").exists():  # a broken session starts again from the state before it
-                s.git(f"reset -q --hard {heads[-1]}"); s.git("clean -fdq"); s.setup("w")
+                s.git(f"reset -q --hard {heads[-1]}"); s.git("clean -fdq")
+                if (s.run / f"s{k}/prompt.md").exists(): s.fresh_db("w")
+                s.setup("w")
                 for a in range(2):
                     s.agent(f"s{k}", "w", s.fill(f"r3/{s.way}.md", REQUEST=(s.dir / f"{k}.md").read_text()), s.ursus, 5)
                     r = s.run / f"s{k}/result.json"; j = json.loads(r.read_text()) if r.exists() else {"is_error": True}
