@@ -999,6 +999,58 @@ fn root_names_the_product_of_a_graph_that_has_none() {
 }
 
 #[test]
+fn edit_changes_a_node_and_keeps_the_graph_valid() {
+    let (tmp, run) = shop();
+    let long = [
+        "--constraint",
+        "Sold out goods too.",
+        "--verification",
+        "run the test",
+    ];
+    let args = [
+        &["edit", "SHOP-01"],
+        &long[..],
+        &["--assert", "sold out goods are there"],
+    ]
+    .concat();
+    assert_eq!(run(&args), (Some(0), "edited\n".to_owned()));
+    let by = [
+        "edit",
+        "SHOP-01",
+        "--replace",
+        "listed by name",
+        "listed by price",
+    ];
+    assert_eq!(run(&by).1, "edited\n");
+    let (_, text) = run(&["show", "SHOP-01"]);
+    assert!(text.contains("listed by price"), "{text}");
+    assert!(text.contains("- Sold out goods too."), "{text}");
+    let (_, text) = run(&["context", "SHOP-01", "--checks"]);
+    assert!(text.contains("- sold out goods are there"), "{text}");
+    // a text may start with dashes
+    let dashes = ["edit", "SHOP-01", "--constraint", "--all lists everything."];
+    assert_eq!(run(&dashes).0, Some(0));
+    // the passage is gone, nothing to change, no such node
+    assert_eq!(run(&by).0, Some(2));
+    assert_eq!(run(&["edit", "SHOP-01"]).0, Some(2));
+    assert_eq!(run(&["edit", "NOPE", "--title", "Other"]).0, Some(2));
+    // long text without quoting trouble
+    ursus()
+        .args(["edit", "SHOP-01", "--text", "-", "-g"])
+        .arg(tmp.path())
+        .write_stdin("Goods with `ticks` and \"quotes\".\n")
+        .assert()
+        .code(0);
+    let (_, text) = run(&["show", "SHOP-01"]);
+    assert!(
+        text.contains("Goods with `ticks` and \"quotes\".\n"),
+        "{text}"
+    );
+    assert_eq!(run(&["check", "--strict"]).0, Some(0));
+    assert_eq!(run(&["fmt", "--check"]).0, Some(0));
+}
+
+#[test]
 fn context_names_shared_rules_once_and_outlines_a_product() {
     let (_tmp, run) = shop();
     let policy = |id: &str, to: &str| {
@@ -1021,6 +1073,27 @@ fn context_names_shared_rules_once_and_outlines_a_product() {
     let (_, text) = run(&["context", "SHOP-02"]);
     assert!(text.contains("## POL-ALL [policy, hard]"), "{text}");
     assert!(!text.contains("hared"), "{text}");
+
+    // for a second look: rules by title, contracts still in full
+    let dom = ["new", "domain", "DOM-1", "--title", "Stock", "--statement"];
+    let link = ["constrains:POL-ONE", "--parent", "SHOP"];
+    let args = [
+        &dom[..],
+        &["Never below zero.", "--verification", "count", "--link"],
+        &link,
+    ]
+    .concat();
+    assert_eq!(run(&args).0, Some(0));
+    assert_eq!(run(&["link", "SHOP-01", "implements", "DOM-1"]).0, Some(0));
+    let (_, text) = run(&["context", "SHOP-01", "--rule-titles"]);
+    assert!(text.contains("- POL-ALL [policy]: Quiet\n"), "{text}");
+    assert!(!text.contains("No sounds."), "{text}");
+    assert!(text.contains("Never below zero."), "{text}");
+    assert_eq!(
+        run(&["unlink", "SHOP-01", "implements", "DOM-1"]).0,
+        Some(0)
+    );
+    assert_eq!(run(&["remove", "DOM-1", "--unlink"]).0, Some(0));
 
     let (_, text) = run(&["context", "SHOP-01", "--checks"]);
     assert_eq!(

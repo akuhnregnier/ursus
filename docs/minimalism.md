@@ -33,6 +33,11 @@ Cross-cutting rules are one policy or decision attached with `constrains` and pr
 
 **A rule says whom it binds, including what comes later.** "Whatever is added from now on" is part of the rule. A closed list of what exists today does not decide the next case, and an exception named by a reusable thing (a message, a component) lets that thing spread. Name the place that is excepted.
 
+**What must hold, not how the code does it.** Every later reader of a node reads all of its text, also when the code has long existed. Function signatures, file paths, library calls and build steps are in the code, or belong into the task or commit message of the one change they are for. The test: if someone renamed a helper or moved a file and nobody could notice from outside, would the node be wrong? Then it says too much. Two things stay: what others rely on (an address, a field, a format, the one function that everything has to go through), and a choice that must not be undone, with its reason. *Heuristic.*
+
+- too much: "app/utils.py gets generate_mail(*, to, title) -> Mail; escape both with html.escape() and export the template with `bun run export`."
+- enough: "Title and name are user input: they appear escaped in the mail."
+
 ## 4. Decisions only where implementers would diverge
 
 Add a `decision` node when two implementers could pick dangerously different options (storage engine, layering, API style), and give the rationale (required, at least 10 characters). Do not record choices nobody could make differently. Record rejected options in `metadata.rejected_alternatives` instead of new nodes.
@@ -66,5 +71,6 @@ A node derived from an artifact or another node carries a pin; a stale or missin
 - [ ] No rule is stated twice; shared rules are constrainers on a grouping node. A behavior that `implements` a domain node may restate the domain invariant it makes testable (with its own verification); that is not a second statement of the rule.
 - [ ] A rule decides the next case too: no closed list of what exists where the person meant everything to come.
 - [ ] Each decision has a rationale and does not compete with another active decision that reaches the same nodes; if it does, one supersedes the other.
+- [ ] No text describes code that could change unnoticed from outside (signatures, file paths, build steps).
 - [ ] No text is an instruction for one change or describes a state that has passed ("today", "not yet", "remove the ...").
 - [ ] `check --strict` passes.

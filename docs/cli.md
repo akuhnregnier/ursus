@@ -78,7 +78,7 @@ Nodes that contain every `TERM`, as a case-insensitive substring of id, title, d
 ### `context`
 
 ```text
-ursus context ID... [--subtree] [--basis] [--json] [-g PATH]
+ursus context ID... [--subtree] [--basis] [--rule-titles | --json] [-g PATH]
 ursus context ID... --checks [--subtree] [--json] [-g PATH]
 ursus context [ID...] --outline [--json] [-g PATH]
 ```
@@ -94,6 +94,8 @@ Everything an agent needs to implement or judge one or more nodes, each node's t
 Left out are fields that say nothing about what to build: `verification`, `metadata`, `pins` and the links as such. `ursus show ID --json` has them.
 
 `--checks` prints what to run once the work is done, each check once: the `verification` of the requested nodes with what it must prove (`asserts`), and that of every rule and contract that binds them.
+
+`--rule-titles` names the rules by id and title only. It is for a second look, by someone who has just read their text, for example in the outline. Contracts stay in full.
 
 `--subtree` takes each ID with everything it contains, for example a whole feature.
 
@@ -169,10 +171,32 @@ The node is validated against the node schema before anything is written. An inv
 | `artifact` | cannot be made with `new`: it needs an `artifact` field |
 | other contract types | `statement` and `verification` |
 
-Each `--verification` becomes one [check](node-types.md#verification-entries). `--assert` (repeatable) states a property that the check must prove; it needs exactly one `--verification`, further checks with their own `asserts` go into the node file. The id matches `^[A-Z][A-Z0-9-]*`. Features and layers are limited to 20 characters.
+Each `--verification` becomes one [check](node-types.md#verification-entries). `--assert` (repeatable) states a property that the check must prove; it needs exactly one `--verification`, further checks with their own `asserts` are added with [`edit`](#edit). The id matches `^[A-Z][A-Z0-9-]*`. Features and layers are limited to 20 characters.
 
 !!! note
     The index entry gets a `sha256` only when the index already uses one.
+
+### `edit`
+
+```text
+ursus edit ID [--title T] [--text TEXT|-] [--replace OLD NEW]... [--constraint RULE]... [--drop-constraint TEXT]...
+           [--verification COMMAND]... [--assert P]... [--drop-verification TEXT]... [--drop-assert TEXT]...
+           [--category C] [--severity hard|soft] [--rationale R] [-g PATH]
+```
+
+Changes what a node says without opening its file. Prints `edited` or `no change`. The result is validated before anything is written: if one part cannot be done, none is (exit `2`).
+
+- `--replace OLD NEW` is for small changes. `OLD` has to stand exactly once in the node's title, text, constraints, checks, asserts and metadata.
+- `--text` sets the `expectation`, `statement` or `description`, whichever the node has. `--text -` reads it from stdin, for text with quotes and backticks.
+- `--drop-constraint`, `--drop-verification` and `--drop-assert` take a part of the entry that no other entry contains.
+- `--verification` adds a check. If the node already has that command, it only gets the new `--assert` entries. `--assert` needs exactly one `--verification`.
+- Drops come first, then replacements, then what is set or added: a check is replaced by dropping and adding it in one call.
+- Links are changed with `link` and `unlink`, the id with `rename`. What `edit` does not cover (other kinds of checks, `artifact`, rejected alternatives) is edited in the file, followed by [`fmt`](#fmt).
+
+!!! example
+    ```bash
+    ursus edit MAIL-01 --replace "name and address" "name" --verification "pytest tests/test_mail.py" --assert "the mail has no address"
+    ```
 
 ### `link` and `unlink`
 

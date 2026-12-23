@@ -219,6 +219,22 @@ impl Dir {
         Ok(rel)
     }
 
+    /// Change what node `id` says; the links stay. The result is validated before anything is written. Returns
+    /// whether it differs from before.
+    pub fn edit_node(&mut self, id: &str, change: &NodeEdit) -> Result<bool, String> {
+        let old = self.read_node(id)?;
+        let mut node = old.clone();
+        change.apply(node.as_object_mut().ok_or("node is not an object")?)?;
+        if node == old {
+            return Ok(false);
+        }
+        schema::validate(Kind::Node, &node)
+            .map_err(|e| format!("not a valid node:\n  {}", e.join("\n  ")))?;
+        self.write_node(id, &node)?;
+        self.save_index()?;
+        Ok(true)
+    }
+
     /// Where a new node of type `ty` goes: the folder that holds most nodes of that type (the first of equals),
     /// else the usual one.
     fn dir_for(&self, ty: &str) -> String {
@@ -599,6 +615,182 @@ impl Dir {
     }
 }
 
+/// A change to what a node says. Applied in the order of the fields; a text that has to name one place and
+/// names none or several is an error.
+#[derive(Default)]
+pub struct NodeEdit {
+    /// Drop the constraint that contains this text.
+    pub drop_constraints: Vec<String>,
+    /// Drop the check whose command (or other text) contains this text.
+    pub drop_verification: Vec<String>,
+    /// Drop the entry of `asserts` that contains this text.
+    pub drop_asserts: Vec<String>,
+    /// `(old, new)`: `old` stands exactly once in the title, text, constraints, checks and metadata.
+    pub replace: Vec<(String, String)>,
+    pub title: Option<String>,
+    /// The `expectation`, `statement` or `description`, whichever the node has.
+    pub text: Option<String>,
+    pub category: Option<String>,
+    pub severity: Option<String>,
+    pub rationale: Option<String>,
+    pub constraints: Vec<String>,
+    /// Further checks. One whose command the node already has only gets the `asserts`.
+    pub verification: Vec<String>,
+    /// What the one `verification` must prove, in addition.
+    pub asserts: Vec<String>,
+}
+
+impl NodeEdit {
+    fn apply(&self, n: &mut Map<String, Value>) -> Result<(), String> {
+        if !self.asserts.is_empty() && self.verification.len() != 1 {
+            return Err("asserts need exactly one verification: the command they belong to".into());
+        }
+        for t in &self.drop_constraints {
+            drop_one(n.get_mut("constraints"), t, "constraint")?;
+        }
+        for t in &self.drop_verification {
+            drop_one(n.get_mut("verification"), t, "verification")?;
+        }
+        for t in &self.drop_asserts {
+            let checks = n.get_mut("verification").and_then(Value::as_array_mut);
+            let lists = checks.into_iter().flatten();
+            let mut lists: Vec<&mut Value> = lists.filter_map(|c| c.get_mut("asserts")).collect();
+            let hits = |l: &Value| {
+                l.as_array()
+                    .map_or(0, |l| l.iter().filter(|a| has(a, t)).count())
+            };
+            only_one(lists.iter().map(|l| hits(l)).sum(), t, "assert")?;
+            let list = lists.iter_mut().find(|l| hits(l) == 1);
+            drop_one(list.map(|l| &mut **l), t, "assert")?;
+        }
+        if let Some(checks) = n.get_mut("verification").and_then(Value::as_array_mut) {
+            for c in checks.iter_mut().filter_map(Value::as_object_mut) {
+                if c.get("asserts") == Some(&json!([])) {
+                    c.shift_remove("asserts");
+                }
+            }
+        }
+        if n.get("constraints") == Some(&json!([])) {
+            n.shift_remove("constraints");
+        }
+        for (old, new) in &self.replace {
+            if old.is_empty() {
+                return Err("nothing to replace: the old text is empty".into());
+            }
+            let mut texts = vec![];
+            for (k, v) in n.iter_mut() {
+                if EDITABLE.contains(&k.as_str()) {
+                    strings(v, &mut texts);
+                }
+            }
+            only_one(
+                texts.iter().map(|s| s.matches(old).count()).sum(),
+                old,
+                "text",
+            )?;
+            for s in texts {
+                *s = s.replace(old, new);
+            }
+        }
+        if let Some(text) = &self.text {
+            let key = ["expectation", "statement", "description"];
+            let key = key.into_iter().find(|k| n.contains_key(*k));
+            n[key.ok_or("the node has no text")?] = json!(text);
+        }
+        for (k, v) in [
+            ("title", &self.title),
+            ("category", &self.category),
+            ("severity", &self.severity),
+        ] {
+            if let Some(v) = v {
+                n.insert(k.into(), json!(v));
+            }
+        }
+        if let Some(r) = &self.rationale {
+            let meta = n.entry("metadata").or_insert_with(|| json!({}));
+            meta["rationale"] = json!(r);
+        }
+        if !self.constraints.is_empty() {
+            if !n.contains_key("constraints") {
+                let at = n.keys().position(|k| k == "verification" || k == "links");
+                n.shift_insert(at.unwrap_or(n.len()), "constraints".into(), json!([]));
+            }
+            let list = n["constraints"].as_array_mut();
+            list.ok_or("constraints is not a list")?
+                .extend(self.constraints.iter().map(|c| json!(c)));
+        }
+        for command in &self.verification {
+            let list = n.entry("verification").or_insert_with(|| json!([]));
+            let list = list.as_array_mut().ok_or("verification is not a list")?;
+            let same = |c: &Value| c == command || c.get("command") == Some(&json!(command));
+            let k = list.iter().position(same).unwrap_or_else(|| {
+                list.push(json!({"command": command}));
+                list.len() - 1
+            });
+            if !self.asserts.is_empty() {
+                if list[k].is_string() {
+                    list[k] = json!({"command": command});
+                }
+                let c = list[k].as_object_mut().expect("made or found above");
+                let known = c.entry("asserts").or_insert_with(|| json!([]));
+                let known = known.as_array_mut().ok_or("asserts is not a list")?;
+                known.extend(self.asserts.iter().map(|a| json!(a)));
+            }
+        }
+        Ok(())
+    }
+}
+
+const EDITABLE: [&str; 7] = [
+    "title",
+    "description",
+    "expectation",
+    "statement",
+    "constraints",
+    "verification",
+    "metadata",
+];
+
+/// Whether a constraint, a check (except its `asserts`) or an assert contains `t`.
+fn has(v: &Value, t: &str) -> bool {
+    match v {
+        Value::String(s) => s.contains(t),
+        Value::Object(o) => o.iter().any(|(k, v)| k != "asserts" && has(v, t)),
+        Value::Array(a) => a.iter().any(|v| has(v, t)),
+        _ => false,
+    }
+}
+
+fn only_one(found: usize, t: &str, what: &str) -> Result<(), String> {
+    match found {
+        1 => Ok(()),
+        0 => Err(format!("no {what} contains: {t}")),
+        n => Err(format!("{what} found {n} times, give more of it: {t}")),
+    }
+}
+
+/// Remove the one entry of `list` that contains `t`.
+fn drop_one(list: Option<&mut Value>, t: &str, what: &str) -> Result<(), String> {
+    let mut none = vec![];
+    let list = list.and_then(Value::as_array_mut).unwrap_or(&mut none);
+    only_one(list.iter().filter(|v| has(v, t)).count(), t, what)?;
+    list.retain(|v| !has(v, t));
+    Ok(())
+}
+
+/// All texts in `v`, except the kind of a check.
+fn strings<'a>(v: &'a mut Value, out: &mut Vec<&'a mut String>) {
+    match v {
+        Value::String(s) => out.push(s),
+        Value::Array(a) => a.iter_mut().for_each(|v| strings(v, out)),
+        Value::Object(o) => {
+            let texts = o.iter_mut().filter(|(k, _)| *k != "kind");
+            texts.for_each(|(_, v)| strings(v, out));
+        }
+        _ => {}
+    }
+}
+
 /// Build a node object in the conventional key order. Callers fill in the optional fields they have.
 #[derive(Default)]
 pub struct NodeSpec {
@@ -625,7 +817,8 @@ impl NodeSpec {
     pub fn into_map(self) -> Result<Map<String, Value>, String> {
         if !self.asserts.is_empty() && self.verification.len() != 1 {
             return Err(
-                "asserts need exactly one verification; add further checks in the node file".into(),
+                "asserts need exactly one verification; add further checks with `ursus edit`"
+                    .into(),
             );
         }
         let mut m = Map::new();
@@ -756,6 +949,98 @@ mod tests {
         bad.shift_remove("description");
         assert!(dir.new_node(bad, None).is_err());
         assert!(dir.ids().is_empty());
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn edit_changes_only_what_it_names_and_writes_nothing_invalid() {
+        let d = tmp("edit");
+        let mut dir = Dir::open(&d).unwrap();
+        let node = json!({"id": "D-1", "type": "domain", "title": "One", "statement": "It simply works.", "constraints": ["fast", "safe and fast"],
+            "verification": [{"kind": "command", "command": "run a", "asserts": ["works", "is fast"]}, "run b"]});
+        dir.new_node(node.as_object().unwrap().clone(), None)
+            .unwrap();
+        let mut edit = |e: NodeEdit| {
+            dir.edit_node("D-1", &e)
+                .map(|c| (c, dir.read_node("D-1").unwrap()))
+        };
+        let s = |v: &[&str]| -> Vec<String> { v.iter().map(|x| x.to_string()).collect() };
+
+        // ambiguous, missing, invalid: refused, and all of the edit with it
+        for bad in [
+            NodeEdit {
+                title: Some("New".into()),
+                drop_constraints: s(&["fast"]),
+                ..Default::default()
+            },
+            NodeEdit {
+                title: Some("New".into()),
+                drop_asserts: s(&["slow"]),
+                ..Default::default()
+            },
+            NodeEdit {
+                title: Some("New".into()),
+                replace: vec![("fast".into(), "x".into())],
+                ..Default::default()
+            },
+            NodeEdit {
+                title: Some("New".into()),
+                asserts: s(&["p"]),
+                ..Default::default()
+            },
+            NodeEdit {
+                title: Some(String::new()),
+                ..Default::default()
+            },
+            NodeEdit {
+                drop_verification: s(&["run a", "run b"]),
+                ..Default::default()
+            },
+        ] {
+            assert!(edit(bad).is_err());
+        }
+        let (changed, n) = edit(NodeEdit::default()).unwrap();
+        assert!(!changed);
+        assert_eq!(
+            (&n["title"], &n["constraints"][0]),
+            (&json!("One"), &json!("fast"))
+        );
+
+        let (changed, n) = edit(NodeEdit {
+            drop_constraints: s(&["safe and"]),
+            drop_asserts: s(&["is fast"]),
+            replace: vec![("works.".into(), "works well.".into())],
+            constraints: s(&["small"]),
+            verification: s(&["run b"]),
+            asserts: s(&["is small"]),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(changed);
+        assert_eq!(n["statement"], "It simply works well.");
+        assert_eq!(n["constraints"], json!(["fast", "small"]));
+        assert_eq!(
+            n["verification"],
+            json!([{"kind": "command", "command": "run a", "asserts": ["works"]}, {"command": "run b", "asserts": ["is small"]}])
+        );
+        // the last constraint and assert take their list with them; a dropped and re-added check is replaced
+        let (_, n) = edit(NodeEdit {
+            drop_constraints: s(&["fast", "small"]),
+            drop_asserts: s(&["works"]),
+            drop_verification: s(&["run b"]),
+            verification: s(&["run c"]),
+            text: Some("Anew and better.".into()),
+            rationale: Some("because of that".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(n.get("constraints").is_none());
+        assert_eq!(n["statement"], "Anew and better.");
+        assert_eq!(n["metadata"]["rationale"], "because of that");
+        assert_eq!(
+            n["verification"],
+            json!([{"kind": "command", "command": "run a"}, {"command": "run c"}])
+        );
         std::fs::remove_dir_all(d).unwrap();
     }
 

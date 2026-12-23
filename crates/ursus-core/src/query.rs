@@ -370,6 +370,18 @@ pub struct Brief {
     pub named: Vec<Reached>,
 }
 
+impl Brief {
+    /// Splits [`Brief::binding`] into the rules on the nodes and the rest: contracts, and what rules lead to.
+    pub fn rules_and_contracts(&self) -> (Vec<&Text>, Vec<&Text>) {
+        let is_rule = |t: &&Text| {
+            let on = |c: &Context| c.rules.iter().any(|r| r.id == t.id);
+            let contract = |c: &Context| c.implements.iter().any(|r| r.id == t.id);
+            self.nodes.iter().any(on) && !self.nodes.iter().any(contract)
+        };
+        self.binding.iter().partition(is_rule)
+    }
+}
+
 /// One entry of [`checks`].
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 pub struct Check {

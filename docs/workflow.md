@@ -3,7 +3,7 @@
 The graph is the contract between a person and an agent: people decide what the system must do and why; agents implement and verify against nodes. Everything an agent needs for a task is reachable from one node.
 
 !!! note
-    ursus has no MCP server. Agents read and write the JSON files and run the CLI: `ursus show ID` prints a node and its links, `ursus context ID...` gathers everything below in one call (see the [CLI reference](cli.md)).
+    ursus has no MCP server. Agents run the CLI and need not open the JSON files: `ursus new` and `ursus edit` write nodes, `ursus show ID` prints a node and its links, `ursus context ID...` gathers everything below in one call (see the [CLI reference](cli.md)).
 
 ## Implement a behavior
 
@@ -46,7 +46,7 @@ A rule that is narrowed without a word is the worst outcome: graph and code agre
 |---|---|
 | The behavior, contract or rule is no longer wanted | `ursus remove`, in the commit that removes the code and its tests |
 | A decision is replaced by another | keep it; the new decision `supersedes` it |
-| The fact stays, its text changes | edit the node |
+| The fact stays, its text changes | `ursus edit` |
 | Two nodes say the same | move what only one of them says into the other, point the links there, remove the empty one |
 | The id is wrong or misleading | `ursus rename`; not for a mere change of title or order, since commits, tests and people refer to ids |
 

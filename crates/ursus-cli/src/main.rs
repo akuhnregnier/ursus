@@ -3,7 +3,7 @@
 use clap::{Parser, Subcommand};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use ursus_core::edit::{Dir, NodeSpec};
+use ursus_core::edit::{Dir, NodeEdit, NodeSpec};
 use ursus_core::query::{self, search_text};
 use ursus_core::{lint, specdir, validate, Graph, SpecDir};
 
@@ -102,6 +102,9 @@ enum Cmd {
         /// and contract that binds them. Each check once.
         #[arg(long, conflicts_with_all = ["basis", "outline"])]
         checks: bool,
+        /// Name the rules by id and title only: for a second look, after you have read their text (the outline has it).
+        #[arg(long, conflicts_with_all = ["outline", "checks", "json"])]
+        rule_titles: bool,
         #[arg(long)]
         json: bool,
     },
@@ -134,11 +137,11 @@ enum Cmd {
         id: String,
         #[arg(long)]
         title: String,
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         description: Option<String>,
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         expectation: Option<String>,
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         statement: Option<String>,
         /// For a decision: architecture, stack, pattern or interface.
         #[arg(long)]
@@ -150,12 +153,12 @@ enum Cmd {
         #[arg(long)]
         verification: Vec<String>,
         /// A property the verification must prove (repeatable; needs exactly one --verification).
-        #[arg(long = "assert", value_name = "PROPERTY")]
+        #[arg(long = "assert", value_name = "PROPERTY", allow_hyphen_values = true)]
         asserts: Vec<String>,
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         rationale: Option<String>,
         /// A rule for this node alone (repeatable; not for features and layers).
-        #[arg(long = "constraint", value_name = "RULE")]
+        #[arg(long = "constraint", value_name = "RULE", allow_hyphen_values = true)]
         constraints: Vec<String>,
         /// Add `PARENT contains ID`.
         #[arg(long)]
@@ -163,6 +166,64 @@ enum Cmd {
         /// A link of the new node (repeatable), e.g. `--link depends_on:OTHER`.
         #[arg(long = "link", value_name = "EDGE:TARGET", value_parser = parse_link)]
         links: Vec<(String, String)>,
+    },
+    /// Change what a node says, without touching its file: validated before writing. For links: `link`, `unlink`.
+    #[command(group = clap::ArgGroup::new("change").required(true).multiple(true))]
+    Edit {
+        id: String,
+        #[arg(long, group = "change")]
+        title: Option<String>,
+        /// The new expectation, statement or description, whichever the node has. `-` reads it from stdin.
+        #[arg(long, group = "change", allow_hyphen_values = true)]
+        text: Option<String>,
+        /// Replace a passage that stands exactly once in the title, text, constraints, checks, asserts and rationale
+        /// (repeatable).
+        #[arg(long, group = "change", num_args = 2, value_names = ["OLD", "NEW"], allow_hyphen_values = true)]
+        replace: Vec<String>,
+        /// Add a rule for this node alone (repeatable).
+        #[arg(
+            long = "constraint",
+            value_name = "RULE",
+            group = "change",
+            allow_hyphen_values = true
+        )]
+        constraints: Vec<String>,
+        /// Drop the constraint that contains TEXT (repeatable).
+        #[arg(
+            long = "drop-constraint",
+            value_name = "TEXT",
+            group = "change",
+            allow_hyphen_values = true
+        )]
+        drop_constraints: Vec<String>,
+        /// Add a check (repeatable). A command that the node already has only gets the --assert entries.
+        #[arg(long, value_name = "COMMAND", group = "change")]
+        verification: Vec<String>,
+        /// A property that the one --verification must prove (repeatable).
+        #[arg(
+            long = "assert",
+            value_name = "PROPERTY",
+            group = "change",
+            allow_hyphen_values = true
+        )]
+        asserts: Vec<String>,
+        /// Drop the check whose command contains TEXT (repeatable).
+        #[arg(long, value_name = "TEXT", group = "change")]
+        drop_verification: Vec<String>,
+        /// Drop the assert that contains TEXT (repeatable).
+        #[arg(
+            long = "drop-assert",
+            value_name = "TEXT",
+            group = "change",
+            allow_hyphen_values = true
+        )]
+        drop_asserts: Vec<String>,
+        #[arg(long, group = "change")]
+        category: Option<String>,
+        #[arg(long, group = "change")]
+        severity: Option<String>,
+        #[arg(long, group = "change", allow_hyphen_values = true)]
+        rationale: Option<String>,
     },
     /// Add a link: `ursus link FROM depends_on TO`.
     Link {
@@ -449,7 +510,7 @@ fn checks(g: &Graph, ids: &[usize], as_json: bool) {
     }
 }
 
-fn context(g: &Graph, nodes: &[usize], basis: bool, as_json: bool) {
+fn context(g: &Graph, nodes: &[usize], basis: bool, rule_titles: bool, as_json: bool) {
     let b = query::context(g, nodes, basis);
     if as_json {
         return print_json(&b);
@@ -495,7 +556,7 @@ fn context(g: &Graph, nodes: &[usize], basis: bool, as_json: bool) {
         line("Contains", near(&c.contains));
         println!();
     }
-    let section = |title: &str, texts: &[query::Text]| {
+    let section = |title: &str, texts: &[&query::Text]| {
         if !texts.is_empty() {
             println!("# {title}\n");
         }
@@ -504,7 +565,28 @@ fn context(g: &Graph, nodes: &[usize], basis: bool, as_json: bool) {
             println!();
         }
     };
-    section("Binding: rules and contracts", &b.binding);
+    let (rules, contracts) = b.rules_and_contracts();
+    if rule_titles {
+        section("Binding: contracts", &contracts);
+        if !rules.is_empty() {
+            println!("# Binding: rules, by title (`ursus show ID` has the text)\n");
+            for r in rules {
+                println!(
+                    "- {} [{}]: {}{}",
+                    r.id,
+                    r.ty,
+                    r.title,
+                    replaced(&r.superseded_by)
+                );
+            }
+            println!();
+        }
+    } else {
+        section(
+            "Binding: rules and contracts",
+            &b.binding.iter().collect::<Vec<_>>(),
+        );
+    }
     line(
         "Shared rules, which bind every node above",
         b.shared.clone(),
@@ -514,7 +596,7 @@ fn context(g: &Graph, nodes: &[usize], basis: bool, as_json: bool) {
     }
     section(
         "Built on: dependencies and their contracts. The graph does not say whether the code has them (if not: --basis)",
-        &b.relied,
+        &b.relied.iter().collect::<Vec<_>>(),
     );
     if !b.groups.is_empty() {
         println!("# Groups these nodes are in\n");
@@ -755,6 +837,7 @@ fn run(cli: Cli) -> Result<u8, String> {
             subtree,
             basis,
             checks: only_checks,
+            rule_titles,
             json,
             ..
         } => {
@@ -763,7 +846,7 @@ fn run(cli: Cli) -> Result<u8, String> {
             if only_checks {
                 checks(&g, &nodes, json);
             } else {
-                context(&g, &nodes, basis, json);
+                context(&g, &nodes, basis, rule_titles, json);
             }
         }
         Cmd::Affected { id, since, json } => match since {
@@ -805,6 +888,47 @@ fn run(cli: Cli) -> Result<u8, String> {
             let rel = Dir::open(dir)?.new_node(spec.into_map()?, parent.as_deref())?;
             println!("created {rel}");
             print_outside_root(dir, Some(&id))?;
+        }
+        Cmd::Edit {
+            id,
+            title,
+            text,
+            replace,
+            constraints,
+            drop_constraints,
+            verification,
+            asserts,
+            drop_verification,
+            drop_asserts,
+            category,
+            severity,
+            rationale,
+        } => {
+            let text = match text.as_deref() {
+                Some("-") => {
+                    Some(std::io::read_to_string(std::io::stdin()).map_err(|e| e.to_string())?)
+                }
+                _ => text,
+            };
+            let change = NodeEdit {
+                title,
+                text: text.map(|t| t.trim_end().to_owned()),
+                replace: replace
+                    .chunks(2)
+                    .map(|p| (p[0].clone(), p[1].clone()))
+                    .collect(),
+                constraints,
+                drop_constraints,
+                verification,
+                asserts,
+                drop_verification,
+                drop_asserts,
+                category,
+                severity,
+                rationale,
+            };
+            let changed = Dir::open(dir)?.edit_node(&id, &change)?;
+            println!("{}", if changed { "edited" } else { "no change" });
         }
         Cmd::Link { from, edge, to } => {
             let added = Dir::open(dir)?.link(&from, &edge, &to)?;
