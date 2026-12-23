@@ -79,10 +79,12 @@ Nodes that contain every `TERM`, as a case-insensitive substring of id, title, d
 
 ```text
 ursus context ID... [--subtree] [--basis] [--json] [-g PATH]
+ursus context ID... --outline [--json] [-g PATH]
 ```
 
 Everything an agent needs to implement one or more nodes, each node's text exactly once:
 
+- with several nodes, first the `Shared rules` that bind all of them; in the nodes they are then only `the shared ones`;
 - the requested nodes in full, each followed by the ids that matter to it: `Rules` (nodes that constrain it, with origin `direct`, `inherited`, `layer`, `direct+layer`, or `layer-decision` for a decision that arrives through a layer), `Implements`, `Depends on`, `Within` and `Contains`;
 - the referenced nodes. Rules and `implements` targets come in full, with `constraints`, `verification` and rationale; `depends_on` targets without `verification` and `metadata`;
 - the groups around the nodes with their description, and which other members they have that are not part of this brief;
@@ -92,9 +94,11 @@ Everything an agent needs to implement one or more nodes, each node's text exact
 
 `--basis` also prints everything the nodes transitively depend on in full, with its own rules, contracts and verification, under the heading `Basis`. The graph does not record what the code already has, so use it when some of that may be missing, for example when only some features of a new product are built.
 
+`--outline` is for finding your way in a feature or a whole product, whose full text is too long to read. It prints each ID with everything it contains as an indented list of ids, types and titles, and below it every rule that binds something there: its statement and `constraints`, and what it binds. The other text and all verification are left out, so read the nodes you work on with a plain `context` afterwards.
+
 A node that another one replaces carries `(superseded by ID)`. A replaced rule appears only where its successor does not reach (see [constraints](constraints.md#superseded-guidance-is-dropped)); the successor is then printed too.
 
-With `--json` it returns `nodes` (each with `node`, `basis`, `rules`, `implements`, `depends_on`, `within`, `contains`), `referenced`, `groups`, `mentioned` and `superseded`; rules there carry their `path`.
+With `--json` it returns `nodes` (each with `node`, `basis`, `rules`, `implements`, `depends_on`, `within`, `contains`), `shared`, `referenced`, `groups`, `mentioned` and `superseded`; `rules` lists the shared ones too, and each with its `path`. With `--outline` it returns `nodes` (with `depth`) and `rules` (with `binds`).
 
 ### `affected`
 

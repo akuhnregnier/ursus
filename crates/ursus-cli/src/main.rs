@@ -94,6 +94,10 @@ enum Cmd {
         /// Also print in full everything the nodes depend on: for code that does not have all of it yet.
         #[arg(long)]
         basis: bool,
+        /// Only an overview of each ID with everything it contains: ids and titles, and the text of the rules that
+        /// bind there. For finding the nodes to read in full.
+        #[arg(long, conflicts_with = "basis")]
+        outline: bool,
         #[arg(long)]
         json: bool,
     },
@@ -391,6 +395,52 @@ fn print_node(level: &str, n: &serde_json::Value, b: &query::Brief) {
     print_json(&d);
 }
 
+fn outline(g: &Graph, ids: &[String], as_json: bool) -> Result<(), String> {
+    let o = query::outline(g, &indices(g, ids)?);
+    if as_json {
+        print_json(&o);
+        return Ok(());
+    }
+    let replaced = |by: &[String]| match by {
+        [] => String::new(),
+        by => format!(" (superseded by {})", by.join(", ")),
+    };
+    println!("# Nodes\n");
+    for n in &o.nodes {
+        let by = replaced(&n.superseded_by);
+        println!(
+            "{}{} [{}]: {}{by}",
+            "  ".repeat(n.depth),
+            n.id,
+            n.ty,
+            n.title
+        );
+    }
+    if !o.rules.is_empty() {
+        println!("\n# Rules that bind them\n");
+    }
+    for r in &o.rules {
+        let severity = r
+            .severity
+            .as_ref()
+            .map_or(String::new(), |s| format!(", {s}"));
+        let by = replaced(&r.superseded_by);
+        println!("## {} [{}{severity}]: {}{by}\n", r.id, r.ty, r.title);
+        println!("{}", r.text);
+        r.constraints.iter().for_each(|c| println!("- {c}"));
+        // a rule does not bind itself
+        let others = o.nodes.iter().filter(|n| n.id != r.id).count();
+        let binds = match r.binds.len() {
+            n if n == others => "all of them".to_owned(),
+            0..=10 => r.binds.join(", "),
+            n => format!("{n} of them (`ursus affected {}` names them)", r.id),
+        };
+        println!("\nBinds: {binds}\n");
+    }
+    println!("This is an overview. Before you change or build a node, read it with `ursus context ID...`: its text, contracts and verification are not above.");
+    Ok(())
+}
+
 fn context(
     g: &Graph,
     ids: &[String],
@@ -420,6 +470,18 @@ fn context(
             .map(|r| format!("{} ({})", r.id, r.title))
             .collect()
     };
+    let origin = |id: &str, origin: Option<&str>, via: &[String]| match (origin, via) {
+        (None, _) => id.to_owned(),
+        (Some(o), []) => format!("{id} [{o}]"),
+        (Some(o), via) => format!("{id} [{o} via {}]", via.join(" > ")),
+    };
+    if !b.shared.is_empty() {
+        println!("# Shared rules: each binds every node below up to the referenced ones, and is printed in full once below\n");
+        for s in &b.shared {
+            println!("{}: {}", origin(&s.id, s.origin, &s.via_layers), s.title);
+        }
+        println!();
+    }
     let mut in_basis = false;
     for c in &b.nodes {
         if c.basis && !in_basis {
@@ -427,12 +489,18 @@ fn context(
             println!("# Basis: what the nodes above depend on. Build what the code does not have yet, use the rest as it is\n");
         }
         print_node(if c.basis { "##" } else { "#" }, &c.node, &b);
-        let rule = |r: &query::Rule| match r.via_layers.is_empty() {
-            true => format!("{} [{}]", r.id, r.origin),
-            false => format!("{} [{} via {}]", r.id, r.origin, r.via_layers.join(" > ")),
-        };
         println!();
-        line("Rules", c.rules.iter().map(rule).collect());
+        let shared = |r: &&query::Rule| b.shared.iter().any(|s| s.id == r.id);
+        let (all, own): (Vec<_>, Vec<_>) = c.rules.iter().partition(shared);
+        let mut rules: Vec<String> = Vec::new();
+        if !all.is_empty() {
+            rules.push("the shared ones".into());
+        }
+        rules.extend(
+            own.iter()
+                .map(|r| origin(&r.id, Some(r.origin), &r.via_layers)),
+        );
+        line("Rules", rules);
         line("Implements", hops(&c.implements));
         line("Depends on", hops(&c.depends_on));
         line("Within", hops(&c.within));
@@ -665,9 +733,16 @@ fn run(cli: Cli) -> Result<u8, String> {
         } => return sync(dir, range, &code, staged),
         Cmd::Context {
             id,
+            outline: true,
+            json,
+            ..
+        } => outline(&Graph::from_dir(dir)?, &id, json)?,
+        Cmd::Context {
+            id,
             subtree,
             basis,
             json,
+            ..
         } => context(&Graph::from_dir(dir)?, &id, subtree, basis, json)?,
         Cmd::Affected { id, since, json } => match since {
             Some(rev) => affected_since(dir, &rev, json)?,

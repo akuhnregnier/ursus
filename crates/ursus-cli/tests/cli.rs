@@ -997,3 +997,48 @@ fn root_names_the_product_of_a_graph_that_has_none() {
     assert_eq!(read()["root"], "OUT");
     assert_eq!(run(&["remove", "SHOP", "--unlink"]).0, Some(0));
 }
+
+#[test]
+fn context_names_shared_rules_once_and_outlines_a_product() {
+    let (_tmp, run) = shop();
+    let policy = |id: &str, to: &str| {
+        let a = ["new", "policy", id, "--title", "Quiet", "--statement"];
+        let b = ["No sounds.", "--severity", "hard", "--verification", "ears"];
+        assert_eq!(run(&[&a[..], &b, &["--link", to]].concat()).0, Some(0));
+    };
+    policy("POL-ALL", "constrains:SHOP");
+    policy("POL-ONE", "constrains:SHOP-01");
+    let (_, text) = run(&["context", "SHOP-01", "SHOP-02"]);
+    let top = text.split("# SHOP-01 [behavior]").next().unwrap();
+    assert!(top.contains("POL-ALL [inherited]: Quiet"), "{text}");
+    assert!(!top.contains("POL-ONE"), "{text}");
+    assert!(
+        text.contains("Rules: the shared ones, POL-ONE [direct]\n"),
+        "{text}"
+    );
+    assert!(text.contains("Rules: the shared ones\n"), "{text}");
+    assert_eq!(text.matches("## POL-ALL [policy]").count(), 1, "{text}");
+    // one node shares nothing
+    let (_, text) = run(&["context", "SHOP-02"]);
+    assert!(text.contains("Rules: POL-ALL [inherited]\n"), "{text}");
+    assert!(!text.contains("hared"), "{text}");
+
+    let (code, text) = run(&["context", "SHOP", "--outline"]);
+    assert_eq!(code, Some(0));
+    for part in [
+        "SHOP [feature]: Shop\n  SHOP-01 [behavior]: Goods\n  SHOP-02 [behavior]: Goods\n",
+        "## POL-ALL [policy, hard]: Quiet\n\nNo sounds.\n\nBinds: all of them\n",
+        "Binds: SHOP-01\n",
+        "read it with `ursus context ID...`",
+    ] {
+        assert!(text.contains(part), "{part}: {text}");
+    }
+    for absent in ["Goods are listed", "ears", "LONE"] {
+        assert!(!text.contains(absent), "{absent}: {text}");
+    }
+    let (_, json) = run(&["context", "SHOP", "--outline", "--json"]);
+    let json: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(json["nodes"].as_array().unwrap().len(), 3);
+    assert_eq!(json["rules"][0]["binds"].as_array().unwrap().len(), 3);
+    assert_eq!(run(&["context", "SHOP", "--outline", "--basis"]).0, Some(2));
+}
