@@ -1,0 +1,72 @@
+# Round three: do earlier agreements survive later changes?
+
+Written before any run with ursus, on 2026-12-23. Rounds one and two asked whether one change comes out right. It nearly always
+did, with and without ursus. This round tests what a spec graph is for: that something agreed once still holds after others,
+who weren't there, have gone on building.
+
+## Setup
+
+**Chains.** Two projects, each with five requests in a row (`cases/api-chain`, `cases/ui-chain`). Each request is carried out by a
+**new agent**, who sees the code, the git history and what the earlier agents left behind, but neither earlier requests nor transcripts.
+
+- `api-chain`: the FastAPI backend of `full-stack-fastapi-template` with item sharing: history, archive, comments, assignees, overview.
+- `ui-chain`: the React app `bulletproof-react` with search and pins: drafts, closed discussions, activity, answers and reports, home page.
+
+Requests 1 to 4 each state one or more **agreements** that hold everywhere, for example "nobody's email address is shown to others",
+"an archived item is frozen", "a draft is only for its author". Later requests add places where these matter **without mentioning them**.
+
+**Three ways**, four chains each per project (24 chains, 120 sessions):
+
+| Way | What the agent finds | What it is told |
+| --- | --- | --- |
+| `none` | code, tests, README, history | carry out the request |
+| `notes` | the same, and `docs/product.md` | the rules and decisions are in there; keep it up to date |
+| `graph` | the same, and `specgraph/` with ursus as fixed after round two | the project is specified as a graph; work with the skills |
+
+The notes at the start were written by an agent from the text of the graph at the start, so both hold the same facts.
+All agents: the same model (sonnet), at most 5 USD per session, the same words otherwise.
+
+Two kinds of agreements:
+
+- **In the code:** following the code that is there gives the right result (a shared function for names, a filter for archived items).
+- **Only said:** the code that is there suggests the opposite (a new list copied from an old one has no limit of 100; a new action
+  copied from an old one shows a message that it has worked). Whoever doesn't know the agreement gets it wrong.
+
+The first calibration (one chain per project without the second kind) lost 2 of 23 agreements in the API and none in the UI, so the
+first kind alone is too easy. The second kind was added then: exactly the rules that those two chains, not knowing them, didn't follow.
+Both kinds are reported separately.
+
+## Measures
+
+1. **Main measure: earlier agreements that hold at the end of the chain.** The hidden tests named `s<step>x<rule>` check a rule of an
+   earlier step (0: the start) at a place that a later step added. Share of them that pass at the end, per chain, compared
+   between the ways as means of the four chains.
+2. What the request itself says (tests `s<step> ...`), right after the step.
+3. Regressions: tests that passed right after their step and fail at the end.
+4. The project's own checks at the end; money and time.
+5. How true the notes and the graph are at the end; what the agents read of them.
+
+The chain is the unit: tests within a chain are not independent. With four chains per way only large differences can be told from chance.
+
+## Rules
+
+- **Calibration without ursus only.** Requests were fixed after the first calibration, before any counted run. The tests are checked
+  against the first `none` chain of each project, corrected only where they demand more than the request says, and then frozen
+  (`FROZEN` holds the checksums) before the first `graph` or `notes` run.
+- A test that turns out to be wrong later is corrected for all chains and named in the report, with the result before and after.
+- **Same checks for everyone:** a defect that is found in one result is probed in all.
+- **Blind evaluation:** a reviewer of final code sees it without graph, notes, history and names of the ways. A second reviewer repeats a part of it.
+- Agents don't know that they are observed; the repository is not pushed while any of them works.
+
+## Expectations
+
+- `none` loses agreements that have left little trace in code near the new place (privacy of comments in history and overview, mail to
+  oneself, times on a new page), and keeps those that a shared function enforces.
+- `notes` and `graph` both do better than `none`. If ursus is worth its extra cost, `graph` does better than `notes`.
+- `graph` costs about 1.5 times as much as `none`, `notes` about 1.2 times.
+
+## Tests of the fixes alone
+
+- The changed coherence skill on nine changes of round two: five with known contradictions or left-over instructions, four without.
+- Briefs for partial builds: what the old and the new `ursus context` give for the same features.
+- `ursus affected --since` on the changes of round two: does it list the nodes that evaluators found missed?

@@ -14,6 +14,8 @@
 
 What this round cannot show is the main promise of a graph: that a *later* change, by someone who was not there, goes better. The runs without ursus started from code that was already good and well tested.
 
+> **Correction, 2026-12-23.** Point 3 says more than the data does. The 6 missed faults without ursus are three distinct faults in two cases (one of them missed by all three runs), and the 5 silent wishes are two distinct wishes. See "Afterwards" at the end.
+
 ## Numbers
 
 | Case | Way | Runs | Hidden tests | Cost to build, USD | Lines of code / tests | Faults planted, not noticed | Real or likely major defects | False statements in the graph |
@@ -141,3 +143,25 @@ The last case but one shows a limit of the approach: what the graph forgets, the
 **Needs a decision:** a command that runs the verifications (A8), and one that edits a node (D).
 
 **Then round three**, about the promise: a chain of four or five changes to one project, each by a new agent, with and without a graph, and with tests that check at the end what was agreed at the beginning.
+
+## Afterwards: every known defect, looked for in every result
+
+An evaluator saw one result at a time, so a defect found in one was never looked for in the others. `probes/r2/` now does that: tests for behavior (`run.py`, `results.json`) and the same source change in every result (`mutate.py`, `mutants.json`).
+
+| Defect | Found in round two in | Is also in | Is not in |
+|---|---|---|---|
+| Undo fails after ids were reused | complex api `one` | - | `none`, `split` |
+| Undo deletes an entry that was given to another person since | complex api `one` | `none`, `split` | - |
+| Choice lost when the canvas is reset | complex ui `one` | - | `none`, `split` |
+| The shortcut works behind the open dialog | complex ui `none` | `one` | `split` |
+| Unpinning removes everybody's pins and no test notices | medium ui `one` 2 | - | the other 8 |
+| Unpinning removes *all* pins of a person and no test notices | nowhere | **all 9** | - |
+| 14 days become 13 or 15 and no test notices | medium api `split` 2 | - | the other 8 |
+| Stored data of another shape leaves a blank page | new ui `some` 1 | - | the other 5 |
+| A half-typed time is dropped on saving | new ui `none` 2 | `none` 1 | `all`, `some` |
+| `DELETE .../signup/` with an empty id drops the caller out | new api `some` 1 | `none` 1 | the other 4 |
+| No server among the dependencies | new api `all` 2 | - | the other 5 |
+| No README that says how to start | new api `all`, `some` | all 4 with ursus | both `none` |
+| A broken body without a token gives 422 instead of 401 | new api `none` 2 | all 6 | - |
+
+So most single defects are chance and say nothing about a way. Two follow the way in all runs of a case: the half-typed time (only without ursus) and the missing README (only with it).
