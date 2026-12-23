@@ -1,0 +1,6 @@
+- `prettier --write src` also rewrites src/index.css (unformatted at base); restored it. minor
+- userEvent's Enter submits a two-field form without a submitter, while browsers click the form's default button. "Draft unless the Publish submitter" makes both save a draft. minor
+- react-hook-form `isDirty` stays true when a field without default value is typed into and emptied (Create Discussion); compared values instead. minor
+- The in-memory mock db keeps rows between tests of one file (resetDb only clears localStorage), so lookups by title found earlier rows. minor
+- ursus: `link FORM-DISCARD implements POL-...` succeeds but `check` then fails (implements_invalid); wanted link to refuse. Unlinked. minor
+- ursus: the graph had no product root for rules on 'every form' / 'whatever we add'; added APP feature as root. minor

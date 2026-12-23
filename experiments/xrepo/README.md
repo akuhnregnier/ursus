@@ -63,6 +63,8 @@ all chains are in `probes/r3/`:
 
     XWORK=<scratch dir> python3 run3.py r3 work,check,record,judge api-chain/graph/1 ...
 
+`runs/r3b/` is a second run of the six graph chains after ursus was changed (end of ROUND3.md and "The graph chains again" in REPORT3.md).
+
 ## What is recorded (`runs/rN/<case>/`)
 
 - `author/units.json`, `briefs/`, `graph-author/`, `graph-open/`, `graph-open.diff`

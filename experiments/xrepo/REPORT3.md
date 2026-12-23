@@ -8,6 +8,8 @@ Design, rules and changes on the way: [ROUND3.md](ROUND3.md).
 
 **In this test ordinary notes did better than the graph, for less money.**
 
+*Later: after changes to ursus the graph chains lost nothing either, but still cost more than notes. See [The graph chains again](#the-graph-chains-again).*
+
 | | none | notes | graph |
 |---|---|---|---|
 | Earlier agreements that hold at the end, API | 95 % | **100 %** | 98 % |
@@ -113,11 +115,52 @@ The first row shows a limit of every kind of record: the rule "nobody loses what
 
 ## Since then: the five changes are made
 
-All five are in ursus (skills, CLI, docs). Whether 1 and 2 help is **not tested yet**; their examples come from other subjects than the hidden tests, so the same chains can be used.
+All five are in ursus (skills, CLI, docs). The six graph chains ran again with them: see the next section.
 
 - **`affected --since`**, over the same 30 steps: names 29 % of the unedited nodes on average instead of 96 %, in 1.1 kB per step (`probes/r3/affected-size-after.py`).
   It names a rule and a count when the rule binds more than ten nodes. The 7 nodes of round two that it had found are all still named, not only counted.
 - **Rules of the whole product** need no change of the format: `graph.json` already had an unused field `root`. Rules constrain that feature; `new` and `lint` name what it does not contain.
+
+## The graph chains again
+
+Six new graph chains (`runs/r3b`), same requests, prompts, starting graphs and hidden tests; only ursus is changed. The criteria were written down before (end of [ROUND3.md](ROUND3.md)).
+
+**No chain lost an earlier agreement.** Before, 5 of 6 did. By the criterion set beforehand (at most 1 of 6) the changes help.
+
+| | notes | graph before | graph now |
+|---|---|---|---|
+| Earlier agreements that hold at the end, API | 100 % | 98 % | **100 %** |
+| Earlier agreements that hold at the end, UI | 100 % | 96 % | **100 %** (with two tests corrected, see below) |
+| Chains that lost at least one | 0 of 6 | 5 of 6 | **0 of 6** |
+| `no message after a reply` lost | 0 of 3 | 3 of 3 | **0 of 3** |
+| `comments are recorded` lost | 0 of 3 | 2 of 3 | **0 of 3** |
+| USD per chain, API / UI | 3.08 / 4.88 | 5.24 / 6.13 | 4.58 / 5.93 |
+
+- **Why it held:** the graphs now keep the rule as a rule. "Whatever is added to the app raises no message that something has worked. ... The only success messages are those these actions raise, *each for
+  that action alone*". All six graphs hold rules in the form "also what is added later", and the clash between "everything is recorded" and a confidential matter became a narrow exception.
+- **Root:** the starting graphs have none. All six chains added a feature `APP` as root in the first step and put the product-wide rules there.
+- **`Open decisions:`** is in all 30 commit messages, and conflicts between request and rule are named there or in the work log.
+- **`affected`:** one complaint in 30 sessions, that it says "binds 19 nodes" but not which of them the new rule could break.
+- **Cost:** 13 % (API) and 3 % (UI) less than before, which three chains each can't tell from chance. The graph still costs about 50 % (API) and 20 % (UI) more than notes, for the same result.
+
+**Tests that were wrong.** As the tests were frozen, the three UI chains have 23 of 24 each. All three failures are the test's fault: twice it did not wait for a button, once it stopped at a question
+before a report is sent. With both corrected (`probes/r3b/fixed_tests.py`) each has 24 of 24. These corrections were made after seeing the results, in favor of the graph; without them 3 of 6 chains would count as having lost one, which the criterion calls open. The two losses it was about are gone either way.
+
+**What was asked for** failed in one test each in two UI chains, neither about an earlier agreement:
+- An admin sees a report in the activity (chain 1). The agent let the reporter and the admins see it, a deliberate middle way between "everything shows up" and "confidential".
+- Changing somebody else's draft gives an empty 200 instead of 404 (chain 3), as the mock did for any unknown discussion.
+
+**How sure is this?** 5 of 6 against 0 of 6 is p = 0.015 (Fisher, two-sided). But the skill texts were written by someone who knew these two mistakes, and the projects are the same. It shows that these
+mistakes can be prevented, not that there are no others, nor that a graph is better than notes. The blind review and the check of how true the graphs are were not repeated.
+
+**New findings about ursus**, from the work logs; nothing is changed yet:
+1. `new --link implements:POL-...` and `link` write an edge that `check` then refuses (`implements_invalid`; 2 chains).
+2. `check --strict` accepts verification commands that can't run: several commands joined without a separator (in the starting graph; 1 chain, twice) and paths that don't exist (1 chain).
+3. `context APP --subtree` prints 35 to 76 kB, too much to read at once; agents want only the rules (2 chains).
+4. No command sets the root of an existing graph; it takes a manual edit of `graph.json`, and neither `check` nor `lint` says that a root is missing.
+5. A rule can be followed too eagerly: one chain made "Send report" ask for confirmation, since a report can't be taken back. It says so openly, but nobody asked for it.
+
+Three sessions were cut off by the account's usage limit and started again from the state before them. The blinding check found nothing. Cost: 31.54 USD for the counted sessions, about 34 with those cut off.
 
 ## Limits and mishaps
 

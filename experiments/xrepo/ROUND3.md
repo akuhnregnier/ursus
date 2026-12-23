@@ -100,3 +100,8 @@ Written on 2026-12-23 after the five changes of REPORT3.md and before any sessio
 - **Known weakness:** the changes were made by someone who knew the two hidden tests. The skill texts use examples from other subjects, but they were
   written for exactly this kind of mistake. A good result shows that these mistakes can be prevented, not that there are no others.
 - The sessions share the machine's network as before, so that this stays comparable.
+
+**Changed after the run:** two hidden UI tests judged the app wrongly here. `no reply to a closed discussion` looked for the button without waiting, and
+`no message after marking and reporting` (like `reports in the app`) stopped at a question that one app asks before it sends a report. Corrected copies ran on the final
+code of the three UI chains (`probes/r3b/fixed_tests.py`, results in `accept5fixed/`); the frozen file and `accept5/` are unchanged. Round three is not
+affected: none of its failures of these tests came from the two causes.
