@@ -153,7 +153,7 @@ before a report is sent. With both corrected (`probes/r3b/fixed_tests.py`) each 
 **How sure is this?** 5 of 6 against 0 of 6 is p = 0.015 (Fisher, two-sided). But the skill texts were written by someone who knew these two mistakes, and the projects are the same. It shows that these
 mistakes can be prevented, not that there are no others, nor that a graph is better than notes. The blind review and the check of how true the graphs are were not repeated.
 
-**New findings about ursus**, from the work logs; nothing is changed yet:
+**New findings about ursus**, from the work logs. Since then 1, 3 and 4 are changed (links are refused by the rule of `check`; `context` names shared rules once and has `--outline`; `ursus root ID`), not yet tried by agents; 2 and 5 are open:
 1. `new --link implements:POL-...` and `link` write an edge that `check` then refuses (`implements_invalid`; 2 chains).
 2. `check --strict` accepts verification commands that can't run: several commands joined without a separator (in the starting graph; 1 chain, twice) and paths that don't exist (1 chain).
 3. `context APP --subtree` prints 35 to 76 kB, too much to read at once; agents want only the rules (2 chains).
