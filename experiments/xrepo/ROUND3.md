@@ -138,3 +138,20 @@ Written on 2026-12-24 before any session of this run.
 - **Must not get worse:** at least 24 of 30 sessions run `context` before the first code change (`r3c`: 30), at least 20 write the nodes first (24).
 - **Also, without a limit:** refused `ursus` calls (`r3c`: 14 besides `check`), length of the nodes, cost (`r3c`: 4.83 USD API, 6.34 UI; less than 15 % difference with three chains says nothing), work logs.
 - **Known weakness:** as in `r3c`. All changes of the two commits are tried at once, so an effect can only be assigned where it is measured by the command itself.
+
+## Fifth run of the graph chains (`r3e`)
+
+Written on 2026-12-24 before any session of this run.
+
+- Six chains as in `r3d`: same requests, prompts, starting graphs, hidden tests and model. Only ursus differs, by one commit that removes the six obstacles found there ("What stands in the way now" in REPORT3.md):
+  `--text` for every type in `new`, asserts that belong to the check before them, passages with a bullet, `show --checks` and a shorter `context --checks` that combines with `--rule-titles`, a hint for replacing the
+  last check, nothing added twice. The recorder of the calls now passes on standard input, which it didn't in `r3d`.
+- **Question 1, does it still hold?** At most 1 of 6 chains loses an earlier agreement, judged with the four corrected copies in `probes/r3b/fixed_tests.py`; the frozen results are reported as well. A test found
+  wrong only after the run counts as failed.
+- **Question 2, are fewer calls refused?** Besides `check`, `r3d` had 52 (3 of them the recorder's fault), `r3c` 14 without `edit`. It works with 20 or fewer; it doesn't with more than 35. Calls that fail only because an earlier
+  one did are counted too. Each cause is listed; one of the six that comes back in 3 or more sessions counts as not removed, whatever the total.
+- **Question 3, are the checks read whole?** 22 of 30 sessions cut the output of `context --checks` in `r3d`. It works if at most 10 cut it or that of `show --checks`; it doesn't with 16 or more.
+- **Must not get worse:** `context` before the first code change in at least 24 of 30 sessions (30), nodes first in at least 20 (26), `ursus edit` in at least two thirds of the sessions that change existing nodes (all).
+- **Also, without a limit:** the share of `context` text shown before (17 %; nothing was changed for it, so this shows how much it varies by itself), length of the nodes, cost (4.90 USD API, 5.97 UI; less than 15 %
+  difference with three chains says nothing), work logs.
+- **Known weakness:** the requests are the same for the fifth time, and the obstacles removed are those that these very requests brought up. Fewer refusals here say little about other projects.
