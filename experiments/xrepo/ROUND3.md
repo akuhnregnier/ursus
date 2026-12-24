@@ -122,3 +122,19 @@ Written on 2026-12-23 before any session of this run.
 
 **Changed after the run:** two more hidden UI tests judged the app wrongly (`others learn nothing about a draft`, `no message after a reply`). Corrected copies are in `probes/r3b/fixed_tests.py`, with the reasons;
 the frozen file is unchanged. REPORT3.md gives the results with the frozen tests, with the corrections decided before, and with all.
+
+## Fourth run of the graph chains (`r3d`)
+
+Written on 2026-12-24 before any session of this run.
+
+- Six chains as in `r3c`: same requests, prompts, starting graphs, hidden tests and model. Only ursus differs, by two commits: `ursus edit`, `context --rule-titles` and skills that keep code detail out of
+  nodes; and `show` with several ids, `new --link` to a node that comes later, `search` that falls back to some of the terms, and messages that name the right flags.
+- **Question 1, does it still hold?** No more than 1 of 6 chains may lose an earlier agreement (`r3c`: 0 of 6 with four tests corrected, 1 of 6 with two). Judged with all four corrected copies in
+  `probes/r3b/fixed_tests.py`, decided now. The frozen results are reported as well. A test found wrong only after the run counts as failed for this criterion.
+- **Question 2, does `ursus edit` replace editing the JSON?** Of the sessions that change the text of existing nodes, it works if at least two thirds use `edit` and at most one third writes to node files
+  directly; it doesn't if fewer than one third use it.
+- **Question 3, is less read twice?** In `r3c` 23 % of the text of `context` were nodes the session had already been shown unchanged (`probes/r3c/context_parts.py`). `--rule-titles` works if that falls
+  below 15 %; it doesn't if it stays at 20 % or more.
+- **Must not get worse:** at least 24 of 30 sessions run `context` before the first code change (`r3c`: 30), at least 20 write the nodes first (24).
+- **Also, without a limit:** refused `ursus` calls (`r3c`: 14 besides `check`), length of the nodes, cost (`r3c`: 4.83 USD API, 6.34 UI; less than 15 % difference with three chains says nothing), work logs.
+- **Known weakness:** as in `r3c`. All changes of the two commits are tried at once, so an effect can only be assigned where it is measured by the command itself.
