@@ -8,7 +8,7 @@ Design, rules and changes on the way: [ROUND3.md](ROUND3.md).
 
 **In this test ordinary notes did better than the graph, for less money.**
 
-*Later: after changes to ursus the graph chains lost nothing either, but still cost more than notes. See [The graph chains again](#the-graph-chains-again) and, with `context` changed, [A third time](#a-third-time-is-context-used-now).*
+*Later: after changes to ursus the graph chains lost nothing either, but still cost more than notes. See [The graph chains again](#the-graph-chains-again) with `context` changed, [A third time](#a-third-time-is-context-used-now) and, with `ursus edit`, [A fourth time](#a-fourth-time-ursus-edit-and-less-read-twice).*
 
 | | none | notes | graph |
 |---|---|---|---|
@@ -229,6 +229,59 @@ Three chains each can't tell a difference of 5 to 7 % from chance; but there is 
 6. Most sessions run `context` on the nodes that exist, but few on their new ones before coding (8 of 30), as the skill asks. No harm seen: they had just written them and knew all rules.
 
 The blinding check found nothing. None of the sessions was cut off.
+
+## A fourth time: `ursus edit`, and less read twice?
+
+Six more graph chains (`runs/r3d`), same requests, prompts, starting graphs and hidden tests. New in ursus since the third run: `ursus edit`, `context --rule-titles`, skills that keep code detail out of nodes, and
+the first four findings of the third run. Criteria written down before (end of [ROUND3.md](ROUND3.md)).
+
+| Question | Limit set before | Result | |
+|---|---|---|---|
+| Chains that lose an earlier agreement | at most 1 of 6 | **0 of 6** with the four corrected tests, all decided before this run; 1 of 6 with the frozen ones | holds |
+| Sessions changing existing nodes that use `ursus edit` | at least two thirds | **27 of 27** | works |
+| ... that also write node files directly | at most one third | 3 of 27 | works |
+| Text of `context` the session had already been shown unchanged | below 15 % works, 20 % or more doesn't | **17 %** (before: 23 %) | **undecided** |
+| `context` before the first code change | at least 24 of 30 | 30 | holds |
+| Nodes written before the code | at least 20 of 30 | 26 (before: 24) | holds |
+
+**1. `ursus edit` replaced editing JSON.** In the third run all 22 sessions that changed existing nodes did it with scripts on the files. Now all use the command; three also touched a file, twice because `edit` couldn't
+do what they wanted and once to change many commands at a time. Raw node JSON read per session (median): 0 kB, down from 6 kB. Agents use `show` instead (72 calls, before 18), so ursus prints about as much as before (39 kB, before 37 kB).
+
+**2. Less is read twice, but short of the goal.** API 21 % (before 22 %), UI 13 % (23 %). `--rule-titles` is used in 26 of 30 sessions, for 45 of 147 calls. It doesn't make `context` shorter overall: with it agents call
+`context` more often, and its text in total grew by 11 %. The repeats that are left are mostly rules in several full calls before the first node is written.
+
+**3. New nodes are looked at more often before coding**: `context` on them in 16 of 30 sessions, before 8.
+
+**4. Cost shows no difference.** 4.90 USD per API chain and 5.97 per UI chain (before 4.83 and 6.34; notes 3.08 and 4.88), 32.59 in total. Nodes are 9 % shorter on average. Three chains each can't separate such differences from chance.
+
+**5. "Send report" asks for confirmation** in 1 of 3 UI chains (before 2).
+
+### What stands in the way now
+
+Refused calls went **up**: 52 besides `check`, before 14. `edit` is new and has 17 of them; the rest comes from `new` and combinations of flags. None did lasting harm, but a refused `new` in a script leaves nodes missing and later calls fail too.
+
+| Calls | Sessions | Cause |
+|---|---|---|
+| 15 | 4 | `new` with the wrong flag for the text: `--text` (which `edit` has), `--rule`, `--definition`, `--description`. The skill only shows a behavior |
+| 10 | 6 | `--assert` without exactly one `--verification`: agents expect it to belong to the node's only check, or to the `--verification` before it |
+| 10 | 2 | only followed from one of the two above |
+| 6 | 3 | `edit --replace "- ..."`: `show` and `context` print constraints as bullets, and the dash isn't part of the text |
+| 4 | 4 | `context --checks --rule-titles` exclude each other |
+| 3 | 2 | `edit --text -` got no text. **Not a fault of ursus**: our wrapper that records the calls didn't pass on standard input. Corrected in `bin/wrapper.rs` |
+| 2 | 2 | `edit --drop-verification` refuses to drop the only check even if the agent wants to replace it |
+| 2 | 2 | others: an ID that doesn't exist, and a check whose command is part of a longer one, so it can't be named alone |
+
+Found besides these:
+- **A bug:** `edit --verification CMD --assert P` adds `P` a second time if the check already has it, without a word (1 session, confirmed by hand).
+- **`context --checks` is too long.** 22 of 30 sessions cut its output with `head` or `tail` (before 9), as it lists the checks of every binding rule too.
+- `context --checks` prints checks with a `cwd` as raw JSON and others as commands (1 session).
+- All six starting graphs lack a root, and agents noted that rules for the whole product had nowhere to go; all six added one with `ursus root`. This is a property of our starting graphs, and the command does its job.
+
+### Mishaps
+
+- The machine restarted after 6 sessions. Three sessions in step 3 were cut off and started again from the state after step 2; what they had cost is not in the figures.
+- The missing standard input above. It cost two sessions a detour and is the only known difference between the recorded and the real `ursus`.
+- The blinding check found nothing. All changes were tried at once, so effects on cost and node length can't be assigned to one of them.
 
 ## Limits and mishaps
 

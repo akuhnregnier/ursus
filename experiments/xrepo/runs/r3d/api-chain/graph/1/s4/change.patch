@@ -1,0 +1,1785 @@
+diff --git a/backend/app/alembic/versions/b7e2c4a19d05_add_assignee_due_date_and_time_zone.py b/backend/app/alembic/versions/b7e2c4a19d05_add_assignee_due_date_and_time_zone.py
+new file mode 100644
+index 0000000..fc51a71
+--- /dev/null
++++ b/backend/app/alembic/versions/b7e2c4a19d05_add_assignee_due_date_and_time_zone.py
+@@ -0,0 +1,37 @@
++"""Add Item.assignee_id, Item.due_on and User.time_zone
++
++Revision ID: b7e2c4a19d05
++Revises: a4b7c9d2e1f3
++Create Date: 2026-12-24 12:00:00.000000
++
++"""
++from alembic import op
++import sqlalchemy as sa
++
++
++# revision identifiers, used by Alembic.
++revision = 'b7e2c4a19d05'
++down_revision = 'a4b7c9d2e1f3'
++branch_labels = None
++depends_on = None
++
++
++def upgrade():
++    op.add_column('item', sa.Column('assignee_id', sa.Uuid(), nullable=True))
++    op.add_column('item', sa.Column('due_on', sa.Date(), nullable=True))
++    op.create_foreign_key(
++        'item_assignee_id_fkey', 'item', 'user', ['assignee_id'], ['id'], ondelete='SET NULL'
++    )
++    op.create_index('ix_item_assignee_id', 'item', ['assignee_id'])
++    op.add_column(
++        'user',
++        sa.Column('time_zone', sa.String(length=64), server_default='UTC', nullable=False),
++    )
++
++
++def downgrade():
++    op.drop_column('user', 'time_zone')
++    op.drop_index('ix_item_assignee_id', table_name='item')
++    op.drop_constraint('item_assignee_id_fkey', 'item', type_='foreignkey')
++    op.drop_column('item', 'due_on')
++    op.drop_column('item', 'assignee_id')
+diff --git a/backend/app/api/main.py b/backend/app/api/main.py
+index 163b449..204ff5f 100644
+--- a/backend/app/api/main.py
++++ b/backend/app/api/main.py
+@@ -6,6 +6,7 @@ from app.api.routes import (
+     items,
+     login,
+     private,
++    tasks,
+     users,
+     utils,
+ )
+@@ -18,6 +19,7 @@ api_router.include_router(utils.router)
+ api_router.include_router(items.router)
+ api_router.include_router(item_shares.router)
+ api_router.include_router(item_comments.router)
++api_router.include_router(tasks.router)
+ 
+ 
+ if settings.FASTAPI_ENV == "development":
+diff --git a/backend/app/api/routes/items.py b/backend/app/api/routes/items.py
+index 6c7f87e..aea7afa 100644
+--- a/backend/app/api/routes/items.py
++++ b/backend/app/api/routes/items.py
+@@ -1,12 +1,16 @@
++import logging
+ import uuid
++from collections.abc import Sequence
++from datetime import date
+ from typing import Annotated, Any, Literal
+ 
+-from fastapi import APIRouter, HTTPException, Query
++from fastapi import APIRouter, BackgroundTasks, HTTPException, Query
+ from sqlalchemy import ColumnElement
+ from sqlmodel import col, exists, func, or_, select
+ 
+ from app import crud
+ from app.api.deps import CurrentUser, SessionDep
++from app.core.config import settings
+ from app.models import (
+     COMMENT_ACTIONS,
+     Item,
+@@ -22,12 +26,60 @@ from app.models import (
+     Message,
+     User,
+ )
++from app.utils import generate_item_assigned_email, send_email
++
++logger = logging.getLogger(__name__)
+ 
+ router = APIRouter(prefix="/items", tags=["items"])
+ 
+ 
+-def to_public(item: Item, access: ItemAccess) -> ItemPublic:
+-    return ItemPublic.model_validate(item, update={"access": access})
++def to_public(
++    item: Item, access: ItemAccess, assignee_names: dict[uuid.UUID, str]
++) -> ItemPublic:
++    name = assignee_names.get(item.assignee_id) if item.assignee_id else None
++    return ItemPublic.model_validate(
++        item, update={"access": access, "assignee_name": name}
++    )
++
++
++def items_to_public(
++    session: SessionDep, current_user: User, items: Sequence[Item]
++) -> list[ItemPublic]:
++    """
++    The items as the caller sees them.
++    """
++    accesses = crud.get_item_accesses(session=session, user=current_user, items=items)
++    names = crud.get_assignee_names(session=session, items=items)
++    # An item whose share was removed since the page was read is dropped
++    return [
++        to_public(item, accesses[item.id], names)
++        for item in items
++        if item.id in accesses
++    ]
++
++
++def one_to_public(session: SessionDep, item: Item, access: ItemAccess) -> ItemPublic:
++    names = crud.get_assignee_names(session=session, items=[item])
++    return to_public(item, access, names)
++
++
++def send_item_assigned_email(
++    *, email_to: str, item_title: str, due_on: date | None
++) -> None:
++    """
++    Send the assignment notification. Runs in the background and never raises.
++    """
++    try:
++        email_data = generate_item_assigned_email(
++            email_to=email_to, item_title=item_title, due_on=due_on
++        )
++        send_email(
++            email_to=email_to,
++            subject=email_data.subject,
++            html_content=email_data.html_content,
++        )
++    except Exception:
++        logger.exception("Could not send the item assigned email")
+ 
+ 
+ @router.get("/", response_model=ItemsPublic)
+@@ -74,11 +126,7 @@ def read_items(
+     )
+     items = session.exec(statement).all()
+ 
+-    accesses = crud.get_item_accesses(session=session, user=current_user, items=items)
+-    # An item whose share was removed since the page was read is dropped
+-    items_public = [
+-        to_public(item, accesses[item.id]) for item in items if item.id in accesses
+-    ]
++    items_public = items_to_public(session, current_user, items)
+     return ItemsPublic(data=items_public, count=count)
+ 
+ 
+@@ -93,7 +141,7 @@ def read_item(session: SessionDep, current_user: CurrentUser, id: uuid.UUID) ->
+     access = crud.get_item_access(session=session, user=current_user, item=item)
+     if not access:
+         raise HTTPException(status_code=403, detail="Not enough permissions")
+-    return to_public(item, access)
++    return one_to_public(session, item, access)
+ 
+ 
+ @router.get("/{id}/history", response_model=ItemHistoryPublic)
+@@ -141,7 +189,7 @@ def create_item(
+     Create new item.
+     """
+     item = crud.create_item(session=session, item_in=item_in, owner_id=current_user.id)
+-    return to_public(item, ItemAccess.owner)
++    return one_to_public(session, item, ItemAccess.owner)
+ 
+ 
+ @router.put("/{id}", response_model=ItemPublic)
+@@ -151,6 +199,7 @@ def update_item(
+     current_user: CurrentUser,
+     id: uuid.UUID,
+     item_in: ItemUpdate,
++    background_tasks: BackgroundTasks,
+ ) -> Any:
+     """
+     Update an item.
+@@ -161,10 +210,21 @@ def update_item(
+     access = crud.get_item_access(session=session, user=current_user, item=item)
+     if access not in (ItemAccess.owner, ItemAccess.edit):
+         raise HTTPException(status_code=403, detail="Not enough permissions")
+-    item = crud.update_item(
++    item, assignee = crud.update_item(
+         session=session, db_item=item, item_in=item_in, actor_id=current_user.id
+     )
+-    return to_public(item, access)
++    if (
++        assignee
++        and settings.emails_enabled
++        and crud.wants_mail_about(assignee, actor_id=current_user.id)
++    ):
++        background_tasks.add_task(
++            send_item_assigned_email,
++            email_to=assignee.email,
++            item_title=item.title,
++            due_on=item.due_on,
++        )
++    return one_to_public(session, item, access)
+ 
+ 
+ @router.post("/{id}/archive", response_model=ItemPublic)
+@@ -195,7 +255,7 @@ def _set_archived(
+     item = crud.set_item_archived(
+         session=session, db_item=item, archived=archived, actor_id=current_user.id
+     )
+-    return to_public(item, access)
++    return one_to_public(session, item, access)
+ 
+ 
+ @router.delete("/{id}")
+diff --git a/backend/app/api/routes/tasks.py b/backend/app/api/routes/tasks.py
+new file mode 100644
+index 0000000..95185b3
+--- /dev/null
++++ b/backend/app/api/routes/tasks.py
+@@ -0,0 +1,53 @@
++from datetime import datetime
++from typing import Annotated, Any
++from zoneinfo import ZoneInfo
++
++from fastapi import APIRouter, Query
++from sqlmodel import col, func, select
++
++from app.api.deps import CurrentUser, SessionDep
++from app.api.routes.items import items_to_public
++from app.models import Item, TaskPublic, TasksPublic
++
++router = APIRouter(prefix="/tasks", tags=["tasks"])
++
++
++@router.get("/", response_model=TasksPublic)
++def read_tasks(
++    session: SessionDep,
++    current_user: CurrentUser,
++    skip: Annotated[int, Query(ge=0)] = 0,
++    limit: Annotated[int, Query(ge=0, le=100)] = 100,
++) -> Any:
++    """
++    The items assigned to you, the earliest due first, undated ones last.
++    """
++    filters = [
++        col(Item.assignee_id) == current_user.id,
++        col(Item.archived_at).is_(None),
++    ]
++    count_statement = select(func.count()).select_from(Item).where(*filters)
++    count = session.exec(count_statement).one()
++    statement = (
++        select(Item)
++        .where(*filters)
++        .order_by(
++            col(Item.due_on).asc().nulls_last(),
++            col(Item.created_at).desc(),
++            col(Item.id).desc(),
++        )
++        .offset(skip)
++        .limit(limit)
++    )
++    items = session.exec(statement).all()
++
++    # The day where the caller is, not the server's
++    today = datetime.now(ZoneInfo(current_user.time_zone)).date()
++    tasks = [
++        TaskPublic(
++            **item.model_dump(),
++            overdue=item.due_on is not None and item.due_on < today,
++        )
++        for item in items_to_public(session, current_user, items)
++    ]
++    return TasksPublic(data=tasks, count=count)
+diff --git a/backend/app/api/routes/users.py b/backend/app/api/routes/users.py
+index fafacf2..8c21fc3 100644
+--- a/backend/app/api/routes/users.py
++++ b/backend/app/api/routes/users.py
+@@ -98,7 +98,7 @@ def update_user_me(
+             )
+     user_data = user_in.model_dump(exclude_unset=True)
+     # Null leaves these unchanged
+-    for field in ("email", "email_notifications"):
++    for field in ("email", "email_notifications", "time_zone"):
+         if user_data.get(field) is None:
+             user_data.pop(field, None)
+     current_user.sqlmodel_update(user_data)
+diff --git a/backend/app/crud.py b/backend/app/crud.py
+index 058a099..57bf0a8 100644
+--- a/backend/app/crud.py
++++ b/backend/app/crud.py
+@@ -62,7 +62,9 @@ def to_user_me(user: User) -> UserMePublic:
+     """
+     public = to_user_public(user, viewer=user)
+     return UserMePublic(
+-        **public.model_dump(), email_notifications=user.email_notifications
++        **public.model_dump(),
++        email_notifications=user.email_notifications,
++        time_zone=user.time_zone,
+     )
+ 
+ 
+@@ -137,8 +139,17 @@ def delete_user(*, session: Session, user: User, actor_id: uuid.UUID) -> None:
+     """
+     Delete an account, noting in each item's history that it lost its share.
+     """
+-    # Locking the account keeps new shares for it out until it is gone
++    # Locking the account keeps new shares and assignments out until it is gone
+     session.refresh(user, with_for_update=True)
++    # Items before shares, the order in which other writers lock them. Its own
++    # items go with the account
++    assigned = session.exec(
++        select(Item)
++        .where(Item.assignee_id == user.id, Item.owner_id != user.id)
++        .order_by(col(Item.id))
++        .with_for_update(key_share=True)
++        .execution_options(populate_existing=True)
++    ).all()
+     statement = (
+         delete(ItemShare)
+         .where(col(ItemShare.user_id) == user.id)
+@@ -151,6 +162,8 @@ def delete_user(*, session: Session, user: User, actor_id: uuid.UUID) -> None:
+             actor_id=actor_id,
+             action=ItemAction.unshared,
+         )
++    for item in assigned:
++        unassign(session=session, item=item, user_id=user.id, actor_id=actor_id)
+     # Written before the account goes: the database then blanks a self-deletion
+     session.flush()
+     session.delete(user)
+@@ -166,7 +179,50 @@ def record_item_event(
+     session.add(ItemEvent(item_id=item_id, actor_id=actor_id, action=action))
+ 
+ 
++def refuse_assignee() -> HTTPException:
++    return HTTPException(
++        status_code=400,
++        detail="Item can only be assigned to its owner or to someone who can edit it",
++    )
++
++
++def lock_user(*, session: Session, user_id: uuid.UUID) -> User | None:
++    """
++    Keep the account from being deleted until the transaction ends.
++
++    Taken before any item lock, as delete_user does.
++    """
++    return session.get(
++        User,
++        user_id,
++        with_for_update={"read": True, "key_share": True},
++        populate_existing=True,
++    )
++
++
++def unassign(
++    *, session: Session, item: Item, user_id: uuid.UUID, actor_id: uuid.UUID
++) -> None:
++    """
++    End the user's assignment, if the locked item is theirs. The owner keeps it
++    unless the account goes.
++    """
++    if item.assignee_id != user_id:
++        return
++    item.assignee_id = None
++    session.add(item)
++    record_item_event(
++        session=session,
++        item_id=item.id,
++        actor_id=actor_id,
++        action=ItemAction.changed,
++    )
++
++
+ def create_item(*, session: Session, item_in: ItemCreate, owner_id: uuid.UUID) -> Item:
++    # A new item has no shares, so only its owner can take it
++    if item_in.assignee_id not in (None, owner_id):
++        raise refuse_assignee()
+     db_item = Item.model_validate(item_in, update={"owner_id": owner_id})
+     session.add(db_item)
+     # The item has to exist before its history entry can refer to it
+@@ -195,7 +251,7 @@ def ensure_not_archived(item: Item) -> None:
+         raise HTTPException(status_code=409, detail="Item is archived")
+ 
+ 
+-def lock_unarchived_item(*, session: Session, item_id: uuid.UUID) -> None:
++def lock_unarchived_item(*, session: Session, item_id: uuid.UUID) -> Item | None:
+     """
+     Keep the item from being archived until the transaction ends.
+ 
+@@ -205,6 +261,7 @@ def lock_unarchived_item(*, session: Session, item_id: uuid.UUID) -> None:
+     item = session.get(Item, item_id, with_for_update=ITEM_LOCK, populate_existing=True)
+     if item:
+         ensure_not_archived(item)
++    return item
+ 
+ 
+ def set_item_archived(
+@@ -230,15 +287,40 @@ def set_item_archived(
+ 
+ def update_item(
+     *, session: Session, db_item: Item, item_in: ItemUpdate, actor_id: uuid.UUID
+-) -> Item:
++) -> tuple[Item, User | None]:
++    """
++    Change the item. Also returns who became its assignee by this call, if anyone.
++    """
++    # The account first: see lock_user
++    assignee = None
++    if item_in.assignee_id:
++        assignee = lock_user(session=session, user_id=item_in.assignee_id)
+     # Locked and re-read, so that "did anything change" is decided on current values
+     session.refresh(db_item, with_for_update=ITEM_LOCK)
+-    ensure_not_archived(db_item)
+     changes = {
+         field: value
+         for field, value in item_in.model_dump(exclude_unset=True).items()
+         if getattr(db_item, field) != value
+     }
++    # Who is in charge and by when is for owner access only, not for editors
++    if changes.keys() & {"assignee_id", "due_on"}:
++        actor = session.get(User, actor_id)
++        if not actor or (
++            get_item_access(session=session, user=actor, item=db_item)
++            != ItemAccess.owner
++        ):
++            raise HTTPException(status_code=403, detail="Not enough permissions")
++    ensure_not_archived(db_item)
++    new_assignee = None
++    if changes.get("assignee_id"):
++        if (
++            not assignee
++            or not assignee.is_active
++            or get_member_access(session=session, user=assignee, item=db_item)
++            not in (ItemAccess.owner, ItemAccess.edit)
++        ):
++            raise refuse_assignee()
++        new_assignee = assignee
+     if changes:
+         db_item.sqlmodel_update(changes)
+         session.add(db_item)
+@@ -250,7 +332,7 @@ def update_item(
+         )
+     session.commit()
+     session.refresh(db_item)
+-    return db_item
++    return db_item, new_assignee
+ 
+ 
+ def _item_access(
+@@ -307,6 +389,17 @@ def get_item_accesses(
+     return accesses
+ 
+ 
++def get_assignee_names(
++    *, session: Session, items: Sequence[Item]
++) -> dict[uuid.UUID, str]:
++    """
++    Name per assignee id of these items, loaded in one query.
++    """
++    ids = [item.assignee_id for item in items if item.assignee_id]
++    statement = select(User).where(col(User.id).in_(ids))
++    return {user.id: display_name(user) for user in session.exec(statement).all()}
++
++
+ def set_item_share(
+     *,
+     session: Session,
+@@ -332,7 +425,9 @@ def set_item_share(
+         .on_conflict_do_nothing(index_elements=["item_id", "user_id"])
+         .returning(col(ItemShare.user_id))
+     )
+-    lock_unarchived_item(session=session, item_id=item_id)
++    if not lock_user(session=session, user_id=user_id):
++        raise HTTPException(status_code=404, detail="User not found")
++    item = lock_unarchived_item(session=session, item_id=item_id)
+     while True:
+         if session.exec(insert_statement).first() is not None:
+             action = ItemAction.shared
+@@ -353,6 +448,8 @@ def set_item_share(
+     record_item_event(
+         session=session, item_id=item_id, actor_id=actor_id, action=action
+     )
++    if item and permission != SharePermission.edit and user_id != item.owner_id:
++        unassign(session=session, item=item, user_id=user_id, actor_id=actor_id)
+     session.commit()
+     return action == ItemAction.shared
+ 
+@@ -368,7 +465,7 @@ def remove_item_share(
+         .where(col(ItemShare.item_id) == item_id, col(ItemShare.user_id) == user_id)
+         .returning(col(ItemShare.user_id))
+     )
+-    lock_unarchived_item(session=session, item_id=item_id)
++    item = lock_unarchived_item(session=session, item_id=item_id)
+     if session.exec(statement).first() is None:
+         return False
+     record_item_event(
+@@ -377,6 +474,8 @@ def remove_item_share(
+         actor_id=actor_id,
+         action=ItemAction.unshared,
+     )
++    if item and user_id != item.owner_id:
++        unassign(session=session, item=item, user_id=user_id, actor_id=actor_id)
+     session.commit()
+     return True
+ 
+diff --git a/backend/app/email-templates/item_assigned.html b/backend/app/email-templates/item_assigned.html
+new file mode 100644
+index 0000000..436ce3b
+--- /dev/null
++++ b/backend/app/email-templates/item_assigned.html
+@@ -0,0 +1 @@
++<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd"><html dir="ltr" lang="en"><head><meta name="viewport" content="width=device-width, initial-scale=1.0"/><meta content="text/html; charset=UTF-8" http-equiv="Content-Type"/><meta name="x-apple-disable-message-reformatting"/><title>{{ project_name }} - Item assigned to you</title></head><body style="background-color:#f4f7f6;margin:0;padding:0"><!--$--><!--html--><!--head--><div style="display:none;overflow:hidden;line-height:1px;opacity:0;max-height:0;max-width:0" data-skip-in-text="true">An item was assigned to you on {{ project_name }}<div> ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿</div></div><!--body--><table border="0" width="100%" cellPadding="0" cellSpacing="0" role="presentation" align="center"><tbody><tr><td style="background-color:#f4f7f6;color:#1e293b;font-family:-apple-system, BlinkMacSystemFont, &quot;Segoe UI&quot;, Helvetica, Arial, sans-serif;margin:0;padding:32px 12px"><table align="center" width="100%" border="0" cellPadding="0" cellSpacing="0" role="presentation" style="max-width:560px;background-color:#ffffff;border:1px solid #dce7e5;border-radius:8px;box-sizing:border-box;margin:0 auto;width:100%"><tbody><tr style="width:100%"><td><table align="center" width="100%" border="0" cellPadding="0" cellSpacing="0" role="presentation"><tbody style="width:100%"><tr style="width:100%"><td data-id="__react-email-column" style="padding:40px 36px 32px"><table align="center" width="100%" border="0" cellPadding="0" cellSpacing="0" role="presentation"><tbody><tr><td><hr style="width:32px;border:0;border-top:3px solid #00897b;margin:0 0 16px"/><p style="font-size:13px;line-height:20px;color:#334155;font-weight:700;letter-spacing:1px;margin:0 0 32px;text-transform:uppercase;margin-top:0;margin-right:0;margin-bottom:32px;margin-left:0">{{ project_name }}</p></td></tr></tbody></table><table align="center" width="100%" border="0" cellPadding="0" cellSpacing="0" role="presentation"><tbody><tr><td><h1 style="color:#17212b;font-size:26px;font-weight:700;letter-spacing:-0.3px;line-height:34px;margin:0 0 20px">An item was assigned to you</h1><p style="font-size:15px;line-height:26px;color:#334155;margin:0 0 18px;margin-top:0;margin-right:0;margin-bottom:18px;margin-left:0">Hi,</p><p style="font-size:15px;line-height:26px;color:#334155;margin:0 0 18px;margin-top:0;margin-right:0;margin-bottom:18px;margin-left:0">You are now responsible for an item on <!-- -->{{ project_name }}<!-- -->:</p><table align="center" width="100%" border="0" cellPadding="0" cellSpacing="0" role="presentation" style="background-color:#f2f8f7;border-left:3px solid #00897b;margin:24px 0 28px;padding:6px 18px"><tbody><tr><td><p style="font-size:14px;line-height:24px;margin:12px 0;margin-top:12px;margin-right:0;margin-bottom:12px;margin-left:0"><span style="color:#64748b;font-size:11px;font-weight:700;letter-spacing:1px;line-height:16px;text-transform:uppercase">Item</span><br/><span style="color:#1e293b;font-family:Consolas, &quot;Courier New&quot;, monospace;font-size:14px;font-weight:700;line-height:22px;word-break:break-all">{{ item_title }}</span></p><p style="font-size:14px;line-height:24px;margin:12px 0;margin-top:12px;margin-right:0;margin-bottom:12px;margin-left:0"><span style="color:#64748b;font-size:11px;font-weight:700;letter-spacing:1px;line-height:16px;text-transform:uppercase">Due on</span><br/><span style="color:#1e293b;font-family:Consolas, &quot;Courier New&quot;, monospace;font-size:14px;font-weight:700;line-height:22px;word-break:break-all">{{ due_on }}</span></p></td></tr></tbody></table><p style="font-size:15px;line-height:26px;color:#334155;margin:0 0 18px;margin-top:0;margin-right:0;margin-bottom:18px;margin-left:0">Sign in to your dashboard to see it:</p><a href="{{ link }}" style="line-height:20px;text-decoration:none;display:inline-block;max-width:100%;mso-padding-alt:0px;background-color:#00796b;border-radius:6px;color:#ffffff;font-size:14px;font-weight:700;margin:8px 0 28px;padding:13px 28px;text-align:center;padding-top:13px;padding-right:28px;padding-bottom:13px;padding-left:28px" target="_blank"><span><!--[if mso]><i style="mso-font-width:466.6666666666667%;mso-text-raise:19.5" hidden>&#8202;&#8202;&#8202;</i><![endif]--></span><span style="max-width:100%;display:inline-block;line-height:120%;mso-padding-alt:0px;mso-text-raise:9.75px">Go to Dashboard</span><span><!--[if mso]><i style="mso-font-width:466.6666666666667%" hidden>&#8202;&#8202;&#8202;&#8203;</i><![endif]--></span></a><p style="font-size:14px;line-height:23px;color:#64748b;margin:0 0 16px;margin-top:0;margin-right:0;margin-bottom:16px;margin-left:0">Or copy and paste this link into your browser:<br/><a href="{{ link }}" style="color:#00695c;text-decoration-line:none;text-decoration:underline;word-break:break-all" target="_blank">{{ link }}</a></p></td></tr></tbody></table><hr style="width:100%;border:0;border-top:1px solid #dce7e5;margin:36px 0 18px"/><table align="center" width="100%" border="0" cellPadding="0" cellSpacing="0" role="presentation"><tbody><tr><td><p style="font-size:12px;line-height:20px;color:#64748b;margin:0;margin-top:0;margin-bottom:0;margin-left:0;margin-right:0">© <!-- -->2026<!-- --> <!-- -->{{ project_name }}<!-- -->. All rights reserved.</p><p style="font-size:12px;line-height:20px;color:#64748b;margin:0;margin-top:0;margin-bottom:0;margin-left:0;margin-right:0">You can switch these mails off in your settings.</p></td></tr></tbody></table></td></tr></tbody></table></td></tr></tbody></table></td></tr></tbody></table><!--/$--></body></html>
+\ No newline at end of file
+diff --git a/backend/app/models.py b/backend/app/models.py
+index 82b64c0..f824c52 100644
+--- a/backend/app/models.py
++++ b/backend/app/models.py
+@@ -1,6 +1,7 @@
+ import uuid
+-from datetime import UTC, datetime
++from datetime import UTC, date, datetime
+ from enum import StrEnum
++from zoneinfo import available_timezones
+ 
+ from pydantic import EmailStr, field_validator
+ from sqlalchemy import true
+@@ -11,6 +12,10 @@ def get_datetime_utc() -> datetime:
+     return datetime.now(UTC)
+ 
+ 
++# IANA names; the two others are files of the host's database, not zones
++TIME_ZONES = frozenset(available_timezones() - {"localtime", "Factory"})
++
++
+ # Shared properties
+ class UserBase(SQLModel):
+     email: EmailStr = Field(unique=True, index=True, max_length=255)
+@@ -43,6 +48,14 @@ class UserUpdateMe(SQLModel):
+     full_name: str | None = Field(default=None, max_length=255)
+     email: EmailStr | None = Field(default=None, max_length=255)
+     email_notifications: bool | None = None
++    time_zone: str | None = None
++
++    @field_validator("time_zone")
++    @classmethod
++    def check_time_zone(cls, value: str | None) -> str | None:
++        if value is not None and value not in TIME_ZONES:
++            raise ValueError("Unknown time zone")
++        return value
+ 
+ 
+ class UpdatePassword(SQLModel):
+@@ -58,8 +71,16 @@ class User(UserBase, table=True):
+     email_notifications: bool = Field(
+         default=True, sa_column_kwargs={"server_default": true()}
+     )
++    # Where the holder is: decides which day it is for them
++    time_zone: str = Field(
++        default="UTC", max_length=64, sa_column_kwargs={"server_default": "UTC"}
++    )
+     created_at: datetime | None = Field(default_factory=get_datetime_utc)
+-    items: list[Item] = Relationship(back_populates="owner", cascade_delete=True)
++    items: list[Item] = Relationship(
++        back_populates="owner",
++        cascade_delete=True,
++        sa_relationship_kwargs={"foreign_keys": "Item.owner_id"},
++    )
+ 
+ 
+ # Properties to return via API, id is always required.
+@@ -78,6 +99,7 @@ class UserPublic(SQLModel):
+ # One's own account as GET and PATCH /users/me return it
+ class UserMePublic(UserPublic):
+     email_notifications: bool
++    time_zone: str
+ 
+ 
+ class UsersPublic(SQLModel):
+@@ -93,13 +115,16 @@ class ItemBase(SQLModel):
+ 
+ # Properties to receive on item creation
+ class ItemCreate(ItemBase):
+-    pass
++    assignee_id: uuid.UUID | None = None
++    due_on: date | None = None
+ 
+ 
+ # Properties to receive on item update
+ class ItemUpdate(SQLModel):
+     title: str | None = Field(default=None, min_length=1, max_length=255)
+     description: str | None = Field(default=None, max_length=255)
++    assignee_id: uuid.UUID | None = None
++    due_on: date | None = None
+ 
+ 
+ # Database model, database table inferred from class name
+@@ -109,7 +134,15 @@ class Item(ItemBase, table=True):
+     owner_id: uuid.UUID = Field(
+         foreign_key="user.id", nullable=False, ondelete="CASCADE"
+     )
+-    owner: User | None = Relationship(back_populates="items")
++    owner: User | None = Relationship(
++        back_populates="items",
++        sa_relationship_kwargs={"foreign_keys": "Item.owner_id"},
++    )
++    # The owner or somebody with an edit share; crud keeps it that way
++    assignee_id: uuid.UUID | None = Field(
++        default=None, foreign_key="user.id", index=True, ondelete="SET NULL"
++    )
++    due_on: date | None = None
+     # Set while the item is archived, which freezes it
+     archived_at: datetime | None = Field(default=None, sa_type=DateTime(timezone=True))
+ 
+@@ -247,6 +280,9 @@ class ItemPublic(ItemBase):
+     owner_id: uuid.UUID
+     created_at: datetime | None = None
+     archived_at: datetime | None = None
++    assignee_id: uuid.UUID | None
++    assignee_name: str | None
++    due_on: date | None
+     access: ItemAccess
+ 
+ 
+@@ -255,6 +291,16 @@ class ItemsPublic(SQLModel):
+     count: int
+ 
+ 
++# An item assigned to the caller
++class TaskPublic(ItemPublic):
++    overdue: bool
++
++
++class TasksPublic(SQLModel):
++    data: list[TaskPublic]
++    count: int
++
++
+ # Generic message
+ class Message(SQLModel):
+     message: str
+diff --git a/backend/app/utils.py b/backend/app/utils.py
+index e112dc8..8222952 100644
+--- a/backend/app/utils.py
++++ b/backend/app/utils.py
+@@ -1,7 +1,7 @@
+ import html
+ import logging
+ from dataclasses import dataclass
+-from datetime import UTC, datetime, timedelta
++from datetime import UTC, date, datetime, timedelta
+ from pathlib import Path
+ from typing import Any
+ 
+@@ -123,6 +123,25 @@ def generate_item_shared_email(
+     return EmailData(html_content=html_content, subject=" ".join(subject.split()))
+ 
+ 
++def generate_item_assigned_email(
++    *, email_to: str, item_title: str, due_on: date | None
++) -> EmailData:
++    project_name = settings.PROJECT_NAME
++    subject = f'{project_name} - "{item_title}" was assigned to you'
++    # As for shares: the template is not autoescaped, the subject is one line
++    html_content = render_email_template(
++        template_name="item_assigned.html",
++        context={
++            "project_name": settings.PROJECT_NAME,
++            "item_title": html.escape(item_title),
++            "due_on": due_on.isoformat() if due_on else "No due date",
++            "email": email_to,
++            "link": settings.FRONTEND_HOST,
++        },
++    )
++    return EmailData(html_content=html_content, subject=" ".join(subject.split()))
++
++
+ def generate_comment_email(
+     *, email_to: str, item_title: str, author_name: str
+ ) -> EmailData:
+diff --git a/backend/tests/api/routes/test_tasks.py b/backend/tests/api/routes/test_tasks.py
+new file mode 100644
+index 0000000..6883ce8
+--- /dev/null
++++ b/backend/tests/api/routes/test_tasks.py
+@@ -0,0 +1,603 @@
++import threading
++import uuid
++from collections.abc import Callable, Generator
++from concurrent.futures import ThreadPoolExecutor
++from datetime import UTC, date, datetime, timedelta
++from typing import Any
++from unittest.mock import MagicMock, patch
++
++import pytest
++from fastapi import HTTPException
++from fastapi.testclient import TestClient
++from sqlmodel import Session
++
++from app import crud
++from app.core.config import settings
++from app.core.db import engine
++from app.models import Item, ItemUpdate, SharePermission, User, UserCreate
++from tests.utils.user import authentication_token_from_email
++from tests.utils.utils import random_email, random_lower_string
++
++API = settings.API_V1_STR
++REFUSAL = "Item can only be assigned to its owner or to someone who can edit it"
++Person = tuple[User, dict[str, str]]
++
++
++@pytest.fixture(autouse=True)
++def send_email() -> Generator[MagicMock]:
++    mock = MagicMock()
++    with (
++        patch("app.api.routes.items.send_email", mock),
++        patch("app.api.routes.item_shares.send_email"),
++        patch("app.core.config.settings.SMTP_HOST", "smtp.example.com"),
++        patch("app.core.config.settings.EMAILS_FROM_EMAIL", "info@example.com"),
++    ):
++        yield mock
++
++
++def person(
++    client: TestClient, db: Session, *, is_superuser: bool = False, name: str = "Ann"
++) -> Person:
++    user_in = UserCreate(
++        email=random_email(),
++        password=random_lower_string(),
++        full_name=name,
++        is_superuser=is_superuser,
++    )
++    user = crud.create_user(session=db, user_create=user_in)
++    headers = authentication_token_from_email(client=client, email=user.email, db=db)
++    db.refresh(user)
++    return user, headers
++
++
++def new_item(client: TestClient, owner: Person, **fields: Any) -> str:
++    r = client.post(f"{API}/items/", headers=owner[1], json={"title": "Tea", **fields})
++    assert r.status_code == 200, r.text
++    return str(r.json()["id"])
++
++
++def share(
++    client: TestClient, owner: Person, item_id: str, who: Person, permission: str
++) -> None:
++    r = client.post(
++        f"{API}/items/{item_id}/shares",
++        headers=owner[1],
++        json={"email": who[0].email, "permission": permission},
++    )
++    assert r.status_code == 200, r.text
++
++
++def put(client: TestClient, who: Person, item_id: str, **fields: Any) -> Any:
++    return client.put(f"{API}/items/{item_id}", headers=who[1], json=fields)
++
++
++def assign(client: TestClient, owner: Person, item_id: str, who: Person) -> None:
++    r = put(client, owner, item_id, assignee_id=str(who[0].id))
++    assert r.status_code == 200, r.text
++
++
++def get(client: TestClient, who: Person, path: str) -> Any:
++    r = client.get(f"{API}/{path}", headers=who[1])
++    assert r.status_code == 200, r.text
++    return r.json()
++
++
++def history(client: TestClient, who: Person, item_id: str) -> list[tuple[str, str]]:
++    data = get(client, who, f"items/{item_id}/history")["data"]
++    return [(e["action"], e["by"]) for e in data]
++
++
++def clock(moment: datetime) -> Any:
++    """
++    The task list as it is at `moment`.
++    """
++
++    class Clock(datetime):
++        @classmethod
++        def now(cls, tz: Any = None) -> Clock:
++            return cls.fromtimestamp(moment.timestamp(), tz)
++
++    return patch("app.api.routes.tasks.datetime", Clock)
++
++
++def test_set_clear_and_keep(client: TestClient, db: Session) -> None:
++    owner = person(client, db, name="Olga")
++    r = client.post(f"{API}/items/", headers=owner[1], json={"title": "Tea"})
++    body = r.json()
++    assert (body["assignee_id"], body["assignee_name"], body["due_on"]) == (
++        None,
++        None,
++        None,
++    )
++    mine = {"assignee_id": str(owner[0].id), "due_on": "2030-02-28"}
++    expected = {**mine, "assignee_name": "Olga"}
++    created = client.post(
++        f"{API}/items/", headers=owner[1], json={"title": "Tea", **mine}
++    ).json()
++    assert created.items() >= expected.items()
++
++    item_id = body["id"]
++    assert put(client, owner, item_id, **mine).json().items() >= expected.items()
++    assert put(client, owner, item_id, title="New").json().items() >= expected.items()
++    assert get(client, owner, f"items/{item_id}").items() >= expected.items()
++    listed = {i["id"]: i for i in get(client, owner, "items/")["data"]}
++    assert listed[item_id].items() >= expected.items()
++
++    cleared = put(client, owner, item_id, assignee_id=None, due_on=None).json()
++    assert (cleared["assignee_id"], cleared["assignee_name"], cleared["due_on"]) == (
++        None,
++        None,
++        None,
++    )
++    assert [a for a, _ in history(client, owner, item_id)] == [
++        "changed",
++        "changed",
++        "changed",
++        "created",
++    ]
++
++
++def test_only_owner_access_may_manage(client: TestClient, db: Session) -> None:
++    owner, editor, viewer, other = (person(client, db) for _ in range(4))
++    admin = person(client, db, is_superuser=True)
++    item_id = new_item(client, owner, due_on="2030-01-01")
++    share(client, owner, item_id, editor, "edit")
++    share(client, owner, item_id, viewer, "view")
++    before = history(client, owner, item_id)
++
++    changes: list[dict[str, Any]] = [
++        {"due_on": "2030-01-02"},
++        {"due_on": None},
++        {"assignee_id": str(editor[0].id)},
++        # refused before the assignee is looked at
++        {"assignee_id": str(other[0].id)},
++        {"assignee_id": str(uuid.uuid4())},
++    ]
++    for who in (editor, viewer, other):
++        for change in changes:
++            assert put(client, who, item_id, title="X", **change).status_code == 403
++    assert get(client, owner, f"items/{item_id}")["title"] == "Tea"
++    assert history(client, owner, item_id) == before
++
++    # Stored values sent back are no change
++    same = put(
++        client, editor, item_id, title="B", due_on="2030-01-01", assignee_id=None
++    )
++    assert same.status_code == 200
++    assert put(client, admin, item_id, due_on="2030-01-03").status_code == 200
++
++    client.post(f"{API}/items/{item_id}/archive", headers=owner[1])
++    assert put(client, editor, item_id, due_on=None).status_code == 403
++    r = put(client, owner, item_id, assignee_id=str(other[0].id))
++    assert r.status_code == 409
++
++
++def test_only_eligible_people(
++    client: TestClient, db: Session, send_email: MagicMock
++) -> None:
++    owner, editor, viewer, stranger, inactive = (person(client, db) for _ in range(5))
++    admin = person(client, db, is_superuser=True)
++    item_id = new_item(client, owner)
++    share(client, owner, item_id, editor, "edit")
++    share(client, owner, item_id, viewer, "view")
++    share(client, owner, item_id, inactive, "edit")
++    inactive[0].is_active = False
++    db.add(inactive[0])
++    db.commit()
++    before = history(client, owner, item_id)
++
++    ids = [p[0].id for p in (viewer, stranger, inactive, admin)] + [uuid.uuid4()]
++    for user_id in ids:
++        for who in (owner, admin):
++            r = put(client, who, item_id, title="X", assignee_id=str(user_id))
++            assert (r.status_code, r.json()["detail"]) == (400, REFUSAL)
++        r = client.post(
++            f"{API}/items/",
++            headers=owner[1],
++            json={"title": "Eligible?", "assignee_id": str(user_id)},
++        )
++        assert (r.status_code, r.json()["detail"]) == (400, REFUSAL)
++    body = get(client, owner, f"items/{item_id}")
++    assert (body["title"], body["assignee_id"]) == ("Tea", None)
++    assert history(client, owner, item_id) == before
++    assert get(client, owner, "items/")["count"] == 1
++    send_email.assert_not_called()
++
++    assign(client, owner, item_id, editor)
++    assign(client, owner, item_id, owner)
++    # A superuser with an edit share is an editor like any other
++    share(client, owner, item_id, admin, "edit")
++    assign(client, owner, item_id, admin)
++
++
++def test_loses_access(client: TestClient, db: Session) -> None:
++    owner = person(client, db, name="Olga")
++    editor = person(client, db, name="Ed")
++    other = person(client, db, name="Otto")
++    admin = person(client, db, is_superuser=True, name="Ada")
++
++    def assigned() -> str:
++        item_id = new_item(client, owner, due_on="2030-05-05")
++        share(client, owner, item_id, editor, "edit")
++        share(client, owner, item_id, other, "edit")
++        assign(client, owner, item_id, editor)
++        return item_id
++
++    def check(item_id: str) -> None:
++        body = get(client, owner, f"items/{item_id}")
++        assert (body["assignee_id"], body["due_on"]) == (None, "2030-05-05")
++
++    def unshare(who: Person, item_id: str, whom: Person) -> None:
++        url = f"{API}/items/{item_id}/shares/{whom[0].id}"
++        assert client.delete(url, headers=who[1]).status_code == 200
++
++    for actor, name in ((owner, "Olga"), (editor, "Ed"), (admin, "Ada")):
++        item_id = assigned()
++        # Somebody else's share: the assignment stays
++        start = history(client, owner, item_id)
++        unshare(owner, item_id, other)
++        assert get(client, owner, f"items/{item_id}")["assignee_name"] == "Ed"
++        assert len(history(client, owner, item_id)) == len(start) + 1
++        unshare(actor, item_id, editor)
++        check(item_id)
++        assert history(client, owner, item_id)[:2] == [
++            ("changed", name),
++            ("unshared", name),
++        ]
++
++    item_id = assigned()
++    share(client, owner, item_id, other, "view")
++    share(client, owner, item_id, editor, "edit")
++    assert get(client, owner, f"items/{item_id}")["assignee_name"] == "Ed"
++    share(client, admin, item_id, editor, "view")
++    check(item_id)
++    assert history(client, owner, item_id)[:2] == [
++        ("changed", "Ada"),
++        ("permission_changed", "Ada"),
++    ]
++
++
++@pytest.mark.parametrize("by_holder", [True, False])
++def test_loses_account(client: TestClient, db: Session, by_holder: bool) -> None:
++    owner, editor, stays = (person(client, db) for _ in range(3))
++    admin = person(client, db, is_superuser=True, name="Ada")
++    item_id = new_item(client, owner, due_on="2030-05-05")
++    archived = new_item(client, owner)
++    kept = new_item(client, owner)
++    for i, who in ((item_id, editor), (archived, editor), (kept, stays)):
++        share(client, owner, i, who, "edit")
++        assign(client, owner, i, who)
++    client.post(f"{API}/items/{archived}/archive", headers=owner[1])
++    own = new_item(client, editor, assignee_id=str(editor[0].id))
++
++    if by_holder:
++        r = client.delete(f"{API}/users/me", headers=editor[1])
++    else:
++        r = client.delete(f"{API}/users/{editor[0].id}", headers=admin[1])
++    assert r.status_code == 200, r.text
++
++    actor = "Former member" if by_holder else "Ada"
++    for i in (item_id, archived):
++        assert get(client, owner, f"items/{i}")["assignee_id"] is None
++        assert sorted(history(client, owner, i)[:2]) == [
++            ("changed", actor),
++            ("unshared", actor),
++        ]
++    assert get(client, owner, f"items/{item_id}")["due_on"] == "2030-05-05"
++    assert get(client, owner, f"items/{kept}")["assignee_id"] == str(stays[0].id)
++    assert client.get(f"{API}/items/{own}", headers=owner[1]).status_code == 404
++
++
++def test_deactivating_keeps_the_assignment(client: TestClient, db: Session) -> None:
++    owner, editor = person(client, db), person(client, db)
++    item_id = new_item(client, owner)
++    share(client, owner, item_id, editor, "edit")
++    assign(client, owner, item_id, editor)
++    editor[0].is_active = False
++    db.add(editor[0])
++    db.commit()
++
++    body = get(client, owner, f"items/{item_id}")
++    assert (body["assignee_id"], body["assignee_name"]) == (
++        str(editor[0].id),
++        "Former member",
++    )
++    # Sent back unchanged, it is not checked again
++    r = put(client, owner, item_id, title="B", assignee_id=str(editor[0].id))
++    assert r.status_code == 200
++
++
++def at_once(
++    first: Callable[[Session], object], second: Callable[[Session], object]
++) -> object:
++    """
++    Run `second` while `first` has done its work but not yet committed.
++    """
++    done, release = threading.Event(), threading.Event()
++
++    def run_first() -> None:
++        with Session(engine) as session:
++            commit = session.commit
++
++            def held() -> None:
++                session.flush()
++                done.set()
++                release.wait(10)
++                commit()
++
++            with patch.object(session, "commit", held):
++                first(session)
++
++    def run_second() -> object:
++        with Session(engine) as session:
++            try:
++                second(session)
++            except HTTPException as error:
++                return error.status_code
++            return None
++
++    with ThreadPoolExecutor(2) as pool:
++        a = pool.submit(run_first)
++        assert done.wait(10)
++        b = pool.submit(run_second)
++        threading.Event().wait(0.5)
++        release.set()
++        a.result(10)
++        return b.result(10)
++
++
++@pytest.mark.parametrize("ending", ["unshare", "view", "account"])
++@pytest.mark.parametrize("assignment_first", [True, False])
++def test_race(
++    client: TestClient, db: Session, ending: str, assignment_first: bool
++) -> None:
++    owner, editor = person(client, db), person(client, db)
++    item_id = new_item(client, owner)
++    share(client, owner, item_id, editor, "edit")
++    key, owner_id, editor_id = uuid.UUID(item_id), owner[0].id, editor[0].id
++
++    def assignment(session: Session) -> None:
++        item = session.get(Item, key)
++        assert item
++        crud.update_item(
++            session=session,
++            db_item=item,
++            item_in=ItemUpdate(assignee_id=editor_id),
++            actor_id=owner_id,
++        )
++
++    def end(session: Session) -> None:
++        if ending == "unshare":
++            crud.remove_item_share(
++                session=session, item_id=key, user_id=editor_id, actor_id=owner_id
++            )
++        elif ending == "view":
++            crud.set_item_share(
++                session=session,
++                item_id=key,
++                user_id=editor_id,
++                permission=SharePermission.view,
++                actor_id=owner_id,
++            )
++        else:
++            user = session.get(User, editor_id)
++            assert user
++            crud.delete_user(session=session, user=user, actor_id=owner_id)
++
++    if assignment_first:
++        assert at_once(assignment, end) is None
++    else:
++        assert at_once(end, assignment) == 400
++    assert get(client, owner, f"items/{item_id}")["assignee_id"] is None
++
++
++def test_mail(client: TestClient, db: Session, send_email: MagicMock) -> None:
++    owner, editor = person(client, db, name="Olga"), person(client, db)
++    item_id = new_item(client, owner, title="<b>Tea</b>\nnow")
++    share(client, owner, item_id, editor, "edit")
++
++    r = put(client, owner, item_id, assignee_id=str(editor[0].id), due_on="2030-03-04")
++    assert r.status_code == 200
++    send_email.assert_called_once()
++    sent = send_email.call_args.kwargs
++    assert sent["email_to"] == editor[0].email
++    assert "\n" not in sent["subject"] and "<b>Tea</b> now" in sent["subject"]
++    html_content = sent["html_content"]
++    assert "&lt;b&gt;Tea&lt;/b&gt;" in html_content and "<b>Tea" not in html_content
++    assert "2030-03-04" in html_content
++    assert settings.FRONTEND_HOST in html_content
++    assert "You can switch these mails off in your settings." in html_content
++    assert "Olga" not in html_content and owner[0].email not in html_content
++
++    send_email.reset_mock()
++    assign(client, owner, item_id, editor)
++    put(client, owner, item_id, due_on="2030-03-05")
++    put(client, owner, item_id, assignee_id=None)
++    assign(client, owner, item_id, owner)
++    assert put(client, editor, item_id, assignee_id=None).status_code == 403
++    send_email.assert_not_called()
++
++    put(client, owner, item_id, due_on=None)
++    assign(client, owner, item_id, editor)
++    assert "No due date" in send_email.call_args.kwargs["html_content"]
++
++    send_email.reset_mock()
++    put(client, owner, item_id, assignee_id=None)
++    editor[0].email_notifications = False
++    db.add(editor[0])
++    db.commit()
++    assign(client, owner, item_id, editor)
++    send_email.assert_not_called()
++
++
++def test_mail_problems_never_fail_the_request(
++    client: TestClient, db: Session, send_email: MagicMock
++) -> None:
++    owner, editor = person(client, db), person(client, db)
++    item_id = new_item(client, owner)
++    share(client, owner, item_id, editor, "edit")
++    send_email.side_effect = RuntimeError("down")
++    assign(client, owner, item_id, editor)
++    send_email.assert_called_once()
++
++    send_email.reset_mock()
++    put(client, owner, item_id, assignee_id=None)
++    with patch("app.core.config.settings.SMTP_HOST", None):
++        assign(client, owner, item_id, editor)
++    send_email.assert_not_called()
++
++
++def test_list_of_tasks(client: TestClient, db: Session) -> None:
++    owner, me = person(client, db), person(client, db)
++    admin = person(client, db, is_superuser=True)
++
++    def task(title: str, due_on: str | None) -> str:
++        item_id = new_item(client, owner, title=title, due_on=due_on)
++        share(client, owner, item_id, me, "edit")
++        assign(client, owner, item_id, me)
++        return item_id
++
++    task("undated", None)
++    task("late", "2031-01-01")
++    task("early-old", "2030-01-01")
++    task("early-new", "2030-01-01")
++    archived = task("archived", "2029-01-01")
++    client.post(f"{API}/items/{archived}/archive", headers=owner[1])
++    new_item(client, me, title="mine, unassigned")
++    order = ["early-new", "early-old", "late", "undated"]
++
++    body = get(client, me, "tasks/")
++    assert body["count"] == 4
++    assert [t["title"] for t in body["data"]] == order
++    first = body["data"][0]
++    assert (first["access"], first["assignee_name"]) == ("edit", "Ann")
++    assert first["overdue"] is False
++    page = get(client, me, "tasks/?skip=1&limit=2")
++    assert page["count"] == 4
++    assert [t["title"] for t in page["data"]] == order[1:3]
++    assert get(client, owner, "tasks/") == {"data": [], "count": 0}
++    assert get(client, admin, "tasks/") == {"data": [], "count": 0}
++    for query in ("limit=101", "limit=-1", "skip=-1"):
++        assert client.get(f"{API}/tasks/?{query}", headers=me[1]).status_code == 422
++    assert client.get(f"{API}/tasks/").status_code == 401
++
++
++def test_list_gives_100_by_default(client: TestClient, db: Session) -> None:
++    me = person(client, db)
++    for _ in range(101):
++        new_item(client, me, assignee_id=str(me[0].id))
++    body = get(client, me, "tasks/")
++    assert (len(body["data"]), body["count"]) == (100, 101)
++    assert len(get(client, me, "tasks/?limit=100")["data"]) == 100
++
++
++@pytest.mark.parametrize(
++    ("zone", "today"),
++    [
++        # 10:30 UTC on 9 March: the 9th in Auckland and Honolulu, other days further out
++        ("Pacific/Auckland", date(2030, 3, 9)),
++        ("Pacific/Honolulu", date(2030, 3, 9)),
++        ("UTC", date(2030, 3, 9)),
++        ("Pacific/Kiritimati", date(2030, 3, 10)),
++        ("Etc/GMT+12", date(2030, 3, 8)),
++    ],
++)
++def test_overdue_by_the_callers_day(
++    client: TestClient, db: Session, zone: str, today: date
++) -> None:
++    me = person(client, db)
++    for offset in (-1, 0, 1):
++        due = today + timedelta(days=offset)
++        new_item(client, me, assignee_id=str(me[0].id), due_on=due.isoformat())
++    new_item(client, me, assignee_id=str(me[0].id))
++    r = client.patch(f"{API}/users/me", headers=me[1], json={"time_zone": zone})
++    assert r.status_code == 200
++
++    moment = datetime(2030, 3, 9, 10, 30, tzinfo=UTC)
++
++    with clock(moment):
++        data = get(client, me, "tasks/")["data"]
++    assert [t["overdue"] for t in data] == [True, False, False, False]
++    assert data[0]["due_on"] == (today - timedelta(days=1)).isoformat()
++
++
++def test_day_differs_between_people(client: TestClient, db: Session) -> None:
++    owner, far = person(client, db), person(client, db)
++    item_id = new_item(client, owner, due_on="2030-03-09")
++    share(client, owner, item_id, far, "edit")
++    moment = datetime(2030, 3, 9, 13, 0, tzinfo=UTC)
++
++    seen = []
++    for who, zone in ((owner, "Pacific/Honolulu"), (far, "Pacific/Auckland")):
++        client.patch(f"{API}/users/me", headers=who[1], json={"time_zone": zone})
++        assign(client, owner, item_id, who)
++        with clock(moment):
++            seen.append(get(client, who, "tasks/")["data"][0]["overdue"])
++    assert seen == [False, True]
++
++
++def test_time_zone_setting(client: TestClient, db: Session) -> None:
++    me = person(client, db)
++    admin = person(client, db, is_superuser=True)
++    url = f"{API}/users/me"
++    assert get(client, me, "users/me")["time_zone"] == "UTC"
++
++    r = client.patch(url, headers=me[1], json={"time_zone": "Pacific/Auckland"})
++    assert r.json()["time_zone"] == "Pacific/Auckland"
++    r = client.patch(url, headers=me[1], json={"time_zone": None})
++    assert r.json()["time_zone"] == "Pacific/Auckland"
++
++    for bad in ("Mars/Base", "pacific/auckland", "", "localtime", "Factory", "+12:00"):
++        r = client.patch(url, headers=me[1], json={"time_zone": bad, "full_name": "Z"})
++        assert r.status_code == 422, bad
++    body = get(client, me, "users/me")
++    assert (body["time_zone"], body["full_name"]) == ("Pacific/Auckland", "Ann")
++
++    user_url = f"users/{me[0].id}"
++    assert "time_zone" not in get(client, admin, user_url)
++    r = client.patch(
++        f"{API}/{user_url}", headers=admin[1], json={"time_zone": "Europe/Paris"}
++    )
++    assert "time_zone" not in r.json()
++    assert get(client, me, "users/me")["time_zone"] == "Pacific/Auckland"
++    created = client.post(
++        f"{API}/users/",
++        headers=admin[1],
++        json={
++            "email": random_email(),
++            "password": "password123",
++            "time_zone": "Europe/Paris",
++        },
++    ).json()
++    assert "time_zone" not in created
++    user = db.get(User, uuid.UUID(created["id"]))
++    assert user and user.time_zone == "UTC"
++
++
++def test_race_with_a_reassignment(client: TestClient, db: Session) -> None:
++    owner, leaves, takes_over = (person(client, db) for _ in range(3))
++    item_id = new_item(client, owner)
++    for who in (leaves, takes_over):
++        share(client, owner, item_id, who, "edit")
++    assign(client, owner, item_id, leaves)
++    key, owner_id = uuid.UUID(item_id), owner[0].id
++    leaves_id, takes_over_id = leaves[0].id, takes_over[0].id
++
++    def reassign(session: Session) -> None:
++        item = session.get(Item, key)
++        assert item
++        crud.update_item(
++            session=session,
++            db_item=item,
++            item_in=ItemUpdate(assignee_id=takes_over_id),
++            actor_id=owner_id,
++        )
++
++    def delete_account(session: Session) -> None:
++        user = session.get(User, leaves_id)
++        assert user
++        crud.delete_user(session=session, user=user, actor_id=owner_id)
++
++    assert at_once(reassign, delete_account) is None
++    body = get(client, owner, f"items/{item_id}")
++    assert body["assignee_id"] == str(takes_over_id)
+diff --git a/packages/react-email/emails/item_assigned.tsx b/packages/react-email/emails/item_assigned.tsx
+new file mode 100644
+index 0000000..6371bfe
+--- /dev/null
++++ b/packages/react-email/emails/item_assigned.tsx
+@@ -0,0 +1,60 @@
++import { Text } from "@react-email/components"
++import { LinkButton } from "../ui/Button"
++import { Callout, Detail } from "../ui/Callout"
++import { Heading } from "../ui/Heading"
++import { Layout } from "../ui/Layout"
++import { Link } from "../ui/Link"
++
++type ItemAssignedProps = {
++  project_name: string
++  item_title: string
++  due_on: string
++  link: string
++}
++
++export default function ItemAssigned({
++  project_name = "{{ project_name }}",
++  item_title = "{{ item_title }}",
++  due_on = "{{ due_on }}",
++  link = "{{ link }}",
++}: ItemAssignedProps) {
++  return (
++    <Layout
++      title={`${project_name} - Item assigned to you`}
++      preview={`An item was assigned to you on ${project_name}`}
++      project_name={project_name}
++      canSwitchOff
++    >
++      <Heading>An item was assigned to you</Heading>
++      <Text style={bodyTextStyle}>Hi,</Text>
++      <Text style={bodyTextStyle}>
++        You are now responsible for an item on {project_name}:
++      </Text>
++      <Callout>
++        <Detail label="Item" value={item_title} />
++        <Detail label="Due on" value={due_on} />
++      </Callout>
++      <Text style={bodyTextStyle}>Sign in to your dashboard to see it:</Text>
++      <LinkButton href={link}>Go to Dashboard</LinkButton>
++      <Text style={supportingTextStyle}>
++        Or copy and paste this link into your browser:
++        <br />
++        <Link href={link}>{link}</Link>
++      </Text>
++    </Layout>
++  )
++}
++
++const bodyTextStyle = {
++  color: "#334155",
++  fontSize: "15px",
++  lineHeight: "26px",
++  margin: "0 0 18px",
++}
++
++const supportingTextStyle = {
++  color: "#64748b",
++  fontSize: "14px",
++  lineHeight: "23px",
++  margin: "0 0 16px",
++}
+diff --git a/specgraph/graph.json b/specgraph/graph.json
+index babd7e3..e7ce729 100644
+--- a/specgraph/graph.json
++++ b/specgraph/graph.json
+@@ -301,6 +301,51 @@
+       "id": "HIST-06",
+       "path": "nodes/behaviors/HIST-06.json",
+       "expectedType": "behavior"
++    },
++    {
++      "id": "TASKS",
++      "path": "nodes/features/TASKS.json",
++      "expectedType": "feature"
++    },
++    {
++      "id": "POL-DAYS",
++      "path": "nodes/policies/POL-DAYS.json",
++      "expectedType": "policy"
++    },
++    {
++      "id": "DM-TASK",
++      "path": "nodes/data-models/DM-TASK.json",
++      "expectedType": "data_model"
++    },
++    {
++      "id": "TASK-01",
++      "path": "nodes/behaviors/TASK-01.json",
++      "expectedType": "behavior"
++    },
++    {
++      "id": "TASK-02",
++      "path": "nodes/behaviors/TASK-02.json",
++      "expectedType": "behavior"
++    },
++    {
++      "id": "TASK-03",
++      "path": "nodes/behaviors/TASK-03.json",
++      "expectedType": "behavior"
++    },
++    {
++      "id": "TASK-04",
++      "path": "nodes/behaviors/TASK-04.json",
++      "expectedType": "behavior"
++    },
++    {
++      "id": "TASK-05",
++      "path": "nodes/behaviors/TASK-05.json",
++      "expectedType": "behavior"
++    },
++    {
++      "id": "TZ-01",
++      "path": "nodes/behaviors/TZ-01.json",
++      "expectedType": "behavior"
+     }
+   ]
+ }
+diff --git a/specgraph/nodes/behaviors/HIST-02.json b/specgraph/nodes/behaviors/HIST-02.json
+index 872f15c..4aba3c1 100644
+--- a/specgraph/nodes/behaviors/HIST-02.json
++++ b/specgraph/nodes/behaviors/HIST-02.json
+@@ -3,7 +3,7 @@
+   "id": "HIST-02",
+   "type": "behavior",
+   "title": "Creating and changing an item is recorded",
+-  "expectation": "When an item is created it gets a `created` entry; when its title or description is changed it gets a `changed` entry, by the person who did it. Saving values equal to the stored ones records nothing.",
++  "expectation": "When an item is created it gets a `created` entry; when its title, description, assignee or due date is changed it gets a `changed` entry (one per request), by the person who did it. Saving values equal to the stored ones records nothing.",
+   "verification": [
+     {
+       "command": "cd backend && pytest tests/api/routes/test_item_history.py::test_every_action_is_recorded_newest_first pytest tests/api/routes/test_item_history.py::test_saving_without_a_change_is_not_an_event pytest tests/api/routes/test_item_history.py::test_refused_requests_are_not_recorded",
+diff --git a/specgraph/nodes/behaviors/TASK-01.json b/specgraph/nodes/behaviors/TASK-01.json
+new file mode 100644
+index 0000000..c0de1c9
+--- /dev/null
++++ b/specgraph/nodes/behaviors/TASK-01.json
+@@ -0,0 +1,29 @@
++{
++  "$schema": "https://ursus.invalid/schemas/node.schema.json",
++  "id": "TASK-01",
++  "type": "behavior",
++  "title": "Owner sets who is in charge and the due date",
++  "expectation": "When the owner or a superuser sends assignee_id or due_on with POST /items/ or PUT /items/{id}, they are saved like the title, and null clears them. Every returned item has assignee_id, due_on and assignee_name (null without an assignee, else the name as POL-NAMES says).",
++  "constraints": [
++    "Somebody with edit or view access who would change assignee_id or due_on gets 403 and nothing changes, also when the same request changes the title. Sending the stored values back is no change and is allowed to whoever may edit.",
++    "Decision: the 403 comes before the 409 of an archived item, and both before any check of the assignee."
++  ],
++  "verification": [
++    {
++      "command": "cd backend && pytest tests/api/routes/test_tasks.py -k 'set or manage'",
++      "asserts": [
++        "both are null at first, set by POST and PUT, cleared by null, and omitting them leaves them",
++        "assignee_name in create, read, update and list answers",
++        "edit and view get 403 for a change, edit may send stored values back"
++      ]
++    }
++  ],
++  "links": {
++    "depends_on": [
++      "DM-TASK"
++    ],
++    "implements": [
++      "DOM-ACCESS"
++    ]
++  }
++}
+diff --git a/specgraph/nodes/behaviors/TASK-02.json b/specgraph/nodes/behaviors/TASK-02.json
+new file mode 100644
+index 0000000..e4b3921
+--- /dev/null
++++ b/specgraph/nodes/behaviors/TASK-02.json
+@@ -0,0 +1,27 @@
++{
++  "$schema": "https://ursus.invalid/schemas/node.schema.json",
++  "id": "TASK-02",
++  "type": "behavior",
++  "title": "Only the owner and editors can be assigned",
++  "expectation": "When assignee_id is set to anyone but the item's owner or an active user holding an edit share, the answer is 400 and nothing changes.",
++  "constraints": [
++    "Decision: unknown users, deactivated accounts and superusers without an edit share are refused alike, with detail `Item can only be assigned to its owner or to someone who can edit it`. A new item has no shares, so POST /items/ accepts only the creator.",
++    "Decision: only a change is checked, so sending back an assignee who has since been deactivated is no error.",
++    "The check holds against a simultaneous end of the share or deletion of the account."
++  ],
++  "verification": [
++    {
++      "command": "cd backend && pytest tests/api/routes/test_tasks.py -k 'eligible or race'",
++      "asserts": [
++        "400 for view share, stranger, unknown id, inactive user and superuser without share, on PUT and POST",
++        "nothing changes on 400",
++        "a share ending or an account being deleted at the same time leaves no ineligible assignee"
++      ]
++    }
++  ],
++  "links": {
++    "depends_on": [
++      "TASK-01"
++    ]
++  }
++}
+diff --git a/specgraph/nodes/behaviors/TASK-03.json b/specgraph/nodes/behaviors/TASK-03.json
+new file mode 100644
+index 0000000..e0813e3
+--- /dev/null
++++ b/specgraph/nodes/behaviors/TASK-03.json
+@@ -0,0 +1,34 @@
++{
++  "$schema": "https://ursus.invalid/schemas/node.schema.json",
++  "id": "TASK-03",
++  "type": "behavior",
++  "title": "Losing access ends the assignment",
++  "expectation": "When the assignee's edit access ends (share removed by the owner, a superuser or themselves, or lowered to view) or their account is deleted, the item is assigned to nobody and keeps its due date.",
++  "constraints": [
++    "The history gets a changed entry by whoever caused it, beside the entry for the share, also on archived items when an account is deleted.",
++    "Decision: deactivating an account keeps the assignment (it keeps the share too); the name then reads Former member.",
++    "A reassignment made at the same time as the old assignee's account is deleted is kept."
++  ],
++  "verification": [
++    {
++      "command": "cd backend && pytest tests/api/routes/test_tasks.py -k 'loses or deactivat'",
++      "asserts": [
++        "unshare by owner and self, lowering to view and account deletion by holder and superuser clear the assignee and keep due_on",
++        "one changed entry by the actor; none when the lost share was not the assignee's",
++        "other people's assignments stay",
++        "deactivation keeps the assignment"
++      ]
++    },
++    {
++      "command": "cd backend && pytest tests/api/routes/test_tasks.py -k reassignment",
++      "asserts": [
++        "deleting an account does not undo a simultaneous reassignment"
++      ]
++    }
++  ],
++  "links": {
++    "depends_on": [
++      "TASK-02"
++    ]
++  }
++}
+diff --git a/specgraph/nodes/behaviors/TASK-04.json b/specgraph/nodes/behaviors/TASK-04.json
+new file mode 100644
+index 0000000..fb4de4a
+--- /dev/null
++++ b/specgraph/nodes/behaviors/TASK-04.json
+@@ -0,0 +1,27 @@
++{
++  "$schema": "https://ursus.invalid/schemas/node.schema.json",
++  "id": "TASK-04",
++  "type": "behavior",
++  "title": "Being assigned is told by mail",
++  "expectation": "When a change makes somebody the item's assignee, they get one mail with the item title and the due date (as YYYY-MM-DD, or that there is none).",
++  "constraints": [
++    "Only a new assignee is mailed: not for an unchanged one, a changed due date, clearing, or assigning oneself. Deactivated accounts get none.",
++    "The subject is one line, user input is escaped in the body, it links to the frontend and names nobody. A mail problem or missing mail setup never fails the request."
++  ],
++  "verification": [
++    {
++      "command": "cd backend && pytest tests/api/routes/test_tasks.py -k mail",
++      "asserts": [
++        "one mail to the new assignee with title and date",
++        "none for self, unchanged, due date only, switched off or refused requests",
++        "a failing send still answers 200"
++      ]
++    }
++  ],
++  "links": {
++    "depends_on": [
++      "TASK-02",
++      "MAIL-SET-01"
++    ]
++  }
++}
+diff --git a/specgraph/nodes/behaviors/TASK-05.json b/specgraph/nodes/behaviors/TASK-05.json
+new file mode 100644
+index 0000000..2c62fe9
+--- /dev/null
++++ b/specgraph/nodes/behaviors/TASK-05.json
+@@ -0,0 +1,27 @@
++{
++  "$schema": "https://ursus.invalid/schemas/node.schema.json",
++  "id": "TASK-05",
++  "type": "behavior",
++  "title": "My tasks",
++  "expectation": "When a user calls GET /tasks/, they get {data, count} with the items assigned to them that are not archived, the earliest due_on first and those without one last; each entry is the item as elsewhere (with the caller's access) plus overdue, true when due_on is before today where the caller is. skip (default 0) and limit (default 100, at most 100) page it; count is the total.",
++  "constraints": [
++    "Decision: a limit above 100 and negative values are 422; items due the same day are ordered newest created first. Superusers too see only what is assigned to them."
++  ],
++  "verification": [
++    {
++      "command": "cd backend && pytest tests/api/routes/test_tasks.py -k 'list or day'",
++      "asserts": [
++        "only the caller's assigned unarchived items, also for superusers",
++        "order by due date, undated last",
++        "skip, limit 100 by default and at most, count total",
++        "overdue only for a date before the caller's today; due today and undated are not"
++      ]
++    }
++  ],
++  "links": {
++    "depends_on": [
++      "TASK-01",
++      "TZ-01"
++    ]
++  }
++}
+diff --git a/specgraph/nodes/behaviors/TZ-01.json b/specgraph/nodes/behaviors/TZ-01.json
+new file mode 100644
+index 0000000..e88dea2
+--- /dev/null
++++ b/specgraph/nodes/behaviors/TZ-01.json
+@@ -0,0 +1,25 @@
++{
++  "$schema": "https://ursus.invalid/schemas/node.schema.json",
++  "id": "TZ-01",
++  "type": "behavior",
++  "title": "People set their time zone",
++  "expectation": "GET /users/me includes time_zone, UTC at first, and PATCH /users/me with a time zone name such as Pacific/Auckland changes it; an unknown name is refused with 422.",
++  "constraints": [
++    "Decision: names are those of the IANA database, matched exactly (localtime and Factory are not names); null leaves it unchanged. Only the holder sees and changes it: it is in no other response about an account, and account creation and PATCH /users/{id} do not set it."
++  ],
++  "verification": [
++    {
++      "command": "cd backend && pytest tests/api/routes/test_tasks.py -k time_zone",
++      "asserts": [
++        "UTC at first, changed by PATCH, null keeps it",
++        "unknown names are 422 and change nothing",
++        "in no other account response and not settable by others"
++      ]
++    }
++  ],
++  "links": {
++    "depends_on": [
++      "DM-TASK"
++    ]
++  }
++}
+diff --git a/specgraph/nodes/data-models/DM-TASK.json b/specgraph/nodes/data-models/DM-TASK.json
+new file mode 100644
+index 0000000..28ddb51
+--- /dev/null
++++ b/specgraph/nodes/data-models/DM-TASK.json
+@@ -0,0 +1,15 @@
++{
++  "$schema": "https://ursus.invalid/schemas/node.schema.json",
++  "id": "DM-TASK",
++  "type": "data_model",
++  "title": "Item.assignee_id and Item.due_on",
++  "statement": "An item has assignee_id (a user, nullable) and due_on (a date, nullable), both null at first. A new migration only adds these and User.time_zone; existing items get null and existing accounts UTC. Deleting a user can never leave a dangling assignee_id.",
++  "verification": [
++    {
++      "command": "cd backend && alembic downgrade -1 && alembic upgrade head && alembic check",
++      "asserts": [
++        "the migration is reversible and matches the models"
++      ]
++    }
++  ]
++}
+diff --git a/specgraph/nodes/decisions/DEC-ACCESS.json b/specgraph/nodes/decisions/DEC-ACCESS.json
+index 17808c3..159ff57 100644
+--- a/specgraph/nodes/decisions/DEC-ACCESS.json
++++ b/specgraph/nodes/decisions/DEC-ACCESS.json
+@@ -17,7 +17,8 @@
+     "constrains": [
+       "SHARE-ITEMS",
+       "SHARE-MANAGE",
+-      "ARCHIVE"
++      "ARCHIVE",
++      "TASKS"
+     ]
+   }
+ }
+diff --git a/specgraph/nodes/decisions/DEC-EVENTS.json b/specgraph/nodes/decisions/DEC-EVENTS.json
+index 19c685e..5938c9d 100644
+--- a/specgraph/nodes/decisions/DEC-EVENTS.json
++++ b/specgraph/nodes/decisions/DEC-EVENTS.json
+@@ -20,7 +20,8 @@
+     "constrains": [
+       "HISTORY",
+       "SHARE",
+-      "ARCHIVE"
++      "ARCHIVE",
++      "TASKS"
+     ]
+   }
+ }
+diff --git a/specgraph/nodes/decisions/DEC-MAIL.json b/specgraph/nodes/decisions/DEC-MAIL.json
+index 50339fc..d83f735 100644
+--- a/specgraph/nodes/decisions/DEC-MAIL.json
++++ b/specgraph/nodes/decisions/DEC-MAIL.json
+@@ -3,7 +3,7 @@
+   "type": "decision",
+   "title": "Notification mail is sent in the background and may fail silently",
+   "category": "pattern",
+-  "statement": "After the change is committed, the POST route (sharing, commenting) schedules its notification mails with FastAPI BackgroundTasks, only when settings.emails_enabled, and only for recipients that `wants_mail_about` in backend/app/crud.py allows. Each mail is a task of its own that gets plain strings (never the request session or ORM objects) and wraps both rendering and sending in try/except Exception that logs and swallows. A route module imports send_email from app.utils by name, so tests patch it there (`app.api.routes.item_shares.send_email`, `app.api.routes.item_comments.send_email`). Tests of sharing and commenting must patch send_email: the development .env points SMTP at localhost, so emails count as enabled.",
++  "statement": "After the change is committed, the route that made the change (sharing, commenting, assigning) schedules its notification mails with FastAPI BackgroundTasks, only when settings.emails_enabled, and only for recipients that `wants_mail_about` in backend/app/crud.py allows. Each mail is a task of its own that gets plain strings (never the request session or ORM objects) and wraps both rendering and sending in try/except Exception that logs and swallows. A route module imports send_email from app.utils by name, so tests patch it there (`app.api.routes.item_shares.send_email`, `app.api.routes.item_comments.send_email`, `app.api.routes.items.send_email`). Tests of sharing, commenting and assigning must patch send_email: the development .env points SMTP at localhost, so emails count as enabled.",
+   "verification": [
+     {
+       "kind": "command",
+@@ -27,7 +27,8 @@
+   "links": {
+     "constrains": [
+       "SHARE-MAIL",
+-      "COMMENTS"
++      "COMMENTS",
++      "TASK-04"
+     ]
+   }
+ }
+diff --git a/specgraph/nodes/features/APP.json b/specgraph/nodes/features/APP.json
+index d579d6c..4cbb602 100644
+--- a/specgraph/nodes/features/APP.json
++++ b/specgraph/nodes/features/APP.json
+@@ -11,7 +11,8 @@
+       "NAMES",
+       "ARCHIVE",
+       "COMMENTS",
+-      "MAILS"
++      "MAILS",
++      "TASKS"
+     ]
+   }
+ }
+diff --git a/specgraph/nodes/features/TASKS.json b/specgraph/nodes/features/TASKS.json
+new file mode 100644
+index 0000000..2ed28cc
+--- /dev/null
++++ b/specgraph/nodes/features/TASKS.json
+@@ -0,0 +1,18 @@
++{
++  "$schema": "https://ursus.invalid/schemas/node.schema.json",
++  "id": "TASKS",
++  "type": "feature",
++  "title": "Who does what by when",
++  "description": "Items turn into tasks: somebody is responsible for them, by a certain day. Backend only.",
++  "links": {
++    "contains": [
++      "DM-TASK",
++      "TASK-01",
++      "TASK-02",
++      "TASK-03",
++      "TASK-04",
++      "TASK-05",
++      "TZ-01"
++    ]
++  }
++}
+diff --git a/specgraph/nodes/policies/POL-ARCHIVE.json b/specgraph/nodes/policies/POL-ARCHIVE.json
+index cc7de59..76feb22 100644
+--- a/specgraph/nodes/policies/POL-ARCHIVE.json
++++ b/specgraph/nodes/policies/POL-ARCHIVE.json
+@@ -3,7 +3,7 @@
+   "id": "POL-ARCHIVE",
+   "type": "policy",
+   "title": "An archived item is out of the way and frozen",
+-  "statement": "An item is archived while its `archived_at` is set. What is archived is out of the way, for everyone, superusers included: it is in no list of items and counts in no number; only who asks for the archive (`GET /items/?archived=true`) gets it. It is frozen: whoever could open it still can, by its address (the item, its shares and its history), but nothing about it can be changed, by anyone, superusers included, neither its content nor who can reach it nor anything added to items later. Such a request is answered with 409 `Item is archived`, after the 404 and 403 checks and before anything else is looked up. Only restoring and deleting it are possible. Deleting an account is not a change to an item: it still ends that account's shares, those on archived items too, and removes the items it owns.",
++  "statement": "An item is archived while its `archived_at` is set. What is archived is out of the way, for everyone, superusers included: it is in no list of items and counts in no number; only who asks for the archive (`GET /items/?archived=true`) gets it. It is frozen: whoever could open it still can, by its address (the item, its shares and its history), but nothing about it can be changed, by anyone, superusers included, neither its content nor who can reach it nor anything added to items later. Such a request is answered with 409 `Item is archived`, after the 404 and 403 checks and before anything else is looked up. Only restoring and deleting it are possible. Deleting an account is not a change to an item: it still ends that account's shares and assignments, those on archived items too, and removes the items it owns.",
+   "severity": "hard",
+   "verification": [
+     {
+diff --git a/specgraph/nodes/policies/POL-DAYS.json b/specgraph/nodes/policies/POL-DAYS.json
+new file mode 100644
+index 0000000..5b9e5ee
+--- /dev/null
++++ b/specgraph/nodes/policies/POL-DAYS.json
+@@ -0,0 +1,22 @@
++{
++  "$schema": "https://ursus.invalid/schemas/node.schema.json",
++  "id": "POL-DAYS",
++  "type": "policy",
++  "title": "A day is the reader's day",
++  "statement": "Wherever the product speaks of a day (today, overdue, and whatever is added later), it means the day where the person is who gets to see it, by that person's time_zone, never the server's day or the day of whoever made the entry. A date somebody entered, such as a due date, is a calendar day: it is stored and shown as entered and is not converted.",
++  "severity": "hard",
++  "verification": [
++    {
++      "command": "cd backend && pytest tests/api/routes/test_tasks.py -k day",
++      "asserts": [
++        "overdue follows the time_zone of the person asking, for the same item and moment",
++        "a due date comes back as entered"
++      ]
++    }
++  ],
++  "links": {
++    "constrains": [
++      "APP"
++    ]
++  }
++}

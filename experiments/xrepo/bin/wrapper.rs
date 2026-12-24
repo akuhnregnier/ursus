@@ -1,6 +1,6 @@
 // Stands in for `ursus`: runs the real binary unchanged and appends one JSON line per call to a log.
 // Compiled so that agents who look around see an ordinary executable.  rustc -O -C strip=symbols wrapper.rs -o ursus
-use std::{env, fs::OpenOptions, io::Write, os::unix::process::CommandExt, process::{exit, Command}, time::Instant};
+use std::{env, fs::OpenOptions, io::Write, os::unix::process::CommandExt, process::{exit, Command, Stdio}, time::Instant};
 fn j(s: &str) -> String {
     let mut o = String::from("\"");
     for c in s.chars() {
@@ -11,7 +11,7 @@ fn j(s: &str) -> String {
 fn main() {
     let a: Vec<String> = env::args().skip(1).collect();
     let t = Instant::now();
-    let r = Command::new("/opt/ursus/lib/ursus").arg0("ursus").args(&a).output().unwrap_or_else(|_| exit(127));
+    let r = Command::new("/opt/ursus/lib/ursus").arg0("ursus").args(&a).stdin(Stdio::inherit()).output().unwrap_or_else(|_| exit(127));
     let _ = std::io::stdout().write_all(&r.stdout);
     let _ = std::io::stderr().write_all(&r.stderr);
     let code = r.status.code().unwrap_or(1);

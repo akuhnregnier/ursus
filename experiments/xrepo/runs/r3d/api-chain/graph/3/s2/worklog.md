@@ -1,0 +1,4 @@
+# Work log
+- (minor) `test_migration_leaves_existing_items_without_history` inserts through the current `Item` model into an older schema, so any new item column breaks it. POL-BACKEND wants existing tests unchanged. Changed only its setup (core insert of old columns) and added that exception to POL-BACKEND.
+- (minor) First full pytest run had 31 errors because my new migration was not yet applied to the workstation database when my tests ran (the history migration test upgraded it midway). Wanted: nothing from the tool; ran `alembic upgrade head`.
+- (minor) A full pytest run failed (71 failed, 69 errors, superuser login) because it overlapped with a test run still going in a background task: each session deletes all users on teardown and both share one database. Rerun alone: all passed. Wanted: per-run test database.
