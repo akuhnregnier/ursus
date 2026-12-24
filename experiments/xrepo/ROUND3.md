@@ -119,3 +119,6 @@ Written on 2026-12-23 before any session of this run.
   is a step back, whatever question 1 says. Judged with the corrected copies of the two UI tests (`probes/r3b/fixed_tests.py`), decided now; the frozen results are reported as well.
 - **Also:** cost (`r3b`: 4.58 USD API, 5.93 UI), output of ursus read per session, complaints in the work logs, what was asked for but failed.
 - **Known weakness:** as in `r3b`; and the order of work is prescribed by the skill, so a change in question 2 cannot be told apart from a change through `context` itself.
+
+**Changed after the run:** two more hidden UI tests judged the app wrongly (`others learn nothing about a draft`, `no message after a reply`). Corrected copies are in `probes/r3b/fixed_tests.py`, with the reasons;
+the frozen file is unchanged. REPORT3.md gives the results with the frozen tests, with the corrections decided before, and with all.

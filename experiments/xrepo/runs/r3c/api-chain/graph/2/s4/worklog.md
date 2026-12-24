@@ -1,0 +1,4 @@
+- minor: `ursus new --link depends_on:X` refuses a node that is not created yet (my script created TASK-05 before TASK-06). Reordered.
+- minor: alembic autogenerate rendered an unnamed foreign key, so the downgrade would have failed. Named it by hand (item_assignee_id_fkey).
+- minor (guess): the request says assignee/due date are "set like the title", which edit shares may change; DOM-ACCESS reserves "who is in charge of it" and everything but title/description for the owner. Followed the rule: PUT, but owner access only.
+- minor: my own mutation-check script exceeded the 10-minute command limit and was killed before restoring a mutated line in an untracked file (git diff did not show it). Found by re-matching the mutation strings; restored.

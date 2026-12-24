@@ -8,7 +8,7 @@ Design, rules and changes on the way: [ROUND3.md](ROUND3.md).
 
 **In this test ordinary notes did better than the graph, for less money.**
 
-*Later: after changes to ursus the graph chains lost nothing either, but still cost more than notes. See [The graph chains again](#the-graph-chains-again).*
+*Later: after changes to ursus the graph chains lost nothing either, but still cost more than notes. See [The graph chains again](#the-graph-chains-again) and, with `context` changed, [A third time](#a-third-time-is-context-used-now).*
 
 | | none | notes | graph |
 |---|---|---|---|
@@ -177,6 +177,58 @@ Since then the skill has the nodes written first and `context` run on them, and 
 In 1 473 nodes of 20 graphs nothing that is linked is lost (`probes/r3b/context_gaps.py`). Not yet tried by agents.
 
 Three sessions were cut off by the account's usage limit and started again from the state before them. The blinding check found nothing. Cost: 31.54 USD for the counted sessions, about 34 with those cut off.
+
+## A third time: is `context` used now?
+
+Six more graph chains (`runs/r3c`), same requests, prompts, starting graphs and hidden tests. Changed in ursus: `context` prints only what helps to build and follows contracts, `--outline`,
+`--checks`, `ursus root`; the skill has the nodes written before the code. Criteria written down before (end of [ROUND3.md](ROUND3.md)). `ursus edit` and `context --rule-titles` came later and were **not** part of this.
+
+**1. Yes, it is used.** All 30 sessions ran `context` before the first code change (limit: 24), 27 of them on nodes and not only as an outline.
+
+| of 30 graph sessions | second run (`r3b`) | third run (`r3c`) |
+|---|---|---|
+| ran `context` before the first code change | 8 | **30** |
+| wrote the new nodes before the code | 4 | **24** |
+| had seen every rule of the graph before coding (24 sessions with rules) | 19 | **24** |
+| ran `context` on their *new* nodes before the code | 0 | 8 |
+| cut the output of `context` at least once | 17 | 18 |
+| raw node JSON read per session (median) | 23 kB | **6 kB** |
+| output of `context`, `show`, `search` per session (median) | 15 kB | 37 kB |
+
+The first count is of the script `context_usage.py`; the order of nodes and code was counted again by a second script (`probes/r3c/order.py`) and unclear cases read by hand (the first script says 25).
+
+**2. It still holds, but this rests on corrected tests.**
+
+| Earlier agreements lost | chains |
+|---|---|
+| judged with all four tests corrected | **0 of 6** |
+| with only the corrections decided before the run | 1 of 6 |
+| with the frozen tests | 2 of 6 |
+
+The limit was 1 of 6, judged with the corrections decided before; it is kept. The API chains hold 30 of 30 with the frozen tests. Two more corrections were made *after* seeing the results, both in chain `ui-chain/graph/1`:
+- `others learn nothing about a draft` wanted 404 for changing somebody else's draft. The request asks for the same answer as for a discussion that doesn't exist, which in this app is 200 with `null`.
+  That is what the agent built and tested. The same objection holds for chain 3 of `r3b`, counted above as a failure.
+- `no message after a reply` fails only after the test before it, which leaves a request running; alone it passes.
+
+With all four corrected, all three UI chains pass 47 of 47.
+
+**3. It costs no less.** 4.83 USD per API chain and 6.34 per UI chain, against 4.58 and 5.93 in `r3b` and 3.08 and 4.88 with notes. Agents read about as much as before, only through ursus instead of from the files.
+Three chains each can't tell a difference of 5 to 7 % from chance; but there is no sign of a saving. Total: 33.51 USD.
+
+**What `context` still prints too much of** (`probes/r3c/context_parts.py`): of its text 27 % is about the nodes asked for, 35 % are the rules in the outline and 23 % are nodes that the same session had already been shown, unchanged.
+`--rule-titles` was written for the last part and is untested with agents. About half of the cut outputs were `--checks | head`.
+
+**What this doesn't show:** the skill now prescribes this order of work, so agents following it say little about whether it helps. `r3b` held as well without it. The project is the same and the graphs are still small enough to read whole.
+
+**New findings about ursus** from the work logs:
+1. `ursus show A B` is refused, though `context` and `affected` take several ids (3 of 30 sessions; each tried it).
+2. `ursus new --link` refuses a node that a script creates further down, so scripts have to be sorted (2 sessions).
+3. `ursus new domain --description` answers with a schema error instead of naming the right option `--statement` (1 session).
+4. `ursus search a b` wants all terms; the agent expected any (1 session).
+5. Rules are still followed too eagerly: 2 of 3 UI chains made "Send report" ask for confirmation (1 of 3 before). All name it as their guess for the owner.
+6. Most sessions run `context` on the nodes that exist, but few on their new ones before coding (8 of 30), as the skill asks. No harm seen: they had just written them and knew all rules.
+
+The blinding check found nothing. None of the sessions was cut off.
 
 ## Limits and mishaps
 

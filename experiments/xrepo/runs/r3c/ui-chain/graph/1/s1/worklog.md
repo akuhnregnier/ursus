@@ -1,0 +1,2 @@
+- [minor] Wrote tests assuming the MSW database is reset between tests; src/testing/setup-tests.ts `resetDb` only clears localStorage, so records pile up within a test file. Wanted a clean db per test; cleared the discussion table in my own test files.
+- [minor] While checking that new tests fail on the old source, I ran `git stash push --keep-index; git stash drop`, which threw away unstaged edits to existing spec files. My own mistake, not the tools'. Recovered all of them from the unreachable stash commit (git fsck); `ursus check --strict` ok afterwards.

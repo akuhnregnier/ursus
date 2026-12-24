@@ -1,0 +1,6 @@
+- (minor) Ran `npx prettier --write src` in apps/react-vite; it also reformatted src/index.css, which I had not touched and `yarn lint` does not cover. Restored it with git.
+- (minor) `yarn playwright test` uses the repo's Playwright (1.59), which looks for chromium_headless_shell-1217; the workstation preinstalls 1243. Ran it with a temporary config setting launchOptions.executablePath=/opt/pw-browsers/chromium, removed afterwards. All 4 passed.
+- (minor) `ursus show ID ID` fails with "unexpected argument" (`ursus context` takes several ids, `show` one). Used `context` instead.
+- (minor, guess) "Everything that can't be taken back asks first": decided this means publishing (Publish and also Submit on create) plus the deletes that already ask. Not closing, pinning, editing, commenting, registering. Recorded in POL-ASK-FIRST.
+- (minor, guess) The request is silent on closing drafts, on status codes, and on a form already open when a discussion gets closed. Decided and recorded in DOM-CLOSED, API-CLOSE, CLOSE-UI.
+- (minor, repo) Seen while reading the mock handlers, not fixed (outside the request): GET /comments and DELETE /comments/:id do not check the team for open discussions; POST /comments lets the body override authorId; PATCH /users/profile accepts role and teamId.

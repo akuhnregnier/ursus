@@ -1,8 +1,8 @@
-"""What the graph sessions of r3 and r3b had read before their first code change (needs the raw streams: run in $XWORK/runs)."""
+"""What the graph sessions of r3, r3b and r3c had read before their first code change (needs the raw streams: run in $XWORK/runs)."""
 import json,glob,gzip,re,sys
 from collections import Counter
 T=Counter()
-for rnd in('r3','r3b'):
+for rnd in sys.argv[1:] or ('r3','r3b','r3c'):
   C=Counter()
   for d in sorted(glob.glob(f'{rnd}/*/graph/*/s*/')):
     k=int(d.rstrip('/')[-1]); prev=d.replace(f's{k}/',f's{k-1}/')+'graph/graph.json'
