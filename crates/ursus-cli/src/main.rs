@@ -1,9 +1,9 @@
 //! `ursus`: validate, inspect and edit a specgraph directory. Logic lives in `ursus-core`; this is argument
 //! parsing and printing. Exit codes: 0 ok, 1 findings, 2 unreadable / bad usage.
-use clap::{Parser, Subcommand};
+use clap::{ArgMatches, CommandFactory, FromArgMatches, Parser, Subcommand};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use ursus_core::edit::{Dir, NodeEdit, NodeSpec};
+use ursus_core::edit::{Dir, NewCheck, NodeEdit, NodeSpec};
 use ursus_core::query;
 use ursus_core::{lint, specdir, validate, Graph, SpecDir};
 
@@ -39,12 +39,11 @@ struct Cli {
 /// Kept equal to the node schema by a test.
 const NEW_HELP: &str = "\
 Required besides --title, by type:
-  feature, layer   --description
-  behavior         --expectation --verification
-  decision         --statement --category --verification --rationale
-  policy           --statement --severity --verification
-  domain, foundation, design_token, ui_contract, api_contract, data_model, equivalence_contract, pipeline
-                   --statement --verification
+  feature, layer   --text
+  decision         --text --category --verification --rationale
+  policy           --text --severity --verification
+  behavior, domain, foundation, design_token, ui_contract, api_contract, data_model, equivalence_contract, pipeline
+                   --text --verification
   artifact         cannot be made here: it needs an `artifact` field, so write its file and index entry";
 
 /// The flags that [`NEW_HELP`] lists for a node type.
@@ -55,6 +54,45 @@ fn required_flags(ty: &str) -> Option<&'static str> {
     })?;
     let line = NEW_HELP.lines().skip(at).find(|l| l.contains("  --"))?;
     line.find("--").map(|i| &line[i..])
+}
+
+/// The fields that hold a node's text, as other names of `--text`.
+const TEXT_NAMES: [&str; 3] = ["expectation", "statement", "description"];
+
+/// A text argument, where `-` stands for stdin.
+fn text_arg(text: Option<String>) -> Result<Option<String>, String> {
+    let text = match text.as_deref() {
+        Some("-") => Some(std::io::read_to_string(std::io::stdin()).map_err(|e| e.to_string())?),
+        _ => text,
+    };
+    Ok(text.map(|t| t.trim_end().to_owned()))
+}
+
+/// The checks named on the command line, each with the asserts that follow it, and the asserts in front of the
+/// first. A single check takes those too.
+fn checks_arg(m: &ArgMatches) -> (Vec<NewCheck>, Vec<String>) {
+    let args = |name: &str| -> Vec<(usize, String)> {
+        let at = m.indices_of(name).into_iter().flatten();
+        let values = m.get_many::<String>(name).into_iter().flatten().cloned();
+        at.zip(values).collect()
+    };
+    let commands = args("verification");
+    let mut checks: Vec<NewCheck> = vec![];
+    for (_, command) in &commands {
+        checks.push(NewCheck {
+            command: command.clone(),
+            asserts: vec![],
+        });
+    }
+    let mut loose = vec![];
+    for (at, assert) in args("asserts") {
+        match commands.iter().rposition(|c| c.0 < at) {
+            Some(k) => checks[k].asserts.push(assert),
+            None if checks.len() == 1 => checks[0].asserts.push(assert),
+            None => loose.push(assert),
+        }
+    }
+    (checks, loose)
 }
 
 fn parse_link(s: &str) -> Result<(String, String), String> {
@@ -78,6 +116,9 @@ enum Cmd {
         id: Vec<String>,
         #[arg(long)]
         json: bool,
+        /// Also the nodes' own checks: what to run and what it must prove.
+        #[arg(long, conflicts_with = "json")]
+        checks: bool,
     },
     /// Nodes that contain every TERM (case-insensitive substring) in id, title, text, constraints, verification
     /// or metadata; when none has them all, those that contain some. Prints `ID<TAB>title`. Quote a phrase.
@@ -91,7 +132,7 @@ enum Cmd {
         id: String,
         #[arg(long)]
         title: String,
-        #[arg(long)]
+        #[arg(long, visible_alias = "text")]
         description: String,
     },
     /// What an agent needs to implement one or more nodes: the nodes, every rule that binds them, what they
@@ -110,11 +151,11 @@ enum Cmd {
         #[arg(long, conflicts_with = "basis")]
         outline: bool,
         /// Only the checks that prove the nodes: their verification, with what it must prove, and that of every rule
-        /// and contract that binds them. Each check once.
+        /// and contract that binds them. Each check once. With `--rule-titles`: after that short context.
         #[arg(long, conflicts_with_all = ["basis", "outline"])]
         checks: bool,
         /// Name the rules by id and title only: for a second look, after you have read their text (the outline has it).
-        #[arg(long, conflicts_with_all = ["outline", "checks", "json"])]
+        #[arg(long, conflicts_with_all = ["outline", "json"])]
         rule_titles: bool,
         #[arg(long)]
         json: bool,
@@ -148,12 +189,10 @@ enum Cmd {
         id: String,
         #[arg(long)]
         title: String,
-        #[arg(long, allow_hyphen_values = true)]
-        description: Option<String>,
-        #[arg(long, allow_hyphen_values = true)]
-        expectation: Option<String>,
-        #[arg(long, allow_hyphen_values = true)]
-        statement: Option<String>,
+        /// What the node says: the expectation of a behavior, the description of a feature or layer, the statement of
+        /// any other node. `-` reads it from stdin.
+        #[arg(long, visible_aliases = TEXT_NAMES, allow_hyphen_values = true)]
+        text: Option<String>,
         /// For a decision: architecture, stack, pattern or interface.
         #[arg(long)]
         category: Option<String>,
@@ -161,9 +200,9 @@ enum Cmd {
         #[arg(long)]
         severity: Option<String>,
         /// What to run to verify the node (repeatable).
-        #[arg(long)]
+        #[arg(long, value_name = "COMMAND")]
         verification: Vec<String>,
-        /// A property the verification must prove (repeatable; needs exactly one --verification).
+        /// A property that the --verification before it must prove (repeatable).
         #[arg(long = "assert", value_name = "PROPERTY", allow_hyphen_values = true)]
         asserts: Vec<String>,
         #[arg(long, allow_hyphen_values = true)]
@@ -185,10 +224,10 @@ enum Cmd {
         #[arg(long, group = "change")]
         title: Option<String>,
         /// The new expectation, statement or description, whichever the node has. `-` reads it from stdin.
-        #[arg(long, group = "change", allow_hyphen_values = true)]
+        #[arg(long, group = "change", visible_aliases = TEXT_NAMES, allow_hyphen_values = true)]
         text: Option<String>,
         /// Replace a passage that stands exactly once in the title, text, constraints, checks, asserts and rationale
-        /// (repeatable).
+        /// (repeatable). `- TEXT` is a constraint or assert that starts with TEXT.
         #[arg(long, group = "change", num_args = 2, value_names = ["OLD", "NEW"], allow_hyphen_values = true)]
         replace: Vec<String>,
         /// Add a rule for this node alone (repeatable).
@@ -207,10 +246,10 @@ enum Cmd {
             allow_hyphen_values = true
         )]
         drop_constraints: Vec<String>,
-        /// Add a check (repeatable). A command that the node already has only gets the --assert entries.
+        /// Add a check (repeatable). A command that the node already has only gets the --assert entries that are new.
         #[arg(long, value_name = "COMMAND", group = "change")]
         verification: Vec<String>,
-        /// A property that the one --verification must prove (repeatable).
+        /// A property that the --verification before it must prove, without one: the node's only check (repeatable).
         #[arg(
             long = "assert",
             value_name = "PROPERTY",
@@ -218,7 +257,7 @@ enum Cmd {
             allow_hyphen_values = true
         )]
         asserts: Vec<String>,
-        /// Drop the check whose command contains TEXT (repeatable).
+        /// Drop the check whose command is or contains TEXT (repeatable). The last one needs a --verification that replaces it.
         #[arg(long, value_name = "TEXT", group = "change")]
         drop_verification: Vec<String>,
         /// Drop the assert that contains TEXT (repeatable).
@@ -308,7 +347,7 @@ fn replaced(by: &[String]) -> String {
     }
 }
 
-fn show(g: &Graph, ids: &[String], as_json: bool) -> Result<(), String> {
+fn show(g: &Graph, ids: &[String], checks: bool, as_json: bool) -> Result<(), String> {
     let nodes = indices(g, ids)?;
     let views: Vec<_> = nodes.iter().map(|&i| query::show(g, i)).collect();
     if as_json {
@@ -323,6 +362,11 @@ fn show(g: &Graph, ids: &[String], as_json: bool) -> Result<(), String> {
             println!();
         }
         print_text("#", &query::text(g, i));
+        if checks {
+            println!("--- checks:");
+            let own = query::own_checks(g, &[i]);
+            own.iter().for_each(|c| print_check(c, false));
+        }
         for (title, list) in [("links out", &v.links_out), ("linked from", &v.links_in)] {
             println!("--- {title}:");
             for l in list {
@@ -515,21 +559,44 @@ fn outline(g: &Graph, nodes: &[usize], as_json: bool) {
     println!("This is an overview. Before you change or build a node, read it with `ursus context ID...`: its text and contracts are not above.");
 }
 
+/// The nodes are left out where they are clear.
+fn print_check(c: &query::Check, nodes: bool) {
+    println!("{}", c.run);
+    if nodes {
+        println!("  for {}", c.nodes.join(", "));
+    }
+    c.asserts.iter().for_each(|a| println!("  - {a}"));
+}
+
 fn checks(g: &Graph, ids: &[usize], as_json: bool) {
     let all = query::checks(g, ids);
     if as_json {
         return print_json(&all);
     }
-    for c in &all {
-        println!("{}\n  for {}", c.run, c.nodes.join(", "));
-        c.asserts.iter().for_each(|a| println!("  - {a}"));
+    let (own, rules): (Vec<_>, Vec<_>) = all.iter().partition(|c| c.own);
+    println!("# Checks of the nodes\n");
+    for c in &own {
+        print_check(c, true);
     }
-    if all.is_empty() {
-        println!("no checks");
+    if own.is_empty() {
+        println!("none");
+    }
+    if !rules.is_empty() {
+        println!("\n# Checks of the rules and contracts that bind them\n");
+    }
+    for c in rules {
+        println!("{}  # {}", c.run, c.nodes.join(", "));
     }
 }
 
-fn context(g: &Graph, nodes: &[usize], basis: bool, rule_titles: bool, as_json: bool) {
+fn context(
+    g: &Graph,
+    nodes: &[usize],
+    basis: bool,
+    rule_titles: bool,
+    then_checks: bool,
+    as_json: bool,
+) {
     let b = query::context(g, nodes, basis);
     if as_json {
         return print_json(&b);
@@ -632,7 +699,9 @@ fn context(g: &Graph, nodes: &[usize], basis: bool, rule_titles: bool, as_json: 
         }
     }
     line("Named or linked above but not included", titled(&b.named));
-    println!("What to run when the work is done: the same command with `--checks`");
+    if !then_checks {
+        println!("What to run when the work is done: the same command with `--checks`");
+    }
 }
 
 fn stats(g: &Graph, as_json: bool) {
@@ -775,7 +844,7 @@ fn sync(
     Ok(u8::from(bad > 0))
 }
 
-fn run(cli: Cli) -> Result<u8, String> {
+fn run(cli: Cli, args: &ArgMatches) -> Result<u8, String> {
     if let Cmd::Init {
         id,
         title,
@@ -786,10 +855,10 @@ fn run(cli: Cli) -> Result<u8, String> {
             id,
             ty: "feature".into(),
             title,
-            description: Some(description),
+            text: Some(description),
             ..Default::default()
         };
-        let root = Dir::init(&cli.graph.unwrap_or_else(|| ".".into()), spec.into_map()?)?;
+        let root = Dir::init(&cli.graph.unwrap_or_else(|| ".".into()), spec.into_map())?;
         println!("started {}", root.display());
         return Ok(0);
     }
@@ -814,7 +883,7 @@ fn run(cli: Cli) -> Result<u8, String> {
             );
             return Ok(u8::from(!r.is_ok()));
         }
-        Cmd::Show { id, json } => show(&Graph::from_dir(dir)?, &id, json)?,
+        Cmd::Show { id, json, checks } => show(&Graph::from_dir(dir)?, &id, checks, json)?,
         Cmd::Search { term } => {
             let g = Graph::from_dir(dir)?;
             let found = query::search(&g, &term);
@@ -859,17 +928,18 @@ fn run(cli: Cli) -> Result<u8, String> {
             id,
             subtree,
             basis,
-            checks: only_checks,
+            checks: with_checks,
             rule_titles,
             json,
             ..
         } => {
             let g = Graph::from_dir(dir)?;
             let nodes = query::select(&g, &indices(&g, &id)?, subtree);
-            if only_checks {
+            if rule_titles || !with_checks {
+                context(&g, &nodes, basis, rule_titles, with_checks, json);
+            }
+            if with_checks {
                 checks(&g, &nodes, json);
-            } else {
-                context(&g, &nodes, basis, rule_titles, json);
             }
         }
         Cmd::Affected { id, since, json } => match since {
@@ -880,36 +950,37 @@ fn run(cli: Cli) -> Result<u8, String> {
             ty,
             id,
             title,
-            description,
-            expectation,
-            statement,
+            text,
             category,
             severity,
-            verification,
-            asserts,
             rationale,
             constraints,
             parent,
             links,
+            ..
         } => {
+            let (verification, loose) = checks_arg(args);
+            if !loose.is_empty() {
+                return Err(
+                    "an --assert belongs to the --verification COMMAND before it; there is none"
+                        .into(),
+                );
+            }
             let spec = NodeSpec {
                 id,
                 ty,
                 title,
-                description,
-                expectation,
-                statement,
+                text: text_arg(text)?,
                 category,
                 severity,
                 verification,
-                asserts,
                 rationale,
                 constraints,
                 links,
             };
             let (id, ty) = (spec.id.clone(), spec.ty.clone());
             let mut graph = Dir::open(dir)?;
-            let made = graph.new_node(spec.into_map()?, parent.as_deref());
+            let made = graph.new_node(spec.into_map(), parent.as_deref());
             let rel = made.map_err(|e| match required_flags(&ty) {
                 Some(flags) if e.starts_with("not a valid") => {
                     format!("{e}\n  a {ty} is made with --title {flags}")
@@ -929,23 +1000,17 @@ fn run(cli: Cli) -> Result<u8, String> {
             replace,
             constraints,
             drop_constraints,
-            verification,
-            asserts,
             drop_verification,
             drop_asserts,
             category,
             severity,
             rationale,
+            ..
         } => {
-            let text = match text.as_deref() {
-                Some("-") => {
-                    Some(std::io::read_to_string(std::io::stdin()).map_err(|e| e.to_string())?)
-                }
-                _ => text,
-            };
+            let (verification, asserts) = checks_arg(args);
             let change = NodeEdit {
                 title,
-                text: text.map(|t| t.trim_end().to_owned()),
+                text: text_arg(text)?,
                 replace: replace
                     .chunks(2)
                     .map(|p| (p[0].clone(), p[1].clone()))
@@ -1038,7 +1103,10 @@ fn run(cli: Cli) -> Result<u8, String> {
 }
 
 fn main() -> ExitCode {
-    match run(Cli::parse()) {
+    let matches = Cli::command().get_matches();
+    let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
+    let (_, args) = matches.subcommand().expect("required");
+    match run(cli, args) {
         Ok(code) => ExitCode::from(code),
         Err(e) => {
             eprintln!("error: {e}");

@@ -410,8 +410,10 @@ impl Brief {
 /// One entry of [`checks`].
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 pub struct Check {
-    /// The command, or the check as compact JSON when it is more than a command.
+    /// The command, in its directory if it names one, or the check as compact JSON when it is more than that.
     pub run: String,
+    /// Whether a requested node has it, not only a rule or contract that binds them.
+    pub own: bool,
     /// Nodes whose `verification` has it.
     pub nodes: Vec<String>,
     /// What it must prove for the requested nodes.
@@ -421,48 +423,43 @@ pub struct Check {
 /// What proves the nodes `asked`: their own `verification`, then that of what binds them, each check once.
 /// Panics if an index is out of range.
 pub fn checks(g: &Graph, asked: &[usize]) -> Vec<Check> {
+    let mut out = own_checks(g, asked);
     let binding = context(g, asked, false).binding;
-    let binding = binding.iter().filter_map(|b| g.index_of(&b.id));
-    let mut out: Vec<Check> = vec![];
-    for i in asked.iter().copied().chain(binding) {
-        let entries = g.nodes[i].data.get("verification");
-        for entry in entries.and_then(Value::as_array).into_iter().flatten() {
-            let mut rest = entry.clone();
-            let mut asserts = vec![];
-            if let Some(o) = rest.as_object_mut() {
-                asserts = o
-                    .shift_remove("asserts")
-                    .and_then(|a| a.as_array().cloned())
-                    .unwrap_or_default();
-                if o.get("kind") == Some(&Value::from("command")) {
-                    o.shift_remove("kind");
-                }
-            }
-            let run = match &rest {
-                Value::String(s) => s.clone(),
-                Value::Object(o) if o.len() == 1 && o.contains_key("command") => {
-                    o["command"].as_str().unwrap_or_default().to_owned()
-                }
-                other => other.to_string(),
-            };
-            let k = out.iter().position(|c| c.run == run).unwrap_or_else(|| {
-                out.push(Check {
-                    run,
-                    nodes: vec![],
-                    asserts: vec![],
-                });
-                out.len() - 1
-            });
-            if !out[k].nodes.contains(&g.nodes[i].id) {
-                out[k].nodes.push(g.nodes[i].id.clone());
-            }
-            if asked.contains(&i) {
-                let new = asserts.iter().filter_map(Value::as_str).map(str::to_owned);
-                out[k].asserts.extend(new);
-            }
-        }
+    for i in binding.iter().filter_map(|b| g.index_of(&b.id)) {
+        add_checks(g, i, false, &mut out);
     }
     out
+}
+
+/// The `verification` of the nodes `asked` alone, each check once. Panics if an index is out of range.
+pub fn own_checks(g: &Graph, asked: &[usize]) -> Vec<Check> {
+    let mut out = vec![];
+    asked.iter().for_each(|&i| add_checks(g, i, true, &mut out));
+    out
+}
+
+fn add_checks(g: &Graph, i: usize, own: bool, out: &mut Vec<Check>) {
+    let entries = g.nodes[i].data.get("verification");
+    for entry in entries.and_then(Value::as_array).into_iter().flatten() {
+        let run = crate::edit::run_of(entry);
+        let k = out.iter().position(|c| c.run == run).unwrap_or_else(|| {
+            out.push(Check {
+                run,
+                own,
+                nodes: vec![],
+                asserts: vec![],
+            });
+            out.len() - 1
+        });
+        if !out[k].nodes.contains(&g.nodes[i].id) {
+            out[k].nodes.push(g.nodes[i].id.clone());
+        }
+        if own {
+            let asserts = entry.get("asserts").and_then(Value::as_array);
+            let new = asserts.into_iter().flatten().filter_map(Value::as_str);
+            out[k].asserts.extend(new.map(str::to_owned));
+        }
+    }
 }
 
 /// A rule in an [`Outline`].
@@ -1295,13 +1292,21 @@ mod tests {
         let run = |c: &str, a: &str| json!({"command": c, "asserts": [a]});
         let g = build(&[
             json!({"id": "B-1", "type": "behavior", "title": "One", "expectation": "one", "verification": [run("test one", "it works"), {"kind": "http", "method": "GET", "url": "/x", "expectStatus": 200}]}),
-            json!({"id": "P-1", "type": "policy", "title": "Pol", "statement": "p", "verification": [run("test one", "of others"), "test all"], "links": {"constrains": ["B-1"]}}),
+            json!({"id": "P-1", "type": "policy", "title": "Pol", "statement": "p", "verification": [run("test one", "of others"), "test all", {"kind": "command", "command": "a || b", "cwd": "back end"}], "links": {"constrains": ["B-1"]}}),
             json!({"id": "P-2", "type": "policy", "title": "Other", "statement": "p", "verification": ["never"]}),
         ]);
         let c = checks(&g, &at(&g, &["B-1"]));
         let got: Vec<_> = c.iter().map(|c| c.run.as_str()).collect();
         let http = r#"{"kind":"http","method":"GET","url":"/x","expectStatus":200}"#;
-        assert_eq!(got, ["test one", http, "test all"]);
+        assert_eq!(
+            got,
+            ["test one", http, "test all", "(cd 'back end' && a || b)"]
+        );
+        let own: Vec<_> = c.iter().map(|c| c.own).collect();
+        assert_eq!(own, [true, true, false, false]);
+        let alone = own_checks(&g, &at(&g, &["B-1"]));
+        let nodes: Vec<_> = alone.iter().flat_map(|c| &c.nodes).collect();
+        assert_eq!(nodes, ["B-1", "B-1"]);
         assert_eq!(c[0].nodes, ["B-1", "P-1"]);
         assert_eq!(c[0].asserts, ["it works"]);
     }

@@ -8,7 +8,7 @@ validates a graph, shows what an agent needs to implement a node, and edits node
 cargo install --path crates/ursus-cli      # or: cargo run -p ursus-cli -- <args>
 ursus check --strict -g path/to/graph      # schemas + integrity; exit 0 ok, 1 findings, 2 unreadable
 ursus context NAV-03 -g path/to/graph      # the node, every rule that binds it, its contracts and dependencies
-ursus new behavior B-01 --title "..." --expectation "..." --verification "just test" --parent F-01
+ursus new behavior B-01 --title "..." --text "..." --verification "just test" --parent F-01
 ursus link B-01 depends_on DEC-01
 ursus lint                                 # redundant depends_on, near-duplicates, stale pins, components
 ```

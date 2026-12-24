@@ -729,20 +729,39 @@ fn new_keeps_command_and_asserts_apart() {
         checks("A-2"),
         serde_json::json!([{"command": "run a"}, {"command": "run b"}])
     );
-    // which of the two would it belong to?
-    let (code, text) = new(
-        "A-3",
-        &[
-            "--verification",
-            "run a",
-            "--verification",
-            "run b",
-            "--assert",
-            "x",
-        ],
+    // an assert belongs to the check before it, wherever other flags stand
+    let two = [
+        "--verification",
+        "run a",
+        "--assert",
+        "x",
+        "--constraint",
+        "Stable",
+        "--assert",
+        "y",
+        "--verification",
+        "run b",
+        "--verification",
+        "run c",
+        "--assert",
+        "--z",
+    ];
+    assert_eq!(new("A-3", &two).0, Some(0));
+    assert_eq!(
+        checks("A-3"),
+        serde_json::json!([{"command": "run a", "asserts": ["x", "y"]}, {"command": "run b"}, {"command": "run c", "asserts": ["--z"]}])
     );
+    // a single check may come after its asserts, else none is before them
+    let after = ["--assert", "x", "--verification", "run a"];
+    assert_eq!(new("A-4", &after).0, Some(0));
+    assert_eq!(
+        checks("A-4"),
+        serde_json::json!([{"command": "run a", "asserts": ["x"]}])
+    );
+    let (code, text) = new("A-5", &[&after[..], &["--verification", "run b"]].concat());
     assert_eq!(code, Some(2));
-    assert!(text.contains("exactly one verification"), "{text}");
+    assert!(text.contains("--verification COMMAND before it"), "{text}");
+    assert_eq!(run(&["show", "A-5"]).0, Some(2));
     // a string is reported, not read
     let f = tmp.path().join("specgraph/nodes/behaviors/A-1.json");
     let mut n: serde_json::Value =
@@ -847,29 +866,70 @@ fn a_new_node_may_link_to_one_that_is_created_later() {
 }
 
 #[test]
-fn new_names_the_right_flags_when_one_does_not_fit_the_type() {
-    let (_tmp, run) = shop();
-    for (ty, wrong, right) in [
-        ("domain", "description", "--statement --verification"),
-        ("behavior", "statement", "--expectation --verification"),
-        ("feature", "expectation", "--description"),
-    ] {
-        let flag = format!("--{wrong}");
-        let (code, text) = run(&[
+fn new_takes_the_text_under_any_of_its_names_and_lists_the_flags_that_are_missing() {
+    let (tmp, run) = shop();
+    let names = ["text", "description", "expectation", "statement"];
+    for (k, (ty, field)) in [
+        ("domain", "statement"),
+        ("behavior", "expectation"),
+        ("feature", "description"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for name in names {
+            let (id, flag) = (format!("X{k}-{}", name.to_uppercase()), format!("--{name}"));
+            let mut a = vec![
+                "new",
+                ty,
+                &id,
+                "--title",
+                "Some title",
+                &flag,
+                "Some long text",
+            ];
+            if ty != "feature" {
+                a.extend(["--verification", "run it"]);
+            }
+            let (code, text) = run(&a);
+            assert_eq!(code, Some(0), "{text}");
+            let file = text.lines().find_map(|l| l.strip_prefix("created "));
+            let file = tmp.path().join("specgraph").join(file.unwrap());
+            let n: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(file).unwrap()).unwrap();
+            assert_eq!(n[field], "Some long text");
+        }
+    }
+    let (code, text) = run(&[
+        "new",
+        "policy",
+        "X-1",
+        "--title",
+        "Some title",
+        "--text",
+        "Some text",
+    ]);
+    assert_eq!(code, Some(2), "{text}");
+    let hint = "a policy is made with --title --text --severity --verification\n";
+    assert!(text.contains(hint), "{text}");
+    assert!(!text.contains("False schema"), "{text}");
+    // from stdin
+    ursus()
+        .args([
             "new",
-            ty,
-            "X-1",
+            "feature",
+            "X-2",
             "--title",
             "Some title",
-            &flag,
-            "Some text",
-        ]);
-        assert_eq!(code, Some(2), "{text}");
-        let field = format!("/{wrong}: a {ty} node has no such field");
-        let hint = format!("a {ty} is made with --title {right}\n");
-        assert!(text.contains(&field) && text.contains(&hint), "{text}");
-        assert!(!text.contains("False schema"), "{text}");
-    }
+            "--text",
+            "-",
+            "-g",
+        ])
+        .arg(tmp.path())
+        .write_stdin("With `ticks`.\n")
+        .assert()
+        .code(0);
+    assert!(run(&["show", "X-2"]).1.contains("\nWith `ticks`.\n"));
 }
 
 #[test]
@@ -887,6 +947,13 @@ fn show_takes_several_ids() {
             json(&["show", "SHOP-01", "--json"])
         ])
     );
+    let (_, text) = run(&["show", "SHOP-02", "SHOP-01", "--checks"]);
+    assert_eq!(
+        text.matches("--- checks:\nrun the test\n--- links").count(),
+        2,
+        "{text}"
+    );
+    assert!(!one("SHOP-01").contains("run the test"));
     let (code, text) = run(&["show", "SHOP-01", "NOPE"]);
     assert_eq!((code, text.contains("SHOP-01")), (Some(2), false), "{text}");
     assert_eq!(run(&["show"]).0, Some(2));
@@ -1115,6 +1182,15 @@ fn edit_changes_a_node_and_keeps_the_graph_valid() {
     assert!(text.contains("- Sold out goods too."), "{text}");
     let (_, text) = run(&["context", "SHOP-01", "--checks"]);
     assert!(text.contains("- sold out goods are there"), "{text}");
+    // asserts reach the only check without its command, and the text has its other names here too
+    let more = ["edit", "SHOP-01", "--assert", "in any order"];
+    assert_eq!(run(&more).1, "edited\n");
+    assert_eq!(run(&more).1, "no change\n");
+    let (_, text) = run(&["show", "SHOP-01", "--checks"]);
+    assert!(
+        text.contains("run the test\n  - sold out goods are there\n  - in any order\n---"),
+        "{text}"
+    );
     // a text may start with dashes
     let dashes = ["edit", "SHOP-01", "--constraint", "--all lists everything."];
     assert_eq!(run(&dashes).0, Some(0));
@@ -1186,7 +1262,19 @@ fn context_names_shared_rules_once_and_outlines_a_product() {
     let (_, text) = run(&["context", "SHOP-01", "--checks"]);
     assert_eq!(
         text,
-        "run the test\n  for SHOP-01\nears\n  for POL-ALL, POL-ONE\n"
+        "# Checks of the nodes\n\nrun the test\n  for SHOP-01\n\n# Checks of the rules and contracts that bind them\n\nears  # POL-ALL, POL-ONE\n"
+    );
+    // both in one call: the short context, then the checks
+    let (code, both) = run(&["context", "SHOP-01", "--rule-titles", "--checks"]);
+    assert_eq!(code, Some(0), "{both}");
+    assert!(both.ends_with(&format!("\n\n{text}")), "{both}");
+    assert!(both.contains("- POL-ALL [policy]: Quiet\n"), "{both}");
+    assert!(!both.contains("No sounds."), "{both}");
+    // a feature has no check of its own
+    let (_, text) = run(&["context", "SHOP", "--checks"]);
+    assert!(
+        text.starts_with("# Checks of the nodes\n\nnone\n"),
+        "{text}"
     );
 
     let (code, text) = run(&["context", "SHOP", "--outline"]);
