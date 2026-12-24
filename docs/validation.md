@@ -79,7 +79,7 @@ A behavior given a `severity`, a link to a missing node and a link to itself:
 ERROR [missing_target] TODO-01.links.contains -> NOPE: no such node
 ERROR [self_link] TODO-01.links.depends_on points at itself
 ERROR [depends_on_cycle] depends_on cycle: TODO-01 -> TODO-01
-ERROR [schema] nodes/behaviors/TODO-01.json: /severity: False schema does not allow "hard"
+ERROR [schema] nodes/behaviors/TODO-01.json: /severity: a behavior node has no such field
 FAIL: ...
 ```
 

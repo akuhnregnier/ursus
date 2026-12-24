@@ -158,7 +158,8 @@ impl Dir {
     }
 
     /// Create a node (validated against the node schema before anything is written) and index it; with
-    /// `parent`, also add `parent contains id`. Returns the new file's path relative to `graph.json`.
+    /// `parent`, also add `parent contains id`. A link may name a node that is still to come (see [`Dir::missing`]);
+    /// its type is then checked when that node is created. Returns the new file's path relative to `graph.json`.
     pub fn new_node(
         &mut self,
         mut node: Map<String, Value>,
@@ -194,9 +195,16 @@ impl Dir {
                 .flatten()
                 .filter_map(Value::as_str)
             {
-                self.check_link(&id, edge, to)?;
-                self.check_link_types((&id, &ty), edge, to)?;
+                self.check_edge(&id, edge, to)?;
+                if self.contains(to) {
+                    self.check_link_types((&id, &ty), edge, (to, &self.type_of(to)?))?;
+                }
             }
+        }
+        // links that were written before this node
+        for (from, edge) in self.links_into(&id)? {
+            self.check_link_types((&from, &self.type_of(&from)?), &edge, (&id, &ty))
+                .map_err(|why| format!("{from} already links to {id}: {why}"))?;
         }
         node.shift_insert(0, "$schema".into(), json!(Kind::Node.id()));
         let node = Value::Object(node);
@@ -258,8 +266,28 @@ impl Dir {
         found.map_or_else(|| format!("nodes/{}", vocab::dir_of(ty)), |d| d.0)
     }
 
-    /// Whether the node `from` may link to `to`; `from` need not exist yet.
-    fn check_link(&self, from: &str, edge: &str, to: &str) -> Result<(), String> {
+    /// Targets of the links of `id` that are not in the graph (yet), as `(edge, target)`.
+    pub fn missing(&self, id: &str) -> Result<Vec<(String, String)>, String> {
+        let node = self.read_node(id)?;
+        let mut found = Vec::new();
+        for (edge, list) in node["links"].as_object().into_iter().flatten() {
+            let targets = list.as_array().into_iter().flatten();
+            for to in targets.filter_map(Value::as_str) {
+                if !self.contains(to) {
+                    found.push((edge.clone(), to.to_owned()));
+                }
+            }
+        }
+        Ok(found)
+    }
+
+    fn type_of(&self, id: &str) -> Result<String, String> {
+        let node = self.read_node(id)?;
+        Ok(node["type"].as_str().unwrap_or_default().to_owned())
+    }
+
+    /// Whether `edge` is a known edge type and not a link of a node to itself; neither node need exist.
+    fn check_edge(&self, from: &str, edge: &str, to: &str) -> Result<(), String> {
         let names = vocab::edge_names();
         if !names.contains(&edge) {
             return Err(format!(
@@ -270,19 +298,17 @@ impl Dir {
         if from == to {
             return Err("self links are not allowed".into());
         }
-        if !self.contains(to) {
-            return Err(format!("no node {to}"));
-        }
         Ok(())
     }
 
     /// Whether the types of the two nodes allow the link, as [`crate::check`] sees it. Not asked for [`Dir::unlink`]:
     /// a wrong link can always be taken back.
-    fn check_link_types(&self, from: (&str, &str), edge: &str, to: &str) -> Result<(), String> {
-        let node = self.read_node(to)?;
-        let Some(ty) = node.get("type").and_then(Value::as_str) else {
-            return Ok(());
-        };
+    fn check_link_types(
+        &self,
+        from: (&str, &str),
+        edge: &str,
+        (to, ty): (&str, &str),
+    ) -> Result<(), String> {
         let Some((_, why)) = vocab::forbidden_link(from, edge, (to, ty)) else {
             return Ok(());
         };
@@ -301,11 +327,12 @@ impl Dir {
 
     /// Add `from -edge-> to`. Returns false when the link already existed.
     pub fn link(&mut self, from: &str, edge: &str, to: &str) -> Result<bool, String> {
-        self.check_link(from, edge, to)?;
-        let mut node = self.read_node(from)?;
-        if let Some(ty) = node.get("type").and_then(Value::as_str) {
-            self.check_link_types((from, ty), edge, to)?;
+        self.check_edge(from, edge, to)?;
+        if !self.contains(to) {
+            return Err(format!("no node {to}"));
         }
+        let mut node = self.read_node(from)?;
+        self.check_link_types((from, &self.type_of(from)?), edge, (to, &self.type_of(to)?))?;
         let obj = node.as_object_mut().ok_or("node file is not an object")?;
         let links = obj.entry("links").or_insert_with(|| json!({}));
         let list = links
@@ -324,9 +351,12 @@ impl Dir {
         Ok(true)
     }
 
-    /// Remove `from -edge-> to`. Returns false when there was no such link.
+    /// Remove `from -edge-> to`, also when `to` does not exist. Returns false when there was no such link.
     pub fn unlink(&mut self, from: &str, edge: &str, to: &str) -> Result<bool, String> {
-        self.check_link(from, edge, to)?;
+        self.check_edge(from, edge, to)?;
+        if !self.contains(to) && !self.missing(from)?.iter().any(|m| m.0 == edge && m.1 == to) {
+            return Err(format!("no node {to}"));
+        }
         let mut node = self.read_node(from)?;
         let Some(links) = node.get_mut("links").and_then(Value::as_object_mut) else {
             return Ok(false);

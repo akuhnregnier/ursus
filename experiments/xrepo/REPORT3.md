@@ -220,7 +220,7 @@ Three chains each can't tell a difference of 5 to 7 % from chance; but there is 
 
 **What this doesn't show:** the skill now prescribes this order of work, so agents following it say little about whether it helps. `r3b` held as well without it. The project is the same and the graphs are still small enough to read whole.
 
-**New findings about ursus** from the work logs:
+**New findings about ursus** from the work logs. Since then 1 to 4 are changed, not yet tried by agents; 5 and 6 are open:
 1. `ursus show A B` is refused, though `context` and `affected` take several ids (3 of 30 sessions; each tried it).
 2. `ursus new --link` refuses a node that a script creates further down, so scripts have to be sorted (2 sessions).
 3. `ursus new domain --description` answers with a schema error instead of naming the right option `--statement` (1 session).

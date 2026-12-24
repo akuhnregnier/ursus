@@ -60,12 +60,12 @@ Error codes: `duplicate_id`, `invalid_ref`, `missing_path`, `root_missing`, `mis
 ### `show`
 
 ```text
-ursus show ID [--json] [-g PATH]
+ursus show ID... [--json] [-g PATH]
 ```
 
-Prints what the node says (title, text, `constraints`), then `links out` and `linked from`, each as an edge, id and title. Dangling targets are listed. Unknown ids exit `2`.
+Prints what each node says (title, text, `constraints`), then `links out` and `linked from`, each as an edge, id and title. Dangling targets are listed. An unknown id exits `2` and prints nothing else.
 
-- `--json`: Prints `{node, links_out, links_in}` instead, the node with all its fields: also `verification`, `metadata` (rationale) and `pins`.
+- `--json`: Prints `{node, links_out, links_in}` instead, the node with all its fields: also `verification`, `metadata` (rationale) and `pins`. Several ids give a list of these.
 
 ### `search`
 
@@ -73,7 +73,7 @@ Prints what the node says (title, text, `constraints`), then `links out` and `li
 ursus search TERM... [-g PATH]
 ```
 
-Nodes that contain every `TERM`, as a case-insensitive substring of id, title, description, expectation, statement, constraints, verification or metadata (rationale, notes, owner, tags, rejected alternatives). Quote a phrase. Prints one `ID<TAB>title` line per match, with `(superseded by ID)` behind a replaced node. Without a match it says so on stderr and exits `0`.
+Nodes that contain every `TERM`, as a case-insensitive substring of id, title, description, expectation, statement, constraints, verification or metadata (rationale, notes, owner, tags, rejected alternatives). Quote a phrase. Prints one `ID<TAB>title` line per match, with `(superseded by ID)` behind a replaced node. When no node contains them all, it says so on stderr and lists those that contain some, the ones with the most terms first, each with `(only TERM, ...)` behind it. The exit code is `0` in any case.
 
 ### `context`
 
@@ -158,9 +158,9 @@ ursus new TYPE ID --title T [--description D] [--expectation E] [--statement S]
           [--rationale R] [--constraint RULE]... [--parent P] [--link EDGE:TARGET]... [-g PATH]
 ```
 
-Creates `ID.json` in the folder that already holds most nodes of this type, or in `nodes/<plural of TYPE>/` when there are none, and adds its index entry. With `--parent P` it also adds `P contains ID`; `--link EDGE:TARGET` adds a link of the new node, `--constraint` a rule for it alone. When the graph has a `root` feature that does not contain the new feature or behavior, a note says so.
+Creates `ID.json` in the folder that already holds most nodes of this type, or in `nodes/<plural of TYPE>/` when there are none, and adds its index entry. With `--parent P` it also adds `P contains ID`; `--link EDGE:TARGET` adds a link of the new node, `--constraint` a rule for it alone. TARGET may be a node that you create later: a note on stderr names it, `check` fails until it exists, and its type is checked against the link when it is created. When the graph has a `root` feature that does not contain the new feature or behavior, a note says so.
 
-The node is validated against the node schema before anything is written. An invalid node writes nothing, exits `2`, and lists the violations.
+The node is validated against the node schema before anything is written. An invalid node writes nothing, exits `2`, and lists the violations and the flags that the type needs.
 
 | type | required fields |
 |---|---|
@@ -207,7 +207,7 @@ ursus unlink FROM EDGE TO [-g PATH]
 
 Edits `FROM`'s `links.EDGE`. `EDGE` is one of `contains`, `depends_on`, `constrains`, `implements`, `derived_from`, `verified_by`, `supersedes`.
 
-- Both nodes must exist, and self links are refused. So are links between types that `check` rejects ([edge types](edge-types.md)): the message names the allowed pairs. `unlink` takes back any link.
+- Both nodes must exist, and self links are refused. So are links between types that `check` rejects ([edge types](edge-types.md)): the message names the allowed pairs. `unlink` takes back any link, also one to a node that does not exist.
 - Both commands are idempotent. Linking twice prints `already linked`; unlinking a missing link prints `no such link`.
 - `unlink` removes empty link lists and an empty `links` object.
 - The index `sha256` follows the change.

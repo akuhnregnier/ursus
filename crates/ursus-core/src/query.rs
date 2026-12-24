@@ -101,6 +101,31 @@ pub fn group_subgraph(g: &Graph, group: usize) -> Vec<usize> {
     v
 }
 
+/// A node that [`search`] found, with the terms that it contains.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Match {
+    pub node: usize,
+    pub terms: Vec<String>,
+}
+
+/// The nodes that contain every term, in graph order. When there are none: those that contain some of them, the ones
+/// with the most terms first.
+pub fn search(g: &Graph, terms: &[String]) -> Vec<Match> {
+    let mut found: Vec<Match> = (0..g.nodes.len())
+        .map(|node| {
+            let has = |t: &&String| search_text(&g.nodes[node], t);
+            let terms = terms.iter().filter(has).cloned().collect();
+            Match { node, terms }
+        })
+        .filter(|m| !m.terms.is_empty())
+        .collect();
+    if found.iter().any(|m| m.terms.len() == terms.len()) {
+        found.retain(|m| m.terms.len() == terms.len());
+    }
+    found.sort_by_key(|m| std::cmp::Reverse(m.terms.len()));
+    found
+}
+
 /// Search semantics: trimmed, case-insensitive substring over id, title,
 /// description, expectation, statement, constraints, verification (every text in it, of structured checks too) and
 /// `metadata.{rationale,notes,owner,tags,rejected_alternatives[].{title,reason}}`.

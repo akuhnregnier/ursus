@@ -431,7 +431,7 @@ fn context_says_what_the_code_may_not_have_and_prints_the_basis() {
 }
 
 #[test]
-fn search_needs_every_term_marks_replaced_nodes_and_says_when_nothing_matches() {
+fn search_prefers_nodes_with_every_term_and_marks_replaced_ones() {
     let g = golden().join("examples/04-decision-heavy");
     let run = |args: &[&str]| {
         let o = ursus().arg("search").args(args).arg("-g").arg(&g).output();
@@ -445,14 +445,21 @@ fn search_needs_every_term_marks_replaced_nodes_and_says_when_nothing_matches() 
     let (text, _) = run(&["DEC-STORE-01"]);
     assert!(text.contains("(superseded by DEC-STORE-02)"), "{text}");
     let one = run(&["dec-store"]).0.lines().count();
-    let both = run(&["dec-store", "01"]).0.lines().count();
+    let both = run(&["dec-store", "02"]).0.lines().count();
     assert!(0 < both && both < one);
-    let (text, err) = run(&["dec-store", "zzzqqq"]);
-    assert_eq!(text, "");
+    // no node has them all: those with some, the most terms first, and it says so
+    let (text, err) = run(&["dec-store", "zzzqqq", "02"]);
     assert!(
-        err.contains("no node contains dec-store and zzzqqq"),
+        err.contains("no node contains dec-store and zzzqqq and 02; these contain some:"),
         "{err}"
     );
+    let lines: Vec<&str> = text.lines().collect();
+    let both_at = |l: &&str| l.ends_with("(only dec-store, 02)");
+    assert_eq!(lines.iter().take_while(|l| both_at(l)).count(), both);
+    assert!(lines.len() > both && !lines[both..].iter().any(both_at));
+    let (text, err) = run(&["zzzqqq"]);
+    assert_eq!(text, "");
+    assert_eq!(err, "no node contains zzzqqq\n");
 }
 
 #[cfg(unix)]
@@ -787,7 +794,6 @@ fn new_takes_own_rules_and_links_and_writes_nothing_when_one_is_wrong() {
     );
     assert_eq!(run(&["check", "--strict"]).0, Some(0));
     for (link, why) in [
-        ("depends_on:NOPE", "no node NOPE"),
         ("needs:SHOP-01", "unknown edge type needs"),
         ("depends_on:A-2", "self links"),
         ("SHOP-01", "EDGE:TARGET"),
@@ -802,6 +808,88 @@ fn new_takes_own_rules_and_links_and_writes_nothing_when_one_is_wrong() {
         assert!(!file("A-2").exists());
     }
     assert_eq!(run(&["show", "A-2"]).0, Some(2));
+}
+
+#[test]
+fn a_new_node_may_link_to_one_that_is_created_later() {
+    let (_tmp, run) = shop();
+    let new = |ty: &str, id: &str, more: &[&str]| {
+        let text = if ty == "behavior" {
+            "--expectation"
+        } else {
+            "--statement"
+        };
+        let a = ["new", ty, id, "--title", "Sorting", text];
+        let b = ["Goods can be sorted.", "--verification", "run it"];
+        run(&[&a[..], &b, more].concat())
+    };
+    let waiting = ["--link", "implements:LATER", "--link", "depends_on:TYPO"];
+    let (code, text) = new("behavior", "A-1", &waiting);
+    assert_eq!(code, Some(0), "{text}");
+    assert!(
+        text.contains("A-1 implements LATER: there is no node LATER yet"),
+        "{text}"
+    );
+    assert_eq!(run(&["check"]).0, Some(1));
+    // the type is checked when the node comes: a behavior can't be implemented
+    let (code, text) = new("behavior", "LATER", &[]);
+    assert_eq!(code, Some(2), "{text}");
+    assert!(text.contains("A-1 already links to LATER"), "{text}");
+    assert_eq!(run(&["show", "LATER"]).0, Some(2));
+    let (code, text) = new("domain", "LATER", &[]);
+    assert_eq!((code, text.contains("note:")), (Some(0), false), "{text}");
+    // a link to nothing can be taken back; other links are still not made to nothing
+    assert_eq!(run(&["unlink", "A-1", "depends_on", "NOPE"]).0, Some(2));
+    assert_eq!(run(&["unlink", "A-1", "depends_on", "TYPO"]).0, Some(0));
+    assert_eq!(run(&["link", "A-1", "depends_on", "TYPO"]).0, Some(2));
+    let (code, text) = run(&["check"]);
+    assert_eq!(code, Some(0), "{text}");
+}
+
+#[test]
+fn new_names_the_right_flags_when_one_does_not_fit_the_type() {
+    let (_tmp, run) = shop();
+    for (ty, wrong, right) in [
+        ("domain", "description", "--statement --verification"),
+        ("behavior", "statement", "--expectation --verification"),
+        ("feature", "expectation", "--description"),
+    ] {
+        let flag = format!("--{wrong}");
+        let (code, text) = run(&[
+            "new",
+            ty,
+            "X-1",
+            "--title",
+            "Some title",
+            &flag,
+            "Some text",
+        ]);
+        assert_eq!(code, Some(2), "{text}");
+        let field = format!("/{wrong}: a {ty} node has no such field");
+        let hint = format!("a {ty} is made with --title {right}\n");
+        assert!(text.contains(&field) && text.contains(&hint), "{text}");
+        assert!(!text.contains("False schema"), "{text}");
+    }
+}
+
+#[test]
+fn show_takes_several_ids() {
+    let (_tmp, run) = shop();
+    let one = |id: &str| run(&["show", id]).1;
+    let both = run(&["show", "SHOP-02", "SHOP-01"]);
+    assert_eq!(both.0, Some(0));
+    assert_eq!(both.1, format!("{}\n{}", one("SHOP-02"), one("SHOP-01")));
+    let json = |a: &[&str]| -> serde_json::Value { serde_json::from_str(&run(a).1).unwrap() };
+    assert_eq!(
+        json(&["show", "SHOP-02", "SHOP-01", "--json"]),
+        serde_json::json!([
+            json(&["show", "SHOP-02", "--json"]),
+            json(&["show", "SHOP-01", "--json"])
+        ])
+    );
+    let (code, text) = run(&["show", "SHOP-01", "NOPE"]);
+    assert_eq!((code, text.contains("SHOP-01")), (Some(2), false), "{text}");
+    assert_eq!(run(&["show"]).0, Some(2));
 }
 
 /// The help is what agents read first: following it for a type gives a valid node, leaving one flag out does not.

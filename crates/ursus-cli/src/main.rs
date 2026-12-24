@@ -4,7 +4,7 @@ use clap::{Parser, Subcommand};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use ursus_core::edit::{Dir, NodeEdit, NodeSpec};
-use ursus_core::query::{self, search_text};
+use ursus_core::query;
 use ursus_core::{lint, specdir, validate, Graph, SpecDir};
 
 /// `println!` that ends the program quietly when the reader is gone (`ursus ... | head`), with the status a
@@ -47,6 +47,16 @@ Required besides --title, by type:
                    --statement --verification
   artifact         cannot be made here: it needs an `artifact` field, so write its file and index entry";
 
+/// The flags that [`NEW_HELP`] lists for a node type.
+fn required_flags(ty: &str) -> Option<&'static str> {
+    let at = NEW_HELP.lines().position(|l| {
+        let names = l.split("--").next().unwrap_or(l);
+        names.split([',', ' ']).any(|w| w == ty)
+    })?;
+    let line = NEW_HELP.lines().skip(at).find(|l| l.contains("  --"))?;
+    line.find("--").map(|i| &line[i..])
+}
+
 fn parse_link(s: &str) -> Result<(String, String), String> {
     let (edge, to) = s.split_once(':').ok_or("expected EDGE:TARGET")?;
     Ok((edge.to_owned(), to.to_owned()))
@@ -62,14 +72,15 @@ enum Cmd {
         #[arg(long)]
         strict: bool,
     },
-    /// What a node says, and its neighbours (links out and in). `--json` has all its fields.
+    /// What nodes say, and their neighbours (links out and in). `--json` has all fields.
     Show {
-        id: String,
+        #[arg(required = true)]
+        id: Vec<String>,
         #[arg(long)]
         json: bool,
     },
     /// Nodes that contain every TERM (case-insensitive substring) in id, title, text, constraints, verification
-    /// or metadata. Prints `ID<TAB>title`. Quote a phrase.
+    /// or metadata; when none has them all, those that contain some. Prints `ID<TAB>title`. Quote a phrase.
     Search {
         #[arg(required = true)]
         term: Vec<String>,
@@ -163,7 +174,7 @@ enum Cmd {
         /// Add `PARENT contains ID`.
         #[arg(long)]
         parent: Option<String>,
-        /// A link of the new node (repeatable), e.g. `--link depends_on:OTHER`.
+        /// A link of the new node (repeatable), e.g. `--link depends_on:OTHER`. OTHER may be created later.
         #[arg(long = "link", value_name = "EDGE:TARGET", value_parser = parse_link)]
         links: Vec<(String, String)>,
     },
@@ -297,12 +308,20 @@ fn replaced(by: &[String]) -> String {
     }
 }
 
-fn show(g: &Graph, id: &str, as_json: bool) -> Result<(), String> {
-    let i = node_idx(g, id)?;
-    let v = query::show(g, i);
+fn show(g: &Graph, ids: &[String], as_json: bool) -> Result<(), String> {
+    let nodes = indices(g, ids)?;
+    let views: Vec<_> = nodes.iter().map(|&i| query::show(g, i)).collect();
     if as_json {
-        print_json(&v);
-    } else {
+        match &views[..] {
+            [one] => print_json(one),
+            all => print_json(&all),
+        }
+        return Ok(());
+    }
+    for (k, ((&i, v), id)) in nodes.iter().zip(&views).zip(ids).enumerate() {
+        if k > 0 {
+            println!();
+        }
         print_text("#", &query::text(g, i));
         for (title, list) in [("links out", &v.links_out), ("linked from", &v.links_in)] {
             println!("--- {title}:");
@@ -310,7 +329,7 @@ fn show(g: &Graph, id: &str, as_json: bool) -> Result<(), String> {
                 println!("{}\t{}\t{}", l.edge, l.id, l.title);
             }
         }
-        for (src, ty, tgt) in g.dangling.iter().filter(|d| d.0 == id) {
+        for (src, ty, tgt) in g.dangling.iter().filter(|d| &d.0 == id) {
             println!("--- dangling: {src} {ty} -> {tgt}");
         }
     }
@@ -798,19 +817,23 @@ fn run(cli: Cli) -> Result<u8, String> {
         Cmd::Show { id, json } => show(&Graph::from_dir(dir)?, &id, json)?,
         Cmd::Search { term } => {
             let g = Graph::from_dir(dir)?;
-            let mut found = false;
-            for (i, n) in g.nodes.iter().enumerate() {
-                if !term.iter().all(|t| search_text(n, t)) {
-                    continue;
-                }
-                found = true;
-                match query::superseded_by(&g, i) {
-                    by if by.is_empty() => println!("{}\t{}", n.id, n.label),
-                    by => println!("{}\t{}\t(superseded by {})", n.id, n.label, by.join(", ")),
-                }
+            let found = query::search(&g, &term);
+            let some = found.first().is_some_and(|m| m.terms.len() < term.len());
+            if found.is_empty() || some {
+                let but = if some { "; these contain some:" } else { "" };
+                eprintln!("no node contains {}{but}", term.join(" and "));
             }
-            if !found {
-                eprintln!("no node contains {}", term.join(" and "));
+            for m in &found {
+                let n = &g.nodes[m.node];
+                let mut line = format!("{}\t{}", n.id, n.label);
+                match query::superseded_by(&g, m.node) {
+                    by if by.is_empty() => {}
+                    by => line += &format!("\t(superseded by {})", by.join(", ")),
+                }
+                if some {
+                    line += &format!("\t(only {})", m.terms.join(", "));
+                }
+                println!("{line}");
             }
         }
         Cmd::Sync {
@@ -884,9 +907,19 @@ fn run(cli: Cli) -> Result<u8, String> {
                 constraints,
                 links,
             };
-            let id = spec.id.clone();
-            let rel = Dir::open(dir)?.new_node(spec.into_map()?, parent.as_deref())?;
+            let (id, ty) = (spec.id.clone(), spec.ty.clone());
+            let mut graph = Dir::open(dir)?;
+            let made = graph.new_node(spec.into_map()?, parent.as_deref());
+            let rel = made.map_err(|e| match required_flags(&ty) {
+                Some(flags) if e.starts_with("not a valid") => {
+                    format!("{e}\n  a {ty} is made with --title {flags}")
+                }
+                _ => e,
+            })?;
             println!("created {rel}");
+            for (edge, to) in graph.missing(&id)? {
+                eprintln!("note: {id} {edge} {to}: there is no node {to} yet. Create it, or `ursus unlink {id} {edge} {to}`; until then `ursus check` fails");
+            }
             print_outside_root(dir, Some(&id))?;
         }
         Cmd::Edit {

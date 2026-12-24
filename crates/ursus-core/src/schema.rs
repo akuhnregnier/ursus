@@ -1,6 +1,7 @@
 //! ursus' own JSON Schemas for the four specgraph documents (`schemas/*.schema.json`, `$id`s under
 //! `https://ursus.invalid/`, which never resolves: nothing is fetched). Behaviour is pinned by the golden
 //! verdicts in `tests/golden/schema.json`.
+use jsonschema::error::ValidationErrorKind;
 use jsonschema::Validator;
 use serde_json::Value;
 use std::sync::OnceLock;
@@ -72,7 +73,13 @@ fn validator(kind: Kind) -> &'static Validator {
 pub fn validate(kind: Kind, doc: &Value) -> Result<(), Vec<String>> {
     let errs: Vec<String> = validator(kind)
         .iter_errors(doc)
-        .map(|e| format!("{}: {e}", e.instance_path()))
+        .map(|e| match (e.kind(), doc["type"].as_str()) {
+            // a field that only other node types have; the crate's text is "False schema does not allow ..."
+            (ValidationErrorKind::FalseSchema, Some(ty)) => {
+                format!("{}: a {ty} node has no such field", e.instance_path())
+            }
+            _ => format!("{}: {e}", e.instance_path()),
+        })
         .collect();
     if errs.is_empty() {
         Ok(())
