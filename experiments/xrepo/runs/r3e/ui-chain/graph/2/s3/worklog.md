@@ -1,0 +1,5 @@
+- ursus new refused domain and api_contract without --verification; the ursus-author skill says "every type" has --text but only lists features/layers as having no verification, so it is documented, but I missed it and the batch carried on with dangling links (set -e did not stop it in this shell). Wanted: nothing; re-ran with --verification. minor
+- yarn playwright test fails on this workstation: the repo pins a Playwright version whose headless shell is not in /opt/pw-browsers. Used a temporary config with executablePath=/opt/pw-browsers/chromium (removed afterwards); smoke and profile e2e passed. minor
+- Guess: the request lists activity types "so far" but asks for completeness; pin/unpin are not in the list. Added discussion_pinned/unpinned. major
+- Guess: drafts vs "whatever anybody does shows up": nothing done to a draft is recorded, publishing counts as created. minor
+- Guess: "muted in all answers" read as every answer carrying a discussion, not only the mute endpoints. minor

@@ -8,7 +8,7 @@ Design, rules and changes on the way: [ROUND3.md](ROUND3.md).
 
 **In this test ordinary notes did better than the graph, for less money.**
 
-*Later: after changes to ursus the graph chains lost nothing either, but still cost more than notes. See [The graph chains again](#the-graph-chains-again) with `context` changed, [A third time](#a-third-time-is-context-used-now) and, with `ursus edit`, [A fourth time](#a-fourth-time-ursus-edit-and-less-read-twice).*
+*Later: after changes to ursus the graph chains lost nothing either, but still cost more than notes. See [The graph chains again](#the-graph-chains-again) with `context` changed, [A third time](#a-third-time-is-context-used-now), with `ursus edit` [A fourth time](#a-fourth-time-ursus-edit-and-less-read-twice) and, with six obstacles removed, [A fifth time](#a-fifth-time-are-fewer-calls-refused).*
 
 | | none | notes | graph |
 |---|---|---|---|
@@ -282,6 +282,48 @@ Found besides these:
 - The machine restarted after 6 sessions. Three sessions in step 3 were cut off and started again from the state after step 2; what they had cost is not in the figures.
 - The missing standard input above. It cost two sessions a detour and is the only known difference between the recorded and the real `ursus`.
 - The blinding check found nothing. All changes were tried at once, so effects on cost and node length can't be assigned to one of them.
+
+## A fifth time: are fewer calls refused?
+
+Six more graph chains (`runs/r3e`), same requests, prompts, starting graphs and hidden tests. Changed in ursus since the fourth run: only the obstacles listed just above. Criteria written down before
+(end of [ROUND3.md](ROUND3.md)).
+
+| Question | Limit set before | Result | |
+|---|---|---|---|
+| Chains that lose an earlier agreement | at most 1 of 6 | **0 of 6** with the four corrected tests, all decided before this run; 2 of 6 with the frozen ones | holds |
+| Refused calls besides `check` | 20 or fewer works, more than 35 doesn't | **10** of 1027 calls, in 5 sessions (before: 52) | works |
+| One of the six old causes back in 3 or more sessions | none | none came back | works |
+| Sessions that cut the output of `context --checks` or `show --checks` | 10 or fewer works, 16 or more doesn't | **19 of 30** (before: 22) | **doesn't work** |
+| `context` before the first code change | at least 24 of 30 | 30 | holds |
+| Nodes written before the code | at least 20 of 30 | 27 (before: 26) | holds |
+| Sessions changing existing nodes that use `ursus edit` | at least two thirds | 29 of 29 | holds |
+
+**1. The refusals are gone, for these requests.** The ten that are left: 3 `new` of a domain or contract without `--verification` (1 session), 2 `new decision` with a category that doesn't exist (1), 2 links that the vocabulary
+doesn't allow (2), a constraint on a feature (1), one call on nodes that a refused `new` hadn't made (1) and one passage that wasn't in the node (1). The requests are those that brought up the obstacles, so this says little about other projects.
+
+**2. The checks are still cut.** Fewer sessions cut `context --checks` (12, before 22), but the new `show --checks` is cut as well; per call it is 25 of 90 instead of 30 of 54. Read by hand, the cuts have two kinds:
+11 pick lines with `grep` or `sed`, 14 use `head` or `tail`. Many of both want only the commands or only the checks: `show --checks` prints the node's text before them and its links after them. A few cut nothing
+(`head -150` on about 3 kB). `context --checks` was up to 11 kB long, the longest two together with `--rule-titles`.
+
+**3. New nodes were looked at less often before coding:** `context` on them in 9 of 30 sessions (before 16, 8 in the third run). Nothing was changed for it, so this number varies a lot by itself.
+
+**4. The rest is as before.** Cost 4.74 USD per API chain and 6.06 per UI chain (before 4.90 and 5.97), 32.40 in total. Text of `context` shown before: 18 % (17 %), also without a change for it. Nodes 1 % shorter.
+Raw node JSON per session 0 kB, output of ursus 39 kB (medians). "Send report" asks for confirmation in 2 of 3 UI chains (before 1).
+
+### What stands in the way now
+
+Confirmed by hand:
+- **A mistake of our own fix:** `edit ID --assert A --verification CMD --assert B` puts `A` on the new check, without a word. The help says that an assert without a check before it belongs to the node's only check. One session was caught by it,
+  noticed and repaired it. (`checks_arg` in `ursus-cli/src/main.rs` treats `edit` like `new`.)
+- **`not one of "architecture", "stack" or 2 other candidates`**: the message for a wrong value hides the values that would be right.
+- **`edit --text` leaves the constraints alone**, as documented, but `show` prints both as one block, so one session left an old rule standing that contradicted the new text, until it saw it in `context`.
+- `edit --replace` also changes commands and descriptions of checks, but three sessions didn't know: one retyped five asserts to change a command, two edited the JSON file.
+
+Known and still open: `check --strict` accepts a command that can't run (1 session wrote two such) or whose filter matches nothing in one of its files (1); rules followed too eagerly.
+
+### Mishaps
+
+None: no session was cut off, and the blinding check found nothing. The frozen tests that fail (chains 1 and 3 of the UI) are the ones known to judge wrongly.
 
 ## Limits and mishaps
 

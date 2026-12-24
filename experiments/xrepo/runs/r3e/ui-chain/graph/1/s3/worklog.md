@@ -1,0 +1,5 @@
+# Work log
+
+- **Mock DB leaks between tests (minor).** Wrote assertions on whole tables (`db.mute.getAll()`); `resetDb` only clears localStorage, so rows from earlier tests in the same file were still there. Wanted a clean DB per test. Scoped the assertions to the ids of each test.
+- **The real app router does not render under vitest (minor).** Tried to test the nav item through `<AppRouter/>`; `useLocation() may be used only in the context of a <Router>` (apparently `react-router/dom` loads a second copy of react-router). Wanted to click through the real routes. Tested the nav with `DashboardLayout` in the memory router, and the registration by reading `createAppRouter(...).routes`.
+- **`yarn playwright test` does not find a browser (minor).** The repo's Playwright (1.59.1) expects headless shell build 1217; preinstalled is 1243. Wanted to run the e2e suite as is. Ran it once with a temporary config that sets `launchOptions.executablePath` to `/opt/pw-browsers/chromium`, then removed the config.

@@ -1,0 +1,5 @@
+# Work log
+
+- (major) POL-BACKEND said "Existing tests keep passing unchanged". The new name rule changes what some assert (sharer address in the share mail, superuser reading another user's email), and recording history needs `set_item_share` to be told who acts (one existing concurrency test calls it). I did not want an optional actor, which would let a caller record the wrong person. Changed those assertions/calls and reworded the sentence; listed as an open decision.
+- (major, guessed) "Never show an address, one exception" meets the admin user endpoints, which the frontend admin pages use (frontend is out of scope). Followed the request: superusers get `email: null` for others. The admin table will show no address and the Edit User form will ask for one.
+- (minor) `ursus edit MAIL-01 --text` replaced only the expectation; the old bullet text was stored as constraints and stayed, contradicting the new one. `ursus show` had printed them as one block, so I only noticed in `ursus context` afterwards. Dropped them with `--drop-constraint`.

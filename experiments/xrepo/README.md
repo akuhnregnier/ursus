@@ -63,7 +63,7 @@ all chains are in `probes/r3/`:
 
     XWORK=<scratch dir> python3 run3.py r3 work,check,record,judge api-chain/graph/1 ...
 
-`runs/r3b/` is a second run of the six graph chains after ursus was changed (end of ROUND3.md and "The graph chains again" in REPORT3.md). `runs/r3c/` is a third one, on how agents use `ursus context` ("A third time" in REPORT3.md). `runs/r3d/` is a fourth one, on `ursus edit` and on text read twice ("A fourth time"; its scripts are in `probes/r3d/`).
+`runs/r3b/` is a second run of the six graph chains after ursus was changed (end of ROUND3.md and "The graph chains again" in REPORT3.md). `runs/r3c/` is a third one, on how agents use `ursus context` ("A third time" in REPORT3.md). `runs/r3d/` is a fourth one, on `ursus edit` and on text read twice ("A fourth time"; its scripts are in `probes/r3d/`). `runs/r3e/` is a fifth one, after six obstacles in `new`, `edit` and `--checks` were removed ("A fifth time"; `probes/r3e/`).
 
 ## What is recorded (`runs/rN/<case>/`)
 
