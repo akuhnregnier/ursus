@@ -155,3 +155,21 @@ Written on 2026-12-24 before any session of this run.
 - **Also, without a limit:** the share of `context` text shown before (17 %; nothing was changed for it, so this shows how much it varies by itself), length of the nodes, cost (4.90 USD API, 5.97 UI; less than 15 %
   difference with three chains says nothing), work logs.
 - **Known weakness:** the requests are the same for the fifth time, and the obstacles removed are those that these very requests brought up. Fewer refusals here say little about other projects.
+
+## Sixth run of the graph chains (`r3f`)
+
+Written on 2026-12-25 before any session of this run.
+
+- Six chains as in `r3e`: same requests, prompts, starting graphs, hidden tests and model. Only ursus differs, by one commit: the four findings of "What stands in the way now" (fifth run, REPORT3.md), and
+  a new look at new nodes. In `r3e` 28 of 30 sessions ended the script that writes their nodes with `ursus affected --since HEAD`, and few ran `context` there; those who did mostly cut it, two with `head -0`: it
+  repeated what they had just written. Now `ursus context --since HEAD --titles` lists by title which rules bind the new nodes and which don't (median 2.5 kB instead of 12.5), `affected --since` names that command, and
+  the skills ask for it right after the nodes are written.
+- **Question 1, does it still hold?** As in `r3e`: at most 1 of 6 chains loses an earlier agreement with the four corrected tests; frozen results reported too; a test found wrong only afterwards counts as failed.
+- **Question 2, do agents look at their new nodes?** Counted by `probes/r3e/new_nodes.py`: `context` on a node made in this session, or with `--since`, in an earlier tool call than the first code and not cut. Before:
+  3 of 30 (`r3e`; 8 with the cut ones), 8 in `r3d` (15), 3 in `r3c` (4). It works with 24 or more; it doesn't with fewer than 15. Sessions that write code first count as not looked. Unclear cases are read by hand.
+- **Question 3, is the look of any use?** No limit, since nobody knows how often a link is missing: in how many sessions does the agent change the graph between the look and the first code (`r3e`: 2), and what.
+- **Question 4, are the checks read whole?** Sessions that cut `context --checks` or `show --checks` (`probes/r3e/cut_checks.py`): 10 or fewer works, 16 or more doesn't (`r3e`: 19, `r3d`: 22).
+- **Must not get worse:** refused calls besides `check` at most 20 (10); `context` before the first code change in at least 24 of 30 sessions (30); nodes first in at least 20 (27); `ursus edit` in at least two thirds of the
+  sessions that change existing nodes (all).
+- **Also, without a limit:** share of `context` text shown before (18 %), cost (4.74 USD API, 6.06 UI; less than 15 % difference with three chains says nothing), work logs.
+- **Known weakness:** same requests for the sixth time. The skill and a line of output now ask for the look, so question 2 measures obedience; only question 3 says something about its use.
