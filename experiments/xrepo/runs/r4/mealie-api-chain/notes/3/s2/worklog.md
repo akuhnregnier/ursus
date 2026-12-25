@@ -1,0 +1,8 @@
+- **Major.** Tried `mise run dev:generate` (run as `uv run --frozen python dev/code-generation/main.py`). The TypeScript step failed because frontend dependencies are not installed. Wanted: a working generator. Next step: tried to install them (entry below).
+- **Major.** `pnpm install --frozen-lockfile` in `frontend/` failed with ENOSPC and used all 917504 inodes of the work disk (pnpm here is 11.28.12, the project asks for 12.30.0). `ruff` then could not write its cache. Removed `frontend/node_modules` and `.pnpm-store`, which my install created.
+- **Major.** After the disk was cleaned up, the TypeScript step still failed (no `json2ts`, no frontend dependencies, about 26k free inodes). The files in `frontend/app/lib/api/types/` are **not regenerated**; I did not edit them by hand. The owner or CI must run `mise run dev:generate`.
+- Minor. `dev/code-generation/main.py` stops at the failed TypeScript step, so later generators do not run. The `routes` generator needs `PRODUCTION=false` when run alone. Ran `data-paths routes` that way. The schema step also reordered 8 unrelated `__init__.py` files; I reverted them.
+- Minor. `semgrep` is not installed, so `py:semgrep` did not run.
+- Minor. 20 tests in `ingredient_parser/test_nlp_parser.py` fail with and without my change (checked with `git stash -u`).
+- Guess. The request does not say whether the calendar feed and webhooks count as "works on a stretch of the plan". They take no dates from a request, so I left them without the limit.
+- Guess. "Handles several meals at once" includes reorder, so it now answers 200 with `mealCount` instead of 204.

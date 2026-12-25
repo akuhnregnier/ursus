@@ -1,0 +1,5 @@
+- (major) Ran the code generator (`dev/code-generation/main.py`). Its TypeScript step calls `pnpm lint`, which started installing frontend dependencies although none were installed, used up every inode of the disk ("No space left on device", for ruff too) and failed. Wanted: the step to fail at once without pnpm dependencies. I deleted the `.pnpm-store` and `frontend/node_modules` that this run had created, and ran the remaining generators one by one.
+- (minor) The type generator needs `json2ts` (mise installs 16.0.0), which the workstation lacks. I installed that version with npm into /tmp, put a no-op `pnpm` on PATH to skip the ESLint pass, and reverted a header-only change in `analytics.ts`. The types are therefore not ESLint-formatted.
+- (minor) The `types` and `data-paths` generators fail with a missing `AppSettings` field unless `PRODUCTION=False TESTING=True` is set. I set both.
+- (minor) The schema export generator reorders `__all__` in unrelated `mealie/schema/*/__init__.py` files. I reverted those.
+- (minor) `semgrep` is not installed (`uv run semgrep` finds no binary), so the authz rules of `py:semgrep` were not run.

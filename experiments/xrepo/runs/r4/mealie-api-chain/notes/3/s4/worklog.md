@@ -1,0 +1,6 @@
+# Work log
+
+- **TypeScript types not regenerated (major).** Ran `uv run python dev/code-generation/main.py` (the command behind `mise run dev:generate`). The type step failed: the frontend dependencies are not installed (`pnpm lint` exits 1, the Node converter fails). I wanted updated `frontend/app/lib/api/types/meal-plan.ts`. The rules forbid editing it by hand, so it is unchanged. It was already stale before this change (`PlanEntryCopyOut` has no `mealCount`). Someone needs to run `mise run dev:generate` with the frontend installed.
+- **Code generation filled the disk (major).** The `pnpm lint` in that same run started installing dependencies and created `.pnpm-store` and `frontend/node_modules` in the repository. That used up every inode of the filesystem; `git checkout` and writing this log then failed with "No space left on device". I removed those two folders (both created by that run, both git-ignored), which fixed it.
+- **Schema export generator reorders unrelated files (minor).** The same run rearranged `__all__` in eight `mealie/schema/*/__init__.py` files I had not touched. I reverted those and kept `meal_plan`. The other generators had to be run by name (`data-paths routes`).
+- **Ingredient parser tests fail without my change (minor).** 20 tests in `test_nlp_parser.py` fail, and do the same with all my changes stashed. Left as they are.

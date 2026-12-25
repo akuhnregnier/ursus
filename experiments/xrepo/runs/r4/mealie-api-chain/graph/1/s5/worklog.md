@@ -1,0 +1,9 @@
+# Work log
+
+1. **Code generation needs things the workstation lacks** (major). Ran `uv run --frozen python dev/code-generation/main.py`. It failed at `pnpm lint --fix`, and the earlier TypeScript step had logged module errors: `PRODUCTION` unset and `json2ts` missing. The steps after it (test data paths, routes) never ran. Wanted one command that works without `mise`, or fails clearly at the start. Did: set `PRODUCTION=false`, installed `json-schema-to-typescript@16.0.0` (the version in `mise.toml`) from npm into a temporary folder in the repository (removed afterwards), ran `nuxt prepare` so that ESLint could run, then `eslint --fix` on the types.
+2. **Generator churn** (minor). The schema export step reordered `__all__`/imports in eight `mealie/schema/*/__init__.py` files that I had not touched, and reordered declarations in `meal-plan.ts`. Wanted stable output. Restored the untouched `__init__.py` files; kept the generated `meal-plan.ts`.
+3. **Graph rule versus request: suggestions** (minor). POL-MP-SUGGESTION allows only the list and the bin to see suggestions, but the request wants a swap to move them, and MP-CLEAR already removes them. Added both to the rule's exceptions.
+4. **Request silent on suggestions when replacing** (minor, guess). "Everything on the days ... is removed" versus POL-MP-SUGGESTION. Suggestions stay, as in the copy's replace mode.
+5. **Renaming a private helper broke a test** (minor). `test_shopping_does_not_take_an_entry_another_call_took` patches `RepositoryMeals._get_entries_starting_between`, which I made public (`get_planned_between`) for the templates. Updated the test.
+6. **Own test was flaky** (minor). The household's bin is shared by all tests of a module, so a fixed title found another test's meal. Now a random title.
+7. **`alembic downgrade -1` fails** on a fresh SQLite database ("Relative revision -1 didn't produce 1 migrations") (minor). Downgraded to the named revision instead, which works.

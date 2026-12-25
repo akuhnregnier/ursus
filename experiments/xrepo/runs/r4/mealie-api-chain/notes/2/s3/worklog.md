@@ -1,0 +1,7 @@
+# Work log
+
+- **major** — Ran the code generator (`uv run --frozen python dev/code-generation/main.py`). Its TypeScript step calls `pnpm lint --fix`, which started installing frontend dependencies by itself into `.pnpm-store/` and `frontend/node_modules/` in the repo and used up all inodes of the filesystem (`ruff` and `npm` then failed with "No space left on device"). Wanted: the step to fail without installing. Did: removed those two directories (both created by that run).
+- **major** — Same run: without `mise` the environment lacks `PRODUCTION`, so importing `mealie.schema.user` failed and type generation skipped modules; the crash also stopped the later generators. Wanted: one command that works without `mise`. 
+- **major** — `json2ts` (needed for the TypeScript types) is not installed. Installed `json-schema-to-typescript` into a temporary `.codegen-tools/` in the repo, put a no-op `pnpm` stub on PATH to skip the ESLint pass, set `PRODUCTION=false`, then removed the directory. The TypeScript types are therefore not ESLint-formatted.
+- **minor** — Without the ESLint/isort steps the generator reorders unrelated `mealie/schema/*/__init__.py` files and changes a header in `analytics.ts`. Reverted those unrelated changes.
+- **minor** — `tests/integration_tests/admin_tests/test_admin_user_actions.py::test_init_superuser` failed in a combined `-n 3` run because `user_tests/test_user_crud.py` renames the default admin in the shared database; the file passes alone (14 passed). Left as is, not part of this change.

@@ -65,6 +65,8 @@ all chains are in `probes/r3/`:
 
 `runs/r3b/` is a second run of the six graph chains after ursus was changed (end of ROUND3.md and "The graph chains again" in REPORT3.md). `runs/r3c/` is a third one, on how agents use `ursus context` ("A third time" in REPORT3.md). `runs/r3d/` is a fourth one, on `ursus edit` and on text read twice ("A fourth time"; its scripts are in `probes/r3d/`). `runs/r3e/` is a fifth one, after six obstacles in `new`, `edit` and `--checks` were removed ("A fifth time"; `probes/r3e/`). `runs/r3f/` is a sixth one, on whether agents check which rules reach their new nodes ("A sixth time"; `probes/r3e/new_nodes.py`, `rule_reach.py`). `runs/r3g/` is a seventh one, a repetition with four more obstacles removed ("A seventh time").
 
+**Round four** repeats the design on a new repository (mealie, server side), with two more changes to ursus and a starting graph written with today's ursus: design in [ROUND4.md](ROUND4.md), results in [REPORT4.md](REPORT4.md), case `cases/mealie-api-chain`, records `runs/r4/`, tables `summary3.py r4`, scripts `probes/r3e/break_time.py` and `other_rules.py`.
+
 ## What is recorded (`runs/rN/<case>/`)
 
 - `author/units.json`, `briefs/`, `graph-author/`, `graph-open/`, `graph-open.diff`

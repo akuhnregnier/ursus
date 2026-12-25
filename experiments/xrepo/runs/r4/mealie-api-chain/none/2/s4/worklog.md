@@ -1,0 +1,7 @@
+# Work log: meal plan bin and clear
+
+- **Code generation env (minor).** Ran `uv run --frozen python dev/code-generation/main.py` without `mise`. It stopped with `PRODUCTION Field required`, after it had already rewritten the schema `__init__.py` files. Wanted: the run to work without the mise env. Did: restored those files and set `PRODUCTION=false` and a temporary `DATA_DIR`.
+- **Schema export order (minor).** The generator reorders `__all__` in eight `__init__.py` files that I did not touch. Wanted: a diff for `meal_plan` only. Did: restored the other files.
+- **TypeScript types (major).** `json2ts` is not installed, so the `types` generator failed for every module (it logs the errors and continues). Did: installed `json-schema-to-typescript` with npm into a temporary folder in the repo, ran the generator, and deleted the folder. The version was the latest (not checked against the 16.0.0 pin beyond `npm view`). `pnpm` also warned that its version differs from the pinned one.
+- **Tests that fail without this change (minor).** 25 tests in `test_recipe_crud.py` and `test_nlp_parser.py` fail (the NLTK data is not there, and some requests return 404). The same count fails with my changes stashed (`git stash -u`).
+- **Semgrep (minor).** `semgrep` is not installed. Did: ran the scan through `uvx semgrep` (not the pinned 1.189.0). Its `--test` output was cut off in what I read, so I only rely on the scan of `mealie`.

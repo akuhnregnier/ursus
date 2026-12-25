@@ -1,0 +1,10 @@
+# Work log
+
+- **Code generation filled the disk (major).** I ran `uv run python dev/code-generation/main.py`. Its TypeScript step calls `pnpm lint`, which installed the frontend dependencies on its own (`.pnpm-store`, `frontend/node_modules`). The repo disk ran out of inodes and `ruff` failed with "No space left on device". I wanted the generator to fail with "dependencies not installed". I removed both directories (created by this run, ignored by git).
+- **TypeScript types need tools that are not installed (major).** The generator calls `json2ts` and `pnpm lint`. I installed `json-schema-to-typescript@16.0.0` (version from `mise.toml`) into a temporary directory in the repo, ran the type generator without the lint step, and removed the directory. ESLint did not check `meal-plan.ts`. The generator reported that the `user` module failed; I did not look into it, and `user.ts` did not change.
+- **Code generation changes unrelated files (minor).** The schema export step reordered several `__init__.py` files, and `analytics.ts` got a format change (no lint step). I reverted them.
+- **Route generator needs environment variables (minor).** It failed on a missing `SECRET` until I set `PRODUCTION=False TESTING=True`.
+- **POL-CODEGEN check not run as written (minor).** `uv run python dev/code-generation/main.py && git diff --exit-code` would install the frontend dependencies again (see first entry).
+- **Request against POL-MP-OTHERS (major, guessed).** To mark a meal bought changes it, so a member without the manage permission gets 403 when the days hold another member's unbought recipe meal. The other choice was to treat the mark as no change.
+- **"Everything that works on a stretch" and the calendar feed (minor, guessed).** The feed shows 90 days back and all later days, and the caller gives no stretch. I left it as it is and wrote this into POL-MP-STRETCH.
+- **Shopping is not one transaction (minor).** The repositories commit on their own. If a later write fails after items are on the list, the meals stay bought. MP-SHOP says so.

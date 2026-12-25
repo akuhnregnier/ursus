@@ -1,0 +1,8 @@
+# Work log
+
+- **Codegen (minor).** `python dev/code-generation/main.py` failed: `json2ts` is not installed, and its final `pnpm lint --fix` cannot run (no `.nuxt/`). Wanted: a generator that runs on the workstation. Installed json-schema-to-typescript into a temporary `.tools/` (removed afterwards) and ran the `types` generator; the final lint step still failed. Also reverted generator churn in unrelated files (`schema/*/__init__.py` ordering, `analytics.ts` header).
+- **Disk (major).** Test run failed with "No space left on device": the volume of `/work/mealie` and `/work/handoff` had 0 free inodes (space was free). Removed regenerable caches (`__pycache__`, `.ruff_cache`) and ran tests with `DATA_DIR` and caches on `/tmp`, without xdist (the conftest forces worker data dirs into `tests/.temp`).
+- **ursus edit (minor).** `--drop-assert` with the assert's full text answered "no assert contains" (the text did not match exactly), but I had chained the next command, which added a second check under the same command and left the stale "with 204" assert. A shorter substring dropped it.
+- **semgrep (minor).** Not installed; ran it through `uvx` with caches on `/tmp`. One finding (`mealie-permission-flag-in-handler`, `_require_own_entry`), which the base revision has too; left as is.
+- **Frontend checks (minor).** `vitest` and ESLint cannot load without `.nuxt/`; not run.
+- **Request (guess).** "Every such call returns mealCount": I counted reorder as such a call, which changes its 204 to 200. "Everything that works on a stretch of the plan": the calendar feed has a fixed span of 90 days back and all future and takes no dates; I left it unchanged.

@@ -1,0 +1,8 @@
+# Work log
+
+- **Code generation, TypeScript types (minor).** `uv run python dev/code-generation/main.py` needs `json2ts`, which was not installed. The run wrote no types and then failed at `pnpm lint --fix`. Wanted: a working generator. Did: installed `json-schema-to-typescript` from npm into a temporary directory in the repo, ran the generator, then deleted the directory.
+- **Code generation, lint step (minor).** The generator's `pnpm lint --fix` failed because `frontend/.nuxt` did not exist. Did: ran `nuxt prepare`, then ESLint on the changed files.
+- **Code generation, settings (minor).** Some generator steps failed with `AppSettings: PRODUCTION Field required`, including `schema/user` in the types step. Did: ran the `routes` generator with `PRODUCTION=false TESTING=true`. The `user` types have no change in this task.
+- **Code generation, unrelated changes (minor).** The generator reordered `__all__` in eight `mealie/schema/*/__init__.py` files and changed `types/analytics.ts`. Did: reverted these files.
+- **Frontend type check (minor).** `nuxt typecheck` did not run because `vue-tsc` is not installed. Did: ran ESLint and Vitest only. `makePlanEntry` in the test factories also does not set the required field `position`; I did not change that.
+- **Guess: reorder (minor).** The request says every call that handles several meals returns `mealCount`, and limits work on a stretch of the plan to 31 days. `PUT /reorder` takes a list of days, not a stretch. Did: it now answers 200 with `mealCount` (was 204), and accepts at most 31 different dates. The distance between the dates has no limit, because the planner can move a meal between two days that are far apart.

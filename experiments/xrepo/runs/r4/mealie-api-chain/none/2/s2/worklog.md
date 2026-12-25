@@ -1,0 +1,4 @@
+- [minor] Ran `dev/code-generation/main.py` directly (no mise). It stopped on `PRODUCTION Field required`, because mise sets that variable. Wanted the script to work without it. Ran again with `PRODUCTION=false`.
+- [minor] The type generator needs `json2ts`, which is not installed. It listed the modules as failed but did not stop. Wanted it available like the Python tools. Installed `json-schema-to-typescript` into a temporary directory in the repo, generated, then deleted it.
+- [minor] The schema export generator reordered `__all__`/imports in 8 unrelated `mealie/schema/*/__init__.py` files. Wanted a change only for my schemas. Reverted those 8 files.
+- [minor] `semgrep` (part of `py:check`) is not installed and is not in the uv environment. Ran it through `uvx` with a temporary cache in the repo, then deleted the cache. Ran only the authz rules on `mealie/routes`.

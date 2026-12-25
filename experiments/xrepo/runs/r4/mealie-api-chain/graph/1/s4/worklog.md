@@ -1,0 +1,10 @@
+# Work log
+
+- (minor) `dev/code-generation/main.py` (all generators): `types` failed, there is no `json2ts` and `pnpm lint --fix` needs a prepared `.nuxt/`; `routes` needs `PRODUCTION=false`. The `schema` step without a later ruff run reordered unrelated `__init__.py` files. Did: reverted the unrelated files, installed json-schema-to-typescript in a throwaway directory under /tmp (outside the work directory, removed afterwards), ran `types` with a no-op `pnpm`. That output was ordered differently from the committed file, so I placed only the two new interfaces (`PlanBinOut`, `PlanClearOut`) into `meal-plan.ts` by hand. Wanted: a generator that works, or is clear about what it needs. POL-CODEGEN's check (`main.py && git diff --exit-code`) could therefore not run.
+- (minor) POL-CODEGEN says types are never edited by hand, which the above did not fully allow.
+- (minor) One full test run failed with "No space left on device" (356 lines): the work volume is at 94% of its inodes. The next runs passed without it.
+- (minor) The full suite has failures on the untouched base commit too (20 NLP parser tests, 5 in `test_recipe_crud.py`). Compared by stashing and running the base.
+- (minor) `ursus context --since HEAD --checks` lists 21 pytest commands, each migrating a fresh database: more than 10 minutes. Wanted: one merged command.
+- (minor) Guess: POL-MP-SUGGESTION ("counts for nothing") against "clearing removes suggestions too" and POL-MP-COUNT: `mealCount` of clear counts planned meals only.
+- (minor) Guess: POL-MP-SUGGESTION against "GET /bin returns the removed entries": the bin lists suggestions; the rule now names the bin as an exception.
+- (major) The commit failed with "No space left on device": the work volume had 0 free inodes (917504 total, only about 128k visible under /work/mealie; the rest I could not attribute). Removed the regenerable .ruff_cache, .mypy_cache and .pytest_cache, then committed. Right after the commit 58667 inodes were free again, so something temporary had taken them. Wanted: a volume with headroom.
