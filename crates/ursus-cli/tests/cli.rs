@@ -248,6 +248,15 @@ fn affected_since_lists_what_the_edits_reach_and_nobody_edited() {
     (10..20).for_each(|i| good(&format!("SHOP-{i}")));
     git(&["add", "-A"]);
     git(&["commit", "-qm", "rule"]);
+    // a new rule for so many nodes: what it may contradict is named, not the nodes
+    let mut wide = vec!["new", "policy", "POL-2", "--title", "Quick"];
+    wide.extend(["--severity", "hard", "--text", "Be quick."]);
+    wide.extend(["--verification", "time it", "--link", "constrains:SHOP"]);
+    ok(&wide);
+    let (_, text) = since("HEAD");
+    assert!(text.contains("POL-2\tQuick\tbinds 13 nodes\n"), "{text}");
+    assert!(text.contains("\nPOL-1\tFair\n"), "{text}");
+    ok(&["remove", "POL-2", "--unlink"]);
     // the same rule on one more node: only that node
     ok(&["link", "POL-1", "constrains", "LONE"]);
     let (_, text) = since("HEAD");
@@ -412,6 +421,30 @@ fn init_starts_a_strictly_valid_graph_found_from_subdirectories() {
     let inner = sub.join("vendored");
     std::fs::create_dir_all(inner.join(".git")).unwrap();
     assert_eq!(run(&inner, &["check"]).0, Some(2));
+}
+
+#[test]
+fn a_rule_linked_to_every_feature_is_suggested_for_the_product() {
+    let (_tmp, run) = shop();
+    let ok = |args: &[&str]| assert_eq!(run(args).0, Some(0), "{args:?}");
+    assert_eq!(run(&["root", "SHOP"]).0, Some(0));
+    for id in ["F1", "F2", "F3"] {
+        let new = ["new", "feature", id, "--title", "Part", "--text", "A part."];
+        ok(&[&new[..], &["--parent", "SHOP"]].concat());
+    }
+    let rule = ["new", "policy", "POL-9", "--title", "Fair", "--severity"];
+    let more = ["hard", "--text", "Be fair.", "--verification", "ask"];
+    let to = ["--link", "constrains:F1", "--link", "constrains:F2"];
+    ok(&[&rule[..], &more, &to].concat());
+    let said = "one by one. Does it hold for the whole product? Then link it once: `ursus link POL-9 constrains SHOP`\n";
+    // where it binds, and where it is missing
+    for id in ["F1", "F3"] {
+        let (_, text) = run(&["context", "--titles", id]);
+        assert!(text.contains(said), "{text}");
+    }
+    ok(&["link", "POL-9", "constrains", "SHOP"]);
+    let (_, text) = run(&["context", "--titles", "F3"]);
+    assert!(!text.contains("one by one"), "{text}");
 }
 
 #[test]
@@ -1242,6 +1275,16 @@ fn root_names_the_product_of_a_graph_that_has_none() {
         "{text}"
     );
     assert_eq!(read()["root"], "SHOP");
+    assert!(!text.contains("single features"), "{text}");
+    // a rule on a part of the product: is it one for all of it?
+    let rule = ["new", "policy", "POL-9", "--title", "Fair", "--severity"];
+    let more = ["hard", "--text", "Be fair.", "--verification", "ask"];
+    let to = ["--link", "constrains:OUT"];
+    assert_eq!(run(&[&rule[..], &more, &to].concat()).0, Some(0));
+    let (_, text) = run(&["root", "SHOP"]);
+    assert!(text.contains("- POL-9 [policy]: Fair (on OUT)\n"), "{text}");
+    assert!(text.contains("note: these rules bind single features."));
+    assert_eq!(run(&["remove", "POL-9", "--unlink"]).0, Some(0));
     assert_eq!(run(&["fmt", "--check"]).0, Some(0));
     assert_eq!(run(&["check", "--strict"]).0, Some(0));
     assert!(run(&["lint"]).1.contains("root: SHOP\n"));

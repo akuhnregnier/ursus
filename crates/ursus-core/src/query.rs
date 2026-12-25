@@ -470,6 +470,57 @@ fn add_checks(g: &Graph, i: usize, own: bool, out: &mut Vec<Check>) {
     }
 }
 
+/// A rule that is linked to single features and not to the product.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct FeatureRule {
+    pub id: String,
+    #[serde(rename = "type")]
+    pub ty: String,
+    pub title: String,
+    /// The features that it `constrains` itself.
+    pub features: Vec<String>,
+    /// How many features the graph has besides the product.
+    pub of: usize,
+}
+
+impl FeatureRule {
+    /// Linked one by one to several features and at least half of all: it may be a rule for the product, which the
+    /// next feature will miss.
+    pub fn piecemeal(&self) -> bool {
+        self.features.len() > 1 && 2 * self.features.len() >= self.of
+    }
+}
+
+/// The rules that `constrains` single features but not the feature `root`. Replaced ones are left out.
+pub fn feature_rules(g: &Graph, root: &str) -> Vec<FeatureRule> {
+    let is_part = |i: usize| g.nodes[i].ty == "feature" && g.nodes[i].id != root;
+    let of = (0..g.nodes.len()).filter(|&i| is_part(i)).count();
+    let mut out = vec![];
+    for (i, n) in g.nodes.iter().enumerate() {
+        let to = g
+            .edges
+            .iter()
+            .filter(|e| e.from == i && e.ty == "constrains");
+        let to: Vec<usize> = to.map(|e| e.to).collect();
+        let features: Vec<String> = to
+            .iter()
+            .filter(|&&t| is_part(t))
+            .map(|&t| g.nodes[t].id.clone())
+            .collect();
+        let everywhere = to.iter().any(|&t| g.nodes[t].id == root);
+        if !features.is_empty() && !everywhere && superseded_by(g, i).is_empty() {
+            out.push(FeatureRule {
+                id: n.id.clone(),
+                ty: n.ty.clone(),
+                title: n.label.clone(),
+                features,
+                of,
+            });
+        }
+    }
+    out
+}
+
 /// A rule in an [`Outline`].
 #[derive(Clone, Debug, Serialize)]
 pub struct OutlineRule {
@@ -565,6 +616,8 @@ pub struct Reach {
     pub rules: Vec<ReachRule>,
     /// Rules that bind other nodes of the graph but none of `nodes`, and are neither one of them nor replaced.
     pub elsewhere: Vec<Text>,
+    /// Those of both lists that are [`FeatureRule::piecemeal`].
+    pub piecemeal: Vec<FeatureRule>,
 }
 
 /// A rule with the nodes it binds, and those it does not. Rules that it does not bind are not mentioned: that is usual.
@@ -575,8 +628,8 @@ pub struct ReachRule {
     pub misses: Vec<String>,
 }
 
-/// Panics if an index is out of range.
-pub fn reach(g: &Graph, asked: &[usize]) -> Reach {
+/// `root`: the graph's product feature, if it has one. Panics if an index is out of range.
+pub fn reach(g: &Graph, asked: &[usize], root: Option<&str>) -> Reach {
     let nodes: Vec<String> = asked.iter().map(|&i| g.nodes[i].id.clone()).collect();
     let rules = rules_over(g, asked.iter().copied());
     let all = rules_over(g, 0..g.nodes.len());
@@ -597,8 +650,15 @@ pub fn reach(g: &Graph, asked: &[usize]) -> Reach {
             && t.superseded_by.is_empty()
             && !rules.iter().any(|r| r.rule.id == t.id)
     });
+    let elsewhere: Vec<Text> = elsewhere.cloned().collect();
+    let mut piecemeal = root.map_or(vec![], |r| feature_rules(g, r));
+    piecemeal.retain(|p| {
+        let listed = rules.iter().map(|r| &r.rule).chain(&elsewhere);
+        p.piecemeal() && listed.into_iter().any(|t| t.id == p.id)
+    });
     Reach {
-        elsewhere: elsewhere.cloned().collect(),
+        elsewhere,
+        piecemeal,
         rules: rules.into_iter().map(with_misses).collect(),
         nodes,
     }
@@ -963,6 +1023,16 @@ pub struct RuleChange {
     pub binds: Vec<String>,
     /// Nodes it bound before and does not bind any more.
     pub released: Vec<String>,
+    /// If `changed`: the rules that say the same as before and bind a node that this one binds now. Two rules on one
+    /// node can contradict each other.
+    pub meets: Vec<MetRule>,
+}
+
+/// A rule by its title.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct MetRule {
+    pub id: String,
+    pub title: String,
 }
 
 /// Compare the graph `old` with `new` and list the nodes the edits reach that were not edited themselves.
@@ -1035,6 +1105,23 @@ pub fn since(old: &Graph, new: &Graph) -> Since {
         m
     };
     let (was, now) = (bound(old), bound(new));
+    let binding_now = binding(new);
+    let meets = |id: &str| -> Vec<MetRule> {
+        let Some(rule) = new.index_of(id) else {
+            return vec![];
+        };
+        let shared = binding_now.iter().filter(|by| by.contains(&rule));
+        let met: BTreeSet<usize> = shared.flatten().copied().collect();
+        met.into_iter()
+            .map(|r| &new.nodes[r])
+            .filter(|n| !out.changed.contains(&n.id))
+            .map(|n| MetRule {
+                id: n.id.clone(),
+                title: n.label.clone(),
+            })
+            .collect()
+    };
+    let mut rules = vec![];
     let gone = old.nodes.iter().filter(|n| new.index_of(&n.id).is_none());
     for n in new.nodes.iter().chain(gone) {
         let changed = out.changed.contains(&n.id) || out.removed.contains(&n.id);
@@ -1046,15 +1133,17 @@ pub fn since(old: &Graph, new: &Graph) -> Since {
             binds.retain(|x| !before.contains(x));
         }
         if !(binds.is_empty() && released.is_empty()) {
-            out.rules.push(RuleChange {
+            rules.push(RuleChange {
                 id: n.id.clone(),
                 title: n.label.clone(),
                 changed,
                 binds,
                 released,
+                meets: if changed { meets(&n.id) } else { vec![] },
             });
         }
     }
+    out.rules = rules;
     out
 }
 
@@ -1407,7 +1496,7 @@ mod tests {
     fn reach_tells_the_rules_that_bind_from_those_that_do_not() {
         let g = product();
         let of = |ids: &[&str]| {
-            let r = reach(&g, &at(&g, ids));
+            let r = reach(&g, &at(&g, ids), None);
             let binds = |r: &ReachRule| {
                 format!(
                     "{}: {} - {}",
@@ -1438,11 +1527,95 @@ mod tests {
         let mut nodes: Vec<Value> = g.nodes.iter().map(|n| n.data.clone()).collect();
         nodes.push(json!({"id": "P-3", "type": "policy", "title": "New", "statement": "s", "severity": "hard", "verification": ["run"], "links": {"constrains": ["B-2"], "supersedes": ["P-2"]}}));
         let g = build(&nodes);
-        let left = reach(&g, &at(&g, &["F2"])).elsewhere;
+        let left = reach(&g, &at(&g, &["F2"]), None).elsewhere;
         assert_eq!(
             left.iter().map(|t| &t.id).collect::<Vec<_>>(),
             ["P-L", "P-3"]
         );
+    }
+
+    #[test]
+    fn a_rule_linked_to_feature_after_feature_is_told_from_one_for_the_product() {
+        let n = |id: &str, ty: &str, links: Value| json!({"id": id, "type": ty, "title": id, "statement": "s", "links": links});
+        let g = build(&[
+            n(
+                "APP",
+                "feature",
+                json!({"contains": ["F1", "F2", "F3", "F4"]}),
+            ),
+            n("F1", "feature", json!({"contains": ["B"]})),
+            n("F2", "feature", json!({})),
+            n("F3", "feature", json!({})),
+            n("F4", "feature", json!({})),
+            n("B", "behavior", json!({})),
+            n("P-TWO", "policy", json!({"constrains": ["F1", "F2", "B"]})),
+            n("P-ONE", "policy", json!({"constrains": ["F3"]})),
+            n(
+                "P-ALL",
+                "policy",
+                json!({"constrains": ["APP", "F1", "F2"], "supersedes": ["P-OLD"]}),
+            ),
+            n("P-OLD", "policy", json!({"constrains": ["F1", "F2"]})),
+            n("P-B", "policy", json!({"constrains": ["B"]})),
+        ]);
+        let found = feature_rules(&g, "APP");
+        let seen: Vec<_> = found
+            .iter()
+            .map(|r| (&r.id[..], r.features.join(" "), r.of, r.piecemeal()))
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                ("P-TWO", "F1 F2".to_string(), 4, true),
+                ("P-ONE", "F3".to_string(), 4, false)
+            ]
+        );
+        let fewer = FeatureRule {
+            of: 5,
+            ..found[0].clone()
+        };
+        assert!(!fewer.piecemeal(), "two of five is no pattern");
+        // said of the rules that the look lists, whether they bind the node or not
+        let said = |id: &str, root: Option<&str>| -> Vec<String> {
+            let r = reach(&g, &at(&g, &[id]), root).piecemeal;
+            r.into_iter().map(|p| p.id).collect()
+        };
+        assert_eq!(said("F1", Some("APP")), ["P-TWO"]);
+        assert_eq!(said("F4", Some("APP")), ["P-TWO"]);
+        assert!(said("P-TWO", Some("APP")).is_empty());
+        assert!(said("F4", None).is_empty());
+    }
+
+    #[test]
+    fn since_names_the_rules_that_a_changed_rule_meets() {
+        let mut nodes: Vec<Value> = product().nodes.iter().map(|n| n.data.clone()).collect();
+        // binds nothing that P-2 binds
+        nodes.push(json!({"id": "P-B3", "type": "policy", "title": "Apart", "statement": "s", "links": {"constrains": ["B-3"]}}));
+        let old = build(&nodes);
+        let meets = |nodes: &[Value]| -> Vec<(String, Vec<String>)> {
+            let r = since(&old, &build(nodes)).rules.into_iter();
+            r.map(|r| (r.id, r.meets.into_iter().map(|m| m.id).collect()))
+                .collect()
+        };
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let set = |nodes: &mut Vec<Value>, id: &str| {
+            nodes.iter_mut().find(|n| n["id"] == id).unwrap()["statement"] = json!("new");
+        };
+        // P-1 binds the product, so it meets every rule in it; P-2 meets the one it shares nodes with
+        set(&mut nodes, "P-2");
+        assert_eq!(meets(&nodes), [("P-2".into(), s(&["P-1", "P-L"]))]);
+        set(&mut nodes, "P-1");
+        assert_eq!(
+            meets(&nodes),
+            [
+                ("P-1".into(), s(&["P-L", "P-B3"])),
+                ("P-2".into(), s(&["P-L"]))
+            ],
+            "two changed rules were just written by the same hand"
+        );
+        // a removed rule meets nothing
+        nodes.retain(|n| n["id"] != "P-1");
+        assert_eq!(meets(&nodes)[1], ("P-1".into(), vec![]));
     }
 
     #[test]

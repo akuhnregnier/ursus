@@ -75,7 +75,7 @@ A rule that holds everywhere constrains the feature that stands for the product,
 POL-A11Y --constrains--> APP --contains--> CHECKOUT, CATALOG, ... --contains--> their behaviors
 ```
 
-One link is enough, and a feature added later is bound as soon as `APP` contains it. Linking the rule to each feature instead works only until somebody forgets one, and nothing would report that.
+One link is enough, and a feature added later is bound as soon as `APP` contains it. Linking the rule to each feature instead works only until somebody forgets one. `ursus context --titles` points out a rule that is linked to at least half of the features like that; `ursus root` lists the rules on single features when a graph gets its root.
 
 `ursus init` makes the first feature the graph's `root`. In a graph without one, `ursus root APP` sets it. With a root, `ursus new` and [`ursus lint`](cli.md#lint) (`outside_root`) name the features and behaviors that it does not contain.
 

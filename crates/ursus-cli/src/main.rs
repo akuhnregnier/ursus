@@ -501,6 +501,9 @@ fn graph_at(dir: &Path, rev: &str) -> Result<Graph, String> {
     Graph::from_bundle(&serde_json::json!({"graph": index, "nodes": nodes}))
 }
 
+/// Up to so many nodes of a rule are named by `affected --since`, more are counted.
+const NAMED: usize = 10;
+
 fn affected_since(dir: &Path, rev: &str, as_json: bool) -> Result<(), String> {
     let s = query::since(&graph_at(dir, rev)?, &Graph::from_dir(dir)?);
     if as_json {
@@ -525,10 +528,22 @@ fn affected_since(dir: &Path, rev: &str, as_json: bool) -> Result<(), String> {
             println!("{}\t{}\tvia {}", v.id, v.title, v.nodes.join(", "));
         }
     }
-    // a rule of the whole product binds nearly every node: naming them all would bury the rest
+    // a rule of the whole product binds nearly every node: naming them all would bury the rest. What it may
+    // contradict is rather another rule
+    let of = s.rules.iter().filter(|r| r.changed);
+    let wide: Vec<_> = of.filter(|r| r.binds.len() > NAMED).collect();
+    let mut met: Vec<(&query::MetRule, Vec<&str>)> = vec![];
+    for r in &wide {
+        for m in &r.meets {
+            match met.iter_mut().find(|x| x.0 == m) {
+                Some(x) => x.1.push(&r.id),
+                None => met.push((m, vec![&r.id])),
+            }
+        }
+    }
     let mut cut = false;
     let mut names = |v: &[String]| match v.len() {
-        0..=10 => v.join(", "),
+        0..=NAMED => v.join(", "),
         n => {
             cut = true;
             format!("{n} nodes")
@@ -548,6 +563,15 @@ fn affected_since(dir: &Path, rev: &str, as_json: bool) -> Result<(), String> {
                     println!("{}\t{}\t{what} {}", r.id, r.title, names(nodes));
                 }
             }
+        }
+    }
+    if !met.is_empty() {
+        println!("\nOther rules on the nodes that these bind. Does a changed rule contradict one of them (`ursus show ID`)?");
+    }
+    for (m, by) in &met {
+        match by.len() == wide.len() {
+            true => println!("{}\t{}", m.id, m.title),
+            false => println!("{}\t{}\tonly with {}", m.id, m.title, by.join(", ")),
         }
     }
     if cut {
@@ -631,8 +655,8 @@ fn checks(g: &Graph, ids: &[usize], as_json: bool) {
 }
 
 /// `context --titles`
-fn titles(g: &Graph, nodes: &[usize], as_json: bool) {
-    let r = query::reach(g, nodes);
+fn titles(g: &Graph, nodes: &[usize], root: Option<&str>, as_json: bool) {
+    let r = query::reach(g, nodes, root);
     if as_json {
         return print_json(&r);
     }
@@ -657,6 +681,16 @@ fn titles(g: &Graph, nodes: &[usize], as_json: bool) {
         println!("{} [{}]: {} ({links})", n.id, n.ty, n.label);
     }
     let name = |t: &query::Text| format!("- {} [{}]: {}", t.id, t.ty, t.title);
+    let hint = |t: &query::Text| {
+        let found = r.piecemeal.iter().find(|p| p.id == t.id);
+        found.map_or(String::new(), |p| {
+            let root = root.expect("piecemeal only with a root");
+            format!(
+                "\n  linked to {} of {} features one by one. Does it hold for the whole product? Then link it once: `ursus link {} constrains {root}`",
+                p.features.len(), p.of, p.id
+            )
+        })
+    };
     if !r.rules.is_empty() {
         println!("\n# Rules that bind them (`ursus show ID` has the text)\n");
     }
@@ -667,15 +701,18 @@ fn titles(g: &Graph, nodes: &[usize], as_json: bool) {
             _ => format!("binds only {}", x.binds.join(", ")),
         };
         println!(
-            "{}{} ({binds})",
+            "{}{} ({binds}){}",
             name(&x.rule),
-            replaced(&x.rule.superseded_by)
+            replaced(&x.rule.superseded_by),
+            hint(&x.rule)
         );
     }
     if !r.elsewhere.is_empty() {
         println!("\n# Rules that bind none of them. One that should needs a link (`ursus link RULE constrains ID`)\n");
     }
-    r.elsewhere.iter().for_each(|t| println!("{}", name(t)));
+    r.elsewhere
+        .iter()
+        .for_each(|t| println!("{}{}", name(t), hint(t)));
 }
 
 fn context(g: &Graph, nodes: &[usize], basis: bool, rule_titles: bool, as_json: bool) {
@@ -1015,7 +1052,8 @@ fn run(cli: Cli, args: &ArgMatches) -> Result<u8, String> {
             json,
             ..
         } => {
-            let g = Graph::from_dir(dir)?;
+            let spec = SpecDir::open(dir)?;
+            let g = Graph::from_spec(&spec)?;
             let id = match &since {
                 Some(rev) => query::since(&graph_at(dir, rev)?, &g).changed,
                 None => id,
@@ -1027,7 +1065,7 @@ fn run(cli: Cli, args: &ArgMatches) -> Result<u8, String> {
             match with_checks {
                 true => checks(&g, &nodes, json),
                 false if nodes.is_empty() && !json => {}
-                false if only_titles => titles(&g, &nodes, json),
+                false if only_titles => titles(&g, &nodes, spec.root_node(), json),
                 false => context(&g, &nodes, basis, rule_titles, json),
             }
         }
@@ -1144,6 +1182,19 @@ fn run(cli: Cli, args: &ArgMatches) -> Result<u8, String> {
             let set = Dir::open(dir)?.set_root(&id)?;
             println!("{id} is {} the root", if set { "now" } else { "already" });
             print_outside_root(dir, None)?;
+            let rules = query::feature_rules(&Graph::from_dir(dir)?, &id);
+            if !rules.is_empty() {
+                eprintln!("note: these rules bind single features. Read each (`ursus show ID`): does it hold for the whole product, features added later included? Then `ursus link RULE constrains {id}` and `ursus unlink` the feature");
+            }
+            for r in rules {
+                eprintln!(
+                    "- {} [{}]: {} (on {})",
+                    r.id,
+                    r.ty,
+                    r.title,
+                    r.features.join(", ")
+                );
+            }
         }
         Cmd::Remove { id, unlink } => {
             let r = Dir::open(dir)?.remove(&id, unlink)?;

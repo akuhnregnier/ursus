@@ -100,7 +100,7 @@ Left out are fields that say nothing about what to build: `verification`, `metad
 `--rule-titles` names the rules by id and title only. It is for a second look, by someone who has just read their text, for example in the outline. Contracts stay in full. `--checks` prints the same with and without it.
 
 `--since REV` takes the nodes that are new or say something else than at git revision `REV`, uncommitted edits included: what `affected --since REV` lists as `Changed`. 
-`--titles` repeats no text. It lists the nodes with their links, the rules that bind them, each with the nodes it binds or misses, and the rules of the graph that bind none of them. Rules seldom bind each other, so that one misses another is not said. `ursus context --since HEAD --titles` is the look at nodes just written, before any code: a rule that should bind a new node but has no link to it or its group shows only here.
+`--titles` repeats no text. It lists the nodes with their links, the rules that bind them, each with the nodes it binds or misses, and the rules of the graph that bind none of them. Rules seldom bind each other, so that one misses another is not said. `ursus context --since HEAD --titles` is the look at nodes just written, before any code: a rule that should bind a new node but has no link to it or its group shows only here. A policy that binds nothing is marked, and so is a rule that is linked to several features one by one, and to at least half of all: if it holds for the [whole product](constraints.md#rules-for-the-whole-product), one link to the root does it, also for features added later.
 
 `--subtree` takes each ID with everything it contains, for example a whole feature.
 
@@ -139,7 +139,7 @@ What to revisit after a change to the nodes `ID...`; the reverse of `context`, e
 
 The last line names the command that shows which rules bind the changed nodes: [`context --since REV --titles`](#context).
 
-Up to ten nodes are named per rule, more are counted. `--json` names all: `changed`, `minor`, `removed`, `built_on` (`id`, `title`, `nodes`) and `rules` (`id`, `title`, `changed`, `binds`, `released`).
+Up to ten nodes are named per rule, more are counted. For a new or changed rule that binds more, the other rules on the same nodes are listed by title: rather than with one of the nodes, such a rule is in conflict with another rule. `--json` names all: `changed`, `minor`, `removed`, `built_on` (`id`, `title`, `nodes`) and `rules` (`id`, `title`, `changed`, `binds`, `released`, `meets`).
 
 Before a commit that is `ursus affected --since HEAD`; for a branch, `--since` its base.
 
@@ -228,7 +228,7 @@ Edits `FROM`'s `links.EDGE`. `EDGE` is one of `contains`, `depends_on`, `constra
 ursus root ID [-g PATH]
 ```
 
-Makes the feature `ID` the graph's `root`: the product itself, which [rules for the whole product](constraints.md#rules-for-the-whole-product) constrain. `ursus init` sets it for a new graph; this is for a graph without one, or to change it. A note names each feature or behavior that `ID` does not contain. Any other type of node is refused.
+Makes the feature `ID` the graph's `root`: the product itself, which [rules for the whole product](constraints.md#rules-for-the-whole-product) constrain. `ursus init` sets it for a new graph; this is for a graph without one, or to change it. A note names each feature or behavior that `ID` does not contain, and another the rules that bind single features: one that holds for the whole product belongs on `ID`. Any other type of node is refused.
 
 ### `remove`
 
