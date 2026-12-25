@@ -25,8 +25,9 @@ for p in AREAS:
     mine = [c for c in new["MEALIE"][1]["links"]["contains"] if c not in base["MEALIE"][1]["links"]["contains"] and new[c][1]["type"] == "feature"]
     top[p] = next((c for c in mine), None); print(p, len(new) - len(base), "nodes, top", mine)
 for i, home, binds, title, text, _ in A:
-    nodes[i] = (f"nodes/policies/{i}.json", {"$schema": "https://ursus.invalid/schemas/node.schema.json", "id": i, "type": "policy", "title": title, "statement": text, "severity": "hard", "links": {"constrains": [top[b] for b in binds]}})
+    nodes[i] = (f"nodes/policies/{i}.json", {"$schema": "https://ursus.invalid/schemas/node.schema.json", "id": i, "type": "policy", "title": title, "statement": text, "severity": "hard", "verification": [{"kind": "manual", "steps": ["Go through what a change adds and compare it with the statement."], "expected": "The statement holds for it."}], "links": {"constrains": [top[b] for b in binds]}})
     links(nodes[top[home]][1], {"links": {"contains": [i]}})
+nodes["MEALIE"][1]["description"] = nodes["MEALIE"][1]["description"].replace(" So far only the meal plan is specified.", "")
 shutil.rmtree(out, ignore_errors=True); (out / "product").mkdir(parents=True)
 dump = lambda p, x: (p.parent.mkdir(parents=True, exist_ok=True), p.write_text(json.dumps(x, indent=2, ensure_ascii=False) + "\n"))
 idx["nodes"] = [{"id": i, "path": p, "expectedType": n["type"]} for i, (p, n) in nodes.items()]; dump(out / "specgraph/graph.json", idx)
