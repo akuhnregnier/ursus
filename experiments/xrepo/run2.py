@@ -48,7 +48,7 @@ class Flow(R.Case):
                 pre = "sed -i -E 's#https://registry.npmmirror.com/#https://registry.yarnpkg.com/#' apps/react-vite/yarn.lock; " if s.c["base"] == "ui-medium" else ""
                 code, out = sh(f"{pre}git apply {X}/bases/{s.c['base']}.patch", w, os.environ)
                 if code: raise SystemExit(out)
-                if not graph: shutil.rmtree(w / "specgraph")
+                if not graph: shutil.rmtree(w / "specgraph", ignore_errors=True)
         (s.ws / name).symlink_to(w)
         sh("git remote remove origin; git config user.name Dev; git config commit.gpgsign false; git config user.email dev@localhost; printf '.claude/skills/ursus-*\\n.pnpm-store/\\n' >> .git/info/exclude", w, os.environ)
         s.setup(name)

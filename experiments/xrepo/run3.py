@@ -6,6 +6,8 @@ import run2 as R2
 from run2 import CASES, SRC, TOOLS, WORK, X, Flow, junit, ns, sh
 
 for c, b in (("api-chain", "api-medium"), ("ui-chain", "ui-medium")): CASES[c] = {**CASES[b], "base": b}
+CASES["mealie-api-chain"] = {**CASES["api-complex"], "base": "mealie-plan"}  # round four
+CASES["mealie-api-chain"]["accept"] = "T=tests/integration_tests/test_xaccept.py; cp {A}/test_accept.py $T && timeout 900 uv run --frozen pytest -q -p no:cacheprovider --junitxml={J} {K} $T; rm -f $T"
 CASES["api-chain"]["accept"] = "cd backend && bash scripts/prestart.sh && cp {A}/test_accept.py tests/test_xaccept.py && timeout 600 pytest -q -p no:cacheprovider --junitxml={J} {K} tests/test_xaccept.py; rm -f tests/test_xaccept.py"
 CASES["ui-chain"]["accept"] = "cd apps/react-vite && T=src/app/routes/app/xaccept.test.tsx && cp {A}/accept.test.tsx $T && timeout 800 yarn -s vitest run $T {K} --reporter=default --reporter=junit --outputFile.junit={J}; rm -f $T"
 STEPS = 5
@@ -108,10 +110,20 @@ class Chain(Flow):
 
 def notes(b):
     """bases/<b>-notes.md: the graph of the base, retold as ordinary notes."""
-    s = Chain("base", f"{ {'api-medium': 'api-chain', 'ui-medium': 'ui-chain'}[b] }/none/n"); s.ursus = True; s.start(graph=True); w = s.ws / "w"
+    s = Chain("base", f"{ {'api-medium': 'api-chain', 'ui-medium': 'ui-chain', 'mealie-plan': 'mealie-api-chain'}[b] }/none/n"); s.ursus = True; s.start(graph=True); w = s.ws / "w"
     ids = sorted(p.stem for p in (w / "specgraph/nodes").rglob("*.json"))
     t = "\n\n".join(sh(f"{R2.URSUS} context {' '.join(ids)} -g specgraph", w, os.environ)[1:2]); shutil.rmtree(w / "specgraph"); s.ursus = False
     s.agent("notes", "w", s.fill("r3/notes-base.md", TEXT=t), False, 3); shutil.copy(w / "docs/product.md", X / "bases" / f"{b}-notes.md"); s.slim("w")
+
+
+def graph0(b):
+    """The starting graph of round four, written by an agent that knows only today's code and the request that the starting code was built from. Goes into bases/<b>.patch."""
+    s = Chain("base", "mealie-api-chain/none/g"); s.ursus = True; w = s.ws / "w"
+    if not w.exists(): s.start(graph=True)
+    s.agent("graph0", "w", s.fill("r3/graph-base.md", REQUEST=(X / "cases/api-complex/request.md").read_text()), True, 6)
+    s.git("add specgraph && git commit -qm Graph"); shutil.copytree(w / "specgraph", s.run / "graph0/graph", dirs_exist_ok=True)
+    f = X / "bases" / f"{b}.patch"; code = f.read_text().split("diff --git a/specgraph/")[0]
+    f.write_text(code + s.git(f"diff $(git rev-list --max-parents=0 HEAD) HEAD -- specgraph") + "\n"); s.slim("w")
 
 
 if __name__ == "__main__":
@@ -120,6 +132,6 @@ if __name__ == "__main__":
         f = Chain(rnd, a[0]); sys.exit(subprocess.run(ns(a[1], f.ws / "w", f.project, [(f.dir / "accept", "/work/accept")], f.ursus), env=f.env("w")).returncode)
     def go(x):
         for st in stage.split(","):
-            try: notes(x) if st == "notes" else getattr(Chain(rnd, x), st)()
+            try: {"notes": notes, "graph0": graph0}[st](x) if st in ("notes", "graph0") else getattr(Chain(rnd, x), st)()
             except (Exception, SystemExit) as e: return print(f"{x} {st}: FAILED {type(e).__name__} {e}", flush=True)
     with cf.ThreadPoolExecutor(int(os.environ.get("XSLOTS", "3"))) as p: list(p.map(go, a))
