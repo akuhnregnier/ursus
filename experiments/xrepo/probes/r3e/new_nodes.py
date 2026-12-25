@@ -3,7 +3,7 @@ Counts a call that names a node created so far or uses --since, in an earlier to
 'then': the agent changed the graph between that look and the first code."""
 import glob, gzip, json, os, re, sys
 os.chdir(os.environ["XWORK"] + "/runs")
-SRC = r'(?:backend|apps|frontend|packages|src|tests|e2e|app)[\w./$\[\]-]*\.(?:py|tsx?|mjml|html)\b'
+SRC = r'(?:mealie|backend|apps|frontend|packages|src|tests|e2e|app)[\w./$\[\]-]*\.(?:py|tsx?|mjml|html)\b'
 U = r'(?:\bursus|\$\{?[A-Za-z]\w*\}?|\bu)'
 for rnd in sys.argv[1:]:
     n = dict(sessions=0, look=0, uncut=0, then=0, none=[])

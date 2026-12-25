@@ -8,7 +8,7 @@ RUNS = WORK / "runs" / (sys.argv[1] if len(sys.argv) > 1 else "r3"); CASES = ("m
 SAID = r"limited|says_how|say_how|only_the_owner|no message|asks first|large numbers|_message_|meal_count"  # agreements that the code there does not suggest
 load = lambda p: json.loads(p.read_text()) if p.exists() else None
 nm = lambda x: x["name"].split(" > ")[-1].removeprefix("test_")
-later = lambda n: bool(re.match(r"s\dx", n)); kind = lambda n: "said" if re.search(SAID, n) else "code"
+later = lambda n: bool(re.match(r"s\dx", n)); kind = lambda n: "said" if n[2:4] != "x0" and re.search(SAID, n) else "code"
 pc = lambda a, b: f"{a}/{b}"
 mean = lambda v, f="{:.1f}": f.format(st.mean(v)) if v else "-"
 

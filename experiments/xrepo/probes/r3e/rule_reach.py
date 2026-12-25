@@ -7,7 +7,7 @@ def nodes(g): return {os.path.basename(p)[:-5]: json.load(open(p))["type"] for p
 ursus, rules = sys.argv[1], sys.argv[2].split(",")
 for rnd in sys.argv[3:]:
     t = {r: dict(none=0, some=0, all=0, gone=0) for r in rules}; missed = []
-    for flow in sorted(glob.glob(rnd + "/api-chain/graph/*")):
+    for flow in sorted(glob.glob(rnd + "/*api-chain/graph/*")):
         for k in range(2, 6):
             old, now = nodes(f"{flow}/s{k-1}/graph"), nodes(f"{flow}/s{k}/graph")
             new = [n for n in now if n not in old and now[n] not in ("policy", "decision", "domain", "feature", "layer")]
