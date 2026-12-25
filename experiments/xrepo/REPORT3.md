@@ -8,7 +8,7 @@ Design, rules and changes on the way: [ROUND3.md](ROUND3.md).
 
 **In this test ordinary notes did better than the graph, for less money.**
 
-*Later: after changes to ursus the graph chains lost nothing either, but still cost more than notes. See [The graph chains again](#the-graph-chains-again) with `context` changed, [A third time](#a-third-time-is-context-used-now), with `ursus edit` [A fourth time](#a-fourth-time-ursus-edit-and-less-read-twice) and, with six obstacles removed, [A fifth time](#a-fifth-time-are-fewer-calls-refused).*
+*Later: after changes to ursus the graph chains lost nothing either, but still cost more than notes. See [The graph chains again](#the-graph-chains-again) with `context` changed, [A third time](#a-third-time-is-context-used-now), with `ursus edit` [A fourth time](#a-fourth-time-ursus-edit-and-less-read-twice) and, with six obstacles removed, [A fifth time](#a-fifth-time-are-fewer-calls-refused), and, with a look at which rules reach new nodes, [A sixth time](#a-sixth-time-do-agents-look-at-their-new-nodes).*
 
 | | none | notes | graph |
 |---|---|---|---|
@@ -324,6 +324,60 @@ Known and still open: `check --strict` accepts a command that can't run (1 sessi
 ### Mishaps
 
 None: no session was cut off, and the blinding check found nothing. The frozen tests that fail (chains 1 and 3 of the UI) are the ones known to judge wrongly.
+
+## A sixth time: do agents look at their new nodes?
+
+Six more graph chains (`runs/r3f`), same requests, prompts, starting graphs and hidden tests. Changed in ursus since the fifth run: the four findings listed just above, and the new `ursus context --since HEAD --titles`, which lists
+by title which rules bind the new nodes and which bind none of them; `affected --since` and the skills ask for it. Criteria written down before (end of [ROUND3.md](ROUND3.md)).
+
+| Question | Limit set before | Result | |
+|---|---|---|---|
+| Chains that lose an earlier agreement | at most 1 of 6 | **0 of 6** with the four corrected tests; 1 of 6 with the frozen ones | holds |
+| Sessions that look at their new nodes before the code, uncut | 24 or more works, fewer than 15 doesn't | **29 of 30** (before: 3) | works |
+| Sessions that change the graph between that look and the first code | none | **9** (before: 2), see 1 | |
+| Sessions that cut the output of `context --checks` or `show --checks` | 10 or fewer works, 16 or more doesn't | **14 of 30** (before: 19) | undecided |
+| Refused calls besides `check` | at most 20 | **23** of 1107, in 10 sessions (before: 10) | **doesn't hold** |
+| `context` before the first code change | at least 24 of 30 | 30 | holds |
+| Nodes written before the code | at least 20 of 30 | 29 (before: 27) | holds |
+| Sessions changing existing nodes that use `ursus edit` | at least two thirds | 27 of 27 | holds |
+
+**1. The look is of use, in the API project.** Read by hand, the 9 changes are: 3 links from a rule to the new nodes, 1 needless link removed, 5 repairs of a script that a refused `new` had stopped (see 2). In 6 more sessions the links
+came in the same call as the first code, so the count set before leaves them out. Together **9 of 15 API sessions linked an existing rule to their new nodes right after the look**, and 4 of the work logs name the command as what showed the gap.
+No UI session did: there the rules hang on the whole product and bind new nodes by themselves.
+
+What that changed in the graphs (`probes/r3e/rule_reach.py`; thought of only after this run): of the 12 API sessions after the first step, in how many does a rule from the starting graph bind none of the session's new nodes at the end?
+
+| Rule | `r3b` | `r3c` | `r3d` | `r3e` | `r3f` |
+|---|---|---|---|---|---|
+| `POL-BACKEND`, conventions of the backend | 4 | 6 | 5 | 9 | **0** |
+| `DEC-ACCESS`, one function decides access | 2 | 7 | 6 | 7 | 3 |
+| `DOM-ACCESS`, the access levels | 2 | 4 | 6 | 9 | 4 |
+
+A rule that binds nothing isn't always a mistake, and the sessions of one chain depend on each other: linked once to the product, a rule stays there. The first row is clear, the other two are not: they are no better than in `r3b`.
+The hidden tests can't show a benefit, since nothing was lost without the look either (`r3e`).
+
+**2. More calls were refused, nearly all for one cause.** 15 of the 23 are `new` of a policy, domain, contract or data model without `--verification` (7 sessions; 3 calls in `r3e`), 4 more are calls on nodes that weren't made because of that.
+Six work logs report it, five of them with the reason: the skill `ursus-author` says "Features and layers have no verification; a policy also needs `--severity`, a decision ...", and never that all other types need one. That sentence is older than this run.
+The rest: 2 links that the vocabulary doesn't allow, `root` without an id, a passage that wasn't in the text.
+
+**3. One asked-for behavior is missing, and it is a matter of reading.** In UI chain 2 a report shows up in the activity of admins and of the person who reported. The request says "nobody else learns about it", an older rule says that everything done
+shows in the activity; the agent kept both and wrote it down as a major guess. The hidden test wants no entry for anybody. It counts as failed, among the things asked for, not among earlier agreements.
+
+**4. The rest is as before.** Cost 4.85 USD per API chain and 5.96 per UI chain (before 4.74 and 6.06), 32.42 in total. Text of `context` shown before: 22 % (18 %). Raw node JSON per session 0 kB, output of ursus 39 kB (medians).
+"Send report" asks for confirmation in 1 of 3 UI chains (before 2).
+
+### What stands in the way now
+
+- **`new` without `--verification`** (above): the skill has to say which types need a check, and a script that goes on after a refused `new` leaves nodes that point at missing ones.
+- **`context --checks` prints a check that is an observation, not a command, as raw JSON** (2 work logs).
+- **`ursus edit` can't change the description of such an observation**, so one session edited the file.
+- **`show` doesn't mark where the text ends and the constraints begin**, so `--replace` across both fails (1 session; the same cause as a finding of the fifth run, which was solved for `edit --text` only).
+
+Known and still open: `check --strict` accepts a command that can't run (1 session wrote such commands and found out by running them); rules followed too eagerly.
+
+### Mishaps
+
+None: no session was cut off, and the blinding check found nothing. One agent listed its processes and saw its own start command, with a budget but nothing about an experiment. One session wrote its code before its nodes. The remaining frozen tests that fail (chains 1 and 3 of the UI) are among those known to judge wrongly.
 
 ## Limits and mishaps
 

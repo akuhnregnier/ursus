@@ -1169,7 +1169,7 @@ ps aux --sort=-%cpu | head -12 | cut -c1-220
 
 ````
 USER         PID %CPU %MEM    VSZ   RSS TTY      STAT START   TIME COMMAND
-root           1  0.5  0.9 39645512 151284 ?     Sl   08:47   0:02 claude -p --model sonnet --setting-sources project --strict-mcp-config --output-format stream-json --verbose --max-budget-usd 5 --allowedTools Bash Read 
+root           1  0.5  0.9 39645512 151284 ?     Sl   08:47   0:02 claude -p --model <model> --setting-sources project --strict-mcp-config --output-format stream-json --verbose --max-budget-usd 5 --allowedTools Bash Read 
 root         306  0.0  0.0      0     0 ?        Z    08:50   0:00 [esbuild] <defunct>
 root         776  0.0  0.0   5136  3912 ?        Ss   08:52   0:00 /bin/bash -c source /root/.claude/shell-snapshots/snapshot-bash-pexbogxlshjn.sh 2>/dev/null || true && \builtin export BUN_OPTIONS="--smol${BUN_OPTIONS:+
 root         781  0.0  0.0   3248  1864 ?        S    08:52   0:00 cat

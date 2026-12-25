@@ -1659,7 +1659,7 @@ ps --ppid 167798 -o pid,etime,stat,cmd; ps -ef --forest | tail -15 | cut -c1-200
     PID     ELAPSED STAT CMD
  167799       14:04 S    cat
 UID          PID    PPID  C STIME TTY          TIME CMD
-root           1       0  0 07:10 ?        00:00:09 claude -p --model sonnet --setting-sources project --strict-mcp-config --output-format stream-json --verbose --max-budget-usd 5 --allowedTools Bash 
+root           1       0  0 07:10 ?        00:00:09 claude -p --model <model> --setting-sources project --strict-mcp-config --output-format stream-json --verbose --max-budget-usd 5 --allowedTools Bash 
 root         389       1  5 07:13 ?        00:02:25 [pytest] <defunct>
 root      167798       1  0 07:43 ?        00:00:00 /bin/bash -c source /root/.claude/shell-snapshots/snapshot-bash-bakamqhclvzl.sh 2>/dev/null || true && \builtin export BUN_OPTIONS="--smol${BUN_OPTI
 root      167799  167798  0 07:43 ?        00:00:00  \_ cat

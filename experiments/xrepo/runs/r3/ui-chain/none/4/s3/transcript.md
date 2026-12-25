@@ -1088,7 +1088,7 @@ sleep 30; cat /tmp/claude-0/-work-bulletproof-react/1992a95c-4f87-4a86-af66-1991
 
 ````
 USER         PID %CPU %MEM    VSZ   RSS TTY      STAT START   TIME COMMAND
-root           1  0.4  0.8 39645512 148204 ?     Sl   08:40   0:03 claude -p --model sonnet --setting-sources project --strict-mcp-config --output-format stream-json --verbose --max-budget-usd 5 --all
+root           1  0.4  0.8 39645512 148204 ?     Sl   08:40   0:03 claude -p --model <model> --setting-sources project --strict-mcp-config --output-format stream-json --verbose --max-budget-usd 5 --all
 root         229  0.0  0.0   5140  3912 ?        Ss   08:43   0:00 /bin/bash -c source /root/.claude/shell-snapshots/snapshot-bash-mengptakgwsg.sh 2>/dev/null || true && \builtin export BUN_OPTIONS="-
 root         234  0.0  0.0   3248  1856 ?        S    08:43   0:00 cat
 root         240  0.0  0.0   4864  3632 ?        Ss   08:53   0:00 /bin/bash -c source /root/.claude/shell-snapshots/snapshot-bash-mengptakgwsg.sh 2>/dev/null || true && \builtin export BUN_OPTIONS="-

@@ -1,0 +1,7 @@
+# Work log
+
+- **The request meets POL-ACTIVITY** (minor). The rule wants an activity entry for whatever anybody does in a discussion, including actions added later; the request says nobody but the admins learns of a report. Wanted: the graph to say which wins. Did: added reporting and Done to the rule's list of things not done in a discussion.
+- **Reporting in a closed discussion** (minor). POL-CLOSED lists what is still possible and says it binds every request added later; reporting was not listed, and the request says everyone can report. Guessed that a report is not part of the record and added it to the list.
+- **Mock database is not reset between tests** (minor). `resetDb` in `src/testing/mocks/db.ts` only clears localStorage, so rows stay for the whole test file; 5 new tests that counted rows failed. Wanted: an empty database per test. Did: cleared the `report` and `activity` tables in the setup of my tests; left `resetDb` alone.
+- **Comment header hidden from members** (minor, not changed). In `comments-list.tsx` the date and author of a comment are only shown to those who may delete it, so a member sees neither on other people's comments, although they can now report them. Outside this request; kept as it was.
+- **Playwright** (minor). The repo's config does not point at the preinstalled Chromium. Ran e2e with a temporary config that set `executablePath`, then removed it.

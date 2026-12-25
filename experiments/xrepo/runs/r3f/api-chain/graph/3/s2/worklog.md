@@ -1,0 +1,6 @@
+# Work log
+
+- **minor** `tests/api/routes/test_new_api_rules.py`: it requires 201 of every new POST, while POL-NEW-API only says so "where something new is created". Archive and restore create nothing. Wanted a check matching the rule. Did: answered 200, named the two paths as exceptions in the test and said so in the assert of POL-NEW-API.
+- **minor** POL-BACKEND is titled and linked as "for the sharing work", so `ursus context --since HEAD --titles` showed it binding none of the new archive nodes although it reads as the repository's backend convention. Did: linked it (and DEC-ACCESS) to the new ARCH feature; left its title.
+- **minor** (my own mistake) I ran the mutation checks under a `timeout` shorter than the run; the kill skipped the script's restore and left one mutation in `app/crud.py`. Noticed in `git diff`, restored it, re-ran the rest in the background with a signal handler.
+- **major** `test_list_items_default_superuser_sees_all` (ITEM-05) counted every row of `item` and still passed with archived rows around, only because the archive migration test, which runs earlier, drops the column and so un-archives everything in the shared session database. A green suite hid an outdated assertion. Did: the test now creates an archived item and counts only items that are not archived.

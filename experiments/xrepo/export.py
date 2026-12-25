@@ -6,16 +6,17 @@ from pathlib import Path
 
 X, rnd = Path(__file__).resolve().parent, sys.argv[1]
 W = Path(os.environ["XWORK"]); src, dst = W / "runs" / rnd, X / "runs" / rnd
-SKIP = shutil.ignore_patterns("stream.jsonl*", "setup-*.log", "stderr.log", "__pycache__", *(("out.xml", "out.log") if rnd in ("r3", "r3b", "r3c", "r3d", "r3e") else ()))  # r3: what the tests printed is in tests.json
+SKIP = shutil.ignore_patterns("stream.jsonl*", "setup-*.log", "stderr.log", "__pycache__", *(("out.xml", "out.log") if rnd in ("r3", "r3b", "r3c", "r3d", "r3e", "r3f") else ()))  # r3: what the tests printed is in tests.json
 SUB = [(re.compile(p), r) for p, r in [
     (r"eyJ[\w-]{20,}\.eyJ[\w-]{20,}[\w.-]*", "<token of a local test login>"),
     (re.escape(str(W)), "$XWORK"), (r"(?im)^\s*Co-Authored-By: .*\n?", ""), (r"(?im)^\s*Claude-Session: .*\n?", ""),
     (r"https://claude\.ai/code/session_\w+", "<session>"), (r"\bsession_01\w+", "<session>"),
-    (r"(?i)\b(claude[- ])?(sonnet|opus|haiku|fable)[- ]\d[\w.\-]*", "<model>")]]
+    (r"(?i)\b(claude[- ])?(sonnet|opus|haiku|fable)[- ]\d[\w.\-]*", "<model>"),
+    (r"--model (sonnet|opus|haiku|fable)\b", "--model <model>")]]
 BAD = re.compile("|".join([r"ghp_\w{20,}", r"gh[sour]_\w{20,}", r"github_pat_\w+", r"sk-ant-[\w-]+", r"-----BEGIN [A-Z ]*PRIVATE KEY", r"eyJ[\w-]{20,}\.eyJ[\w-]{20,}",
                            r"claude\.ai/code/session", r"[\w.+-]+@gmail\.com", *filter(None, [os.environ.get("XPRIVATE")])]), re.I)
 shutil.rmtree(dst, ignore_errors=True); shutil.copytree(src, dst, ignore=SKIP)
-if rnd in ("r3", "r3b", "r3c", "r3d", "r3e"):
+if rnd in ("r3", "r3b", "r3c", "r3d", "r3e", "r3f"):
     for p in dst.glob("*/graph/*/s[1-4]/graph"): shutil.rmtree(p)  # only the last graph; the others are in change.patch
 bad = n = 0
 for p in (p for p in dst.rglob("*") if p.is_file()):

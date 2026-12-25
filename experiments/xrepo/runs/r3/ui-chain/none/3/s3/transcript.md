@@ -975,7 +975,7 @@ cat /tmp/claude-0/-work-bulletproof-react/40e30993-d793-476b-bb1a-79df166ca085/t
 
 ````
 USER         PID %CPU %MEM    VSZ   RSS TTY      STAT START   TIME COMMAND
-root           1  0.3  0.9 39645412 149504 ?     Sl   03:00   0:02 claude -p --model sonnet --setting-sources project --strict-mcp-config --output-format stream-json --verbose --max-budget-usd 5 --all
+root           1  0.3  0.9 39645412 149504 ?     Sl   03:00   0:02 claude -p --model <model> --setting-sources project --strict-mcp-config --output-format stream-json --verbose --max-budget-usd 5 --all
 root         164  0.0  0.0   5288  4132 ?        Ss   03:02   0:00 /bin/bash -c source /root/.claude/shell-snapshots/snapshot-bash-usophvihcbkq.sh 2>/dev/null || true && \builtin export BUN_OPTIONS="-
 root         178  0.0  0.0   3248  1848 ?        S    03:02   0:00 cat
 root         184  0.0  0.0   4864  3736 ?        Ss   03:12   0:00 /bin/bash -c source /root/.claude/shell-snapshots/snapshot-bash-usophvihcbkq.sh 2>/dev/null || true && \builtin export BUN_OPTIONS="-

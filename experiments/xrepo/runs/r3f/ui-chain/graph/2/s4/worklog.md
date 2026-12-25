@@ -1,0 +1,6 @@
+- (minor) `ursus new api_contract` refused without `--verification`; the ursus-author skill only says features/layers have none and policies/decisions need extras, so I didn't expect contracts to need one. Wanted: the skill to say so. The script stopped half way; added the checks and reran the rest.
+- (minor) Full test run: `discussions.test.tsx` failed once, then passed 3x alone. It expects the row to show the minute at which the test built its data; the server stamps later, so a minute boundary breaks it. Pre-existing, left as is.
+- (minor) Playwright e2e: the repo's Playwright wants a headless-shell build that is not preinstalled. Ran e2e with a temporary config pointing at /opt/pw-browsers/chromium, removed afterwards.
+- (major) Guess: POL-ACTIVITY (every change shows in the activity) against confidential reports. Recorded report actions, listed to admins and the reporter only.
+- (minor) Guess: request says "403 for others"; an admin of another team deleting a report gets 404, so that nothing is revealed.
+- (minor) Noticed, not changed: GET /comments has no visibility check and DELETE /comments has no team check in the mock (both pre-existing).

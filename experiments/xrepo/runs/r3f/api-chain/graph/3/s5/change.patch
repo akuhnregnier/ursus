@@ -1,0 +1,1675 @@
+diff --git a/backend/app/api/main.py b/backend/app/api/main.py
+index 204ff5f..3eeeae0 100644
+--- a/backend/app/api/main.py
++++ b/backend/app/api/main.py
+@@ -5,6 +5,7 @@ from app.api.routes import (
+     item_shares,
+     items,
+     login,
++    overview,
+     private,
+     tasks,
+     users,
+@@ -20,6 +21,7 @@ api_router.include_router(items.router)
+ api_router.include_router(item_shares.router)
+ api_router.include_router(item_comments.router)
+ api_router.include_router(tasks.router)
++api_router.include_router(overview.router)
+ 
+ 
+ if settings.FASTAPI_ENV == "development":
+diff --git a/backend/app/api/routes/items.py b/backend/app/api/routes/items.py
+index f0a8382..6c0bd2b 100644
+--- a/backend/app/api/routes/items.py
++++ b/backend/app/api/routes/items.py
+@@ -5,7 +5,7 @@ from typing import Annotated, Any, Literal
+ 
+ from fastapi import APIRouter, BackgroundTasks, HTTPException, Query
+ from sqlalchemy import ColumnElement
+-from sqlmodel import col, exists, func, or_, select
++from sqlmodel import col, func, select
+ 
+ from app import crud
+ from app.api.deps import CurrentUser, SessionDep
+@@ -19,14 +19,18 @@ from app.models import (
+     ItemEventPublic,
+     ItemEventsPublic,
+     ItemPublic,
+-    ItemShare,
+     ItemsPublic,
++    ItemTransfer,
+     ItemUpdate,
+     Message,
+     User,
+     display_name,
+ )
+-from app.utils import generate_item_assigned_email, send_email
++from app.utils import (
++    generate_item_assigned_email,
++    generate_item_transferred_email,
++    send_email,
++)
+ 
+ logger = logging.getLogger(__name__)
+ 
+@@ -87,6 +91,25 @@ def notify_assignee(
+         )
+ 
+ 
++def send_item_transferred_email(
++    *, email_to: str, item_title: str, transferred_by: str
++) -> None:
++    """
++    Tell the new owner. Runs in the background and never raises.
++    """
++    try:
++        email_data = generate_item_transferred_email(
++            email_to=email_to, item_title=item_title, transferred_by=transferred_by
++        )
++        send_email(
++            email_to=email_to,
++            subject=email_data.subject,
++            html_content=email_data.html_content,
++        )
++    except Exception:
++        logger.exception("Could not send the item transferred email")
++
++
+ def require_not_archived(item: Item) -> None:
+     """
+     Every operation that changes an item or who can reach it must call this,
+@@ -115,18 +138,14 @@ def read_items(
+     """
+ 
+     is_own = col(Item.owner_id) == current_user.id
+-    is_shared_with_me = exists().where(
+-        col(ItemShare.item_id) == col(Item.id),
+-        col(ItemShare.user_id) == current_user.id,
+-    )
+     archived_at = col(Item.archived_at)
+     filters: list[ColumnElement[bool]] = [
+         archived_at.is_not(None) if archived else archived_at.is_(None)
+     ]
+     if scope == "shared":
+-        filters += [is_shared_with_me, ~is_own]
++        filters += [crud.is_shared_with(current_user.id), ~is_own]
+     elif scope == "all":
+-        filters.append(or_(is_own, is_shared_with_me))
++        filters.append(crud.belongs_or_is_shared(current_user.id))
+     elif not current_user.is_superuser:
+         filters.append(is_own)
+ 
+@@ -294,6 +313,83 @@ def restore_item(session: SessionDep, current_user: CurrentUser, id: uuid.UUID)
+     return set_archived(session, current_user, id, archived=False)
+ 
+ 
++@router.post("/{id}/transfer", response_model=ItemPublic)
++def transfer_item(
++    *,
++    session: SessionDep,
++    current_user: CurrentUser,
++    id: uuid.UUID,
++    transfer_in: ItemTransfer,
++    background_tasks: BackgroundTasks,
++) -> Any:
++    """
++    Hand an item to somebody else. The previous owner keeps it with `edit`.
++    """
++
++    def check(item: Item | None) -> Item:
++        if not item:
++            raise HTTPException(status_code=404, detail="Item not found")
++        access = crud.get_item_access(session=session, user=current_user, item=item)
++        if access != ItemAccess.owner:
++            raise HTTPException(status_code=403, detail="Not enough permissions")
++        require_not_archived(item)
++        return item
++
++    while True:
++        # Refused before the address is looked up
++        owner_id = check(session.get(Item, id)).owner_id
++        found = crud.get_user_by_email(session=session, email=transfer_in.email)
++        recipient_id = found.id if found and found.is_active else None
++        # Accounts before the item, the order `delete_user` takes them in
++        for user_id in sorted({owner_id, recipient_id or owner_id}):
++            crud.lock_account(session=session, user_id=user_id)
++        # Judge again what may have changed before the lock: a 403 or 409 that
++        # has arisen meanwhile still comes before what the address leads to
++        item = check(
++            session.get(
++                Item,
++                id,
++                with_for_update={"key_share": True},
++                populate_existing=True,
++            )
++        )
++        if item.owner_id == owner_id:
++            break
++        # Handed over meanwhile: start over, to lock the right account
++        session.rollback()
++
++    recipient = (
++        session.get(User, recipient_id, populate_existing=True)
++        if recipient_id
++        else None
++    )
++    if not recipient:
++        raise HTTPException(status_code=404, detail="User not found")
++    if recipient.id == item.owner_id:
++        raise HTTPException(status_code=400, detail="Item already belongs to this user")
++
++    # Read before the commit expires the objects
++    email_to = recipient.email
++    item_title = item.title
++    actor_id = current_user.id
++    transferred_by = current_user.name
++    wants_mail = crud.wants_notification(recipient, actor_id=actor_id)
++
++    item = crud.transfer_item(
++        session=session, db_item=item, new_owner_id=recipient.id, actor_id=actor_id
++    )
++    if wants_mail and settings.emails_enabled:
++        background_tasks.add_task(
++            send_item_transferred_email,
++            email_to=email_to,
++            item_title=item_title,
++            transferred_by=transferred_by,
++        )
++    access = crud.get_item_access(session=session, user=current_user, item=item)
++    assert access  # The caller is a superuser or has an edit share now
++    return to_public(item, access)
++
++
+ @router.delete("/{id}")
+ def delete_item(
+     session: SessionDep, current_user: CurrentUser, id: uuid.UUID
+@@ -301,7 +397,8 @@ def delete_item(
+     """
+     Delete an item.
+     """
+-    item = session.get(Item, id)
++    # Locked, so that somebody who is just handing it over cannot still delete it
++    item = session.get(Item, id, with_for_update=True)
+     if not item:
+         raise HTTPException(status_code=404, detail="Item not found")
+     access = crud.get_item_access(session=session, user=current_user, item=item)
+diff --git a/backend/app/api/routes/overview.py b/backend/app/api/routes/overview.py
+new file mode 100644
+index 0000000..a681140
+--- /dev/null
++++ b/backend/app/api/routes/overview.py
+@@ -0,0 +1,120 @@
++import logging
++from datetime import date, datetime, time, timedelta
++from itertools import groupby
++from typing import Any
++from zoneinfo import ZoneInfo
++
++from fastapi import APIRouter, Depends
++from sqlalchemy import ColumnElement
++from sqlmodel import col, func, select
++
++from app import crud
++from app.api.deps import CurrentUser, SessionDep, get_current_active_superuser
++from app.core.config import settings
++from app.models import (
++    Item,
++    ItemComment,
++    OverviewPublic,
++    RemindersSent,
++    User,
++    today_in,
++)
++from app.utils import generate_items_due_email, send_email
++
++logger = logging.getLogger(__name__)
++
++router = APIRouter(prefix="/overview", tags=["overview"])
++
++
++@router.get("/", response_model=OverviewPublic)
++def read_overview(session: SessionDep, current_user: CurrentUser) -> Any:
++    """
++    Where you stand, in numbers. Archived items count nowhere.
++    """
++    today = today_in(current_user.time_zone)
++    not_archived = col(Item.archived_at).is_(None)
++    mine = crud.belongs_or_is_shared(current_user.id)
++    assigned = col(Item.assignee_id) == current_user.id
++    due_on = col(Item.due_on)
++
++    def count_items(*filters: ColumnElement[bool]) -> int:
++        statement = select(func.count()).select_from(Item)
++        return session.exec(statement.where(not_archived, *filters)).one()
++
++    # Today and the six days before, starting at the caller's midnight
++    since = datetime.combine(
++        today - timedelta(days=6), time.min, ZoneInfo(current_user.time_zone)
++    )
++    # Only what is the caller's: superusers learn nothing about other comments
++    comments = (
++        select(func.count())
++        .select_from(ItemComment)
++        .join(Item, col(Item.id) == col(ItemComment.item_id))
++        .where(
++            not_archived,
++            mine,
++            col(ItemComment.author_id).is_distinct_from(current_user.id),
++            col(ItemComment.created_at) >= since,
++        )
++    )
++    return OverviewPublic(
++        items=count_items(mine),
++        overdue=count_items(assigned, due_on < today),
++        due_this_week=count_items(
++            assigned, due_on >= today, due_on <= today + timedelta(days=6)
++        ),
++        new_comments=session.exec(comments).one(),
++    )
++
++
++def send_items_due_email(*, email_to: str, items: list[tuple[str, date]]) -> bool:
++    """
++    Send one reminder. Never raises; returns whether it was sent.
++    """
++    try:
++        email_data = generate_items_due_email(items=items)
++        return send_email(
++            email_to=email_to,
++            subject=email_data.subject,
++            html_content=email_data.html_content,
++        )
++    except Exception:
++        logger.exception("Could not send the items due email")
++        return False
++
++
++@router.post(
++    "/reminders",
++    dependencies=[Depends(get_current_active_superuser)],
++    response_model=RemindersSent,
++)
++def send_reminders(session: SessionDep) -> Any:
++    """
++    Mail everyone who has items assigned that are overdue or due today.
++    """
++    if not settings.emails_enabled:
++        return RemindersSent(sent=0)
++    statement = (
++        select(User, col(Item.title), col(Item.due_on))
++        .join(Item, col(Item.assignee_id) == col(User.id))
++        .where(col(Item.archived_at).is_(None), col(Item.due_on).is_not(None))
++        .order_by(col(User.id), col(Item.due_on), col(Item.title))
++    )
++    reminders: list[tuple[str, list[tuple[str, date]]]] = []
++    for user, rows in groupby(session.exec(statement).all(), key=lambda row: row[0]):
++        # Nobody's doing, so the caller is mailed like everybody else
++        if not crud.wants_notification(user, actor_id=None):
++            continue
++        today = today_in(user.time_zone)
++        due = [
++            (title, due_on) for _, title, due_on in rows if due_on and due_on <= today
++        ]
++        if due:
++            reminders.append((user.email, due))
++    # No transaction stays open while the mails go out
++    session.commit()
++    sent = sum(
++        send_items_due_email(email_to=email_to, items=items)
++        for email_to, items in reminders
++    )
++    return RemindersSent(sent=sent)
+diff --git a/backend/app/crud.py b/backend/app/crud.py
+index ee31098..0d9f8ec 100644
+--- a/backend/app/crud.py
++++ b/backend/app/crud.py
+@@ -2,8 +2,9 @@ import uuid
+ from collections.abc import Sequence
+ from typing import Any
+ 
++from sqlalchemy import ColumnElement
+ from sqlalchemy.dialects.postgresql import insert
+-from sqlmodel import Session, col, delete, func, or_, select, update
++from sqlmodel import Session, col, delete, exists, func, or_, select, update
+ 
+ from app.core.security import get_password_hash, verify_password
+ from app.models import (
+@@ -276,6 +277,22 @@ def get_membership(*, session: Session, user: User, item: Item) -> ItemAccess |
+     return _membership(user, item, share.permission if share else None)
+ 
+ 
++def is_shared_with(user_id: uuid.UUID) -> ColumnElement[bool]:
++    """
++    Query condition: the item is shared with this user.
++    """
++    return exists().where(
++        col(ItemShare.item_id) == col(Item.id), col(ItemShare.user_id) == user_id
++    )
++
++
++def belongs_or_is_shared(user_id: uuid.UUID) -> ColumnElement[bool]:
++    """
++    Query condition for `get_membership`: superusers are nobody special.
++    """
++    return or_(col(Item.owner_id) == user_id, is_shared_with(user_id))
++
++
+ def get_item_accesses(
+     *, session: Session, user: User, items: Sequence[Item]
+ ) -> dict[uuid.UUID, ItemAccess]:
+@@ -382,9 +399,42 @@ def remove_item_share(
+     return True
+ 
+ 
+-def wants_notification(user: User, *, actor_id: uuid.UUID) -> bool:
++def transfer_item(
++    *, session: Session, db_item: Item, new_owner_id: uuid.UUID, actor_id: uuid.UUID
++) -> Item:
++    """
++    Make somebody else the owner; the previous one keeps the item with `edit`.
++
++    `db_item` and both accounts should be locked.
++    """
++    # An owner never has a share
++    share = session.get(ItemShare, (db_item.id, new_owner_id))
++    if share:
++        session.delete(share)
++    session.add(
++        ItemShare(
++            item_id=db_item.id,
++            user_id=db_item.owner_id,
++            permission=SharePermission.edit,
++        )
++    )
++    db_item.owner_id = new_owner_id
++    session.add(db_item)
++    record_item_event(
++        session=session,
++        item_id=db_item.id,
++        action=ItemEventAction.transferred,
++        actor_id=actor_id,
++    )
++    session.commit()
++    session.refresh(db_item)
++    return db_item
++
++
++def wants_notification(user: User, *, actor_id: uuid.UUID | None) -> bool:
+     """
+-    Whether to mail the user about something `actor_id` did.
++    Whether to mail the user about something `actor_id` did. `None`: the mail is
++    about nobody's doing.
+ 
+     Every mail that is not about the account itself must be checked with this.
+     """
+diff --git a/backend/app/email-templates/item_transferred.html b/backend/app/email-templates/item_transferred.html
+new file mode 100644
+index 0000000..594ddee
+--- /dev/null
++++ b/backend/app/email-templates/item_transferred.html
+@@ -0,0 +1 @@
++<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd"><html dir="ltr" lang="en"><head><meta name="viewport" content="width=device-width, initial-scale=1.0"/><meta content="text/html; charset=UTF-8" http-equiv="Content-Type"/><meta name="x-apple-disable-message-reformatting"/><title>{{ project_name }} - Item handed over</title></head><body style="background-color:#f4f7f6;margin:0;padding:0"><!--$--><!--html--><!--head--><div style="display:none;overflow:hidden;line-height:1px;opacity:0;max-height:0;max-width:0" data-skip-in-text="true">An item on {{ project_name }} is now yours<div> ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿</div></div><!--body--><table border="0" width="100%" cellPadding="0" cellSpacing="0" role="presentation" align="center"><tbody><tr><td style="background-color:#f4f7f6;color:#1e293b;font-family:-apple-system, BlinkMacSystemFont, &quot;Segoe UI&quot;, Helvetica, Arial, sans-serif;margin:0;padding:32px 12px"><table align="center" width="100%" border="0" cellPadding="0" cellSpacing="0" role="presentation" style="max-width:560px;background-color:#ffffff;border:1px solid #dce7e5;border-radius:8px;box-sizing:border-box;margin:0 auto;width:100%"><tbody><tr style="width:100%"><td><table align="center" width="100%" border="0" cellPadding="0" cellSpacing="0" role="presentation"><tbody style="width:100%"><tr style="width:100%"><td data-id="__react-email-column" style="padding:40px 36px 32px"><table align="center" width="100%" border="0" cellPadding="0" cellSpacing="0" role="presentation"><tbody><tr><td><hr style="width:32px;border:0;border-top:3px solid #00897b;margin:0 0 16px"/><p style="font-size:13px;line-height:20px;color:#334155;font-weight:700;letter-spacing:1px;margin:0 0 32px;text-transform:uppercase;margin-top:0;margin-right:0;margin-bottom:32px;margin-left:0">{{ project_name }}</p></td></tr></tbody></table><table align="center" width="100%" border="0" cellPadding="0" cellSpacing="0" role="presentation"><tbody><tr><td><h1 style="color:#17212b;font-size:26px;font-weight:700;letter-spacing:-0.3px;line-height:34px;margin:0 0 20px">An item is now yours</h1><p style="font-size:15px;line-height:26px;color:#334155;margin:0 0 18px;margin-top:0;margin-right:0;margin-bottom:18px;margin-left:0">Hi,</p><p style="font-size:15px;line-height:26px;color:#334155;margin:0 0 18px;margin-top:0;margin-right:0;margin-bottom:18px;margin-left:0">You are now the owner of an item on <!-- -->{{ project_name }}<!-- -->:</p><table align="center" width="100%" border="0" cellPadding="0" cellSpacing="0" role="presentation" style="background-color:#f2f8f7;border-left:3px solid #00897b;margin:24px 0 28px;padding:6px 18px"><tbody><tr><td><p style="font-size:14px;line-height:24px;margin:12px 0;margin-top:12px;margin-right:0;margin-bottom:12px;margin-left:0"><span style="color:#64748b;font-size:11px;font-weight:700;letter-spacing:1px;line-height:16px;text-transform:uppercase">Item</span><br/><span style="color:#1e293b;font-family:Consolas, &quot;Courier New&quot;, monospace;font-size:14px;font-weight:700;line-height:22px;word-break:break-all">{{ item_title }}</span></p><p style="font-size:14px;line-height:24px;margin:12px 0;margin-top:12px;margin-right:0;margin-bottom:12px;margin-left:0"><span style="color:#64748b;font-size:11px;font-weight:700;letter-spacing:1px;line-height:16px;text-transform:uppercase">Handed over by</span><br/><span style="color:#1e293b;font-family:Consolas, &quot;Courier New&quot;, monospace;font-size:14px;font-weight:700;line-height:22px;word-break:break-all">{{ transferred_by }}</span></p></td></tr></tbody></table><p style="font-size:15px;line-height:26px;color:#334155;margin:0 0 18px;margin-top:0;margin-right:0;margin-bottom:18px;margin-left:0">Sign in to your dashboard to see it:</p><a href="{{ link }}" style="line-height:20px;text-decoration:none;display:inline-block;max-width:100%;mso-padding-alt:0px;background-color:#00796b;border-radius:6px;color:#ffffff;font-size:14px;font-weight:700;margin:8px 0 28px;padding:13px 28px;text-align:center;padding-top:13px;padding-right:28px;padding-bottom:13px;padding-left:28px" target="_blank"><span><!--[if mso]><i style="mso-font-width:466.6666666666667%;mso-text-raise:19.5" hidden>&#8202;&#8202;&#8202;</i><![endif]--></span><span style="max-width:100%;display:inline-block;line-height:120%;mso-padding-alt:0px;mso-text-raise:9.75px">Go to Dashboard</span><span><!--[if mso]><i style="mso-font-width:466.6666666666667%" hidden>&#8202;&#8202;&#8202;&#8203;</i><![endif]--></span></a><p style="font-size:14px;line-height:23px;color:#64748b;margin:0 0 16px;margin-top:0;margin-right:0;margin-bottom:16px;margin-left:0">Or copy and paste this link into your browser:<br/><a href="{{ link }}" style="color:#00695c;text-decoration-line:none;text-decoration:underline;word-break:break-all" target="_blank">{{ link }}</a></p></td></tr></tbody></table><hr style="width:100%;border:0;border-top:1px solid #dce7e5;margin:36px 0 18px"/><table align="center" width="100%" border="0" cellPadding="0" cellSpacing="0" role="presentation"><tbody><tr><td><p style="font-size:12px;line-height:20px;color:#64748b;margin:0;margin-top:0;margin-bottom:0;margin-left:0;margin-right:0">© <!-- -->2026<!-- --> <!-- -->{{ project_name }}<!-- -->. All rights reserved.</p><p style="font-size:12px;line-height:20px;color:#64748b;margin:0;margin-top:0;margin-bottom:0;margin-left:0;margin-right:0">You can switch these mails off in your settings.</p></td></tr></tbody></table></td></tr></tbody></table></td></tr></tbody></table></td></tr></tbody></table><!--/$--></body></html>
+\ No newline at end of file
+diff --git a/backend/app/email-templates/items_due.html b/backend/app/email-templates/items_due.html
+new file mode 100644
+index 0000000..1a29e1a
+--- /dev/null
++++ b/backend/app/email-templates/items_due.html
+@@ -0,0 +1 @@
++<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd"><html dir="ltr" lang="en"><head><meta name="viewport" content="width=device-width, initial-scale=1.0"/><meta content="text/html; charset=UTF-8" http-equiv="Content-Type"/><meta name="x-apple-disable-message-reformatting"/><title>{{ project_name }} - Items that are due</title></head><body style="background-color:#f4f7f6;margin:0;padding:0"><!--$--><!--html--><!--head--><div style="display:none;overflow:hidden;line-height:1px;opacity:0;max-height:0;max-width:0" data-skip-in-text="true">Items on {{ project_name }} are due<div> ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿ ‌​‍‎‏﻿</div></div><!--body--><table border="0" width="100%" cellPadding="0" cellSpacing="0" role="presentation" align="center"><tbody><tr><td style="background-color:#f4f7f6;color:#1e293b;font-family:-apple-system, BlinkMacSystemFont, &quot;Segoe UI&quot;, Helvetica, Arial, sans-serif;margin:0;padding:32px 12px"><table align="center" width="100%" border="0" cellPadding="0" cellSpacing="0" role="presentation" style="max-width:560px;background-color:#ffffff;border:1px solid #dce7e5;border-radius:8px;box-sizing:border-box;margin:0 auto;width:100%"><tbody><tr style="width:100%"><td><table align="center" width="100%" border="0" cellPadding="0" cellSpacing="0" role="presentation"><tbody style="width:100%"><tr style="width:100%"><td data-id="__react-email-column" style="padding:40px 36px 32px"><table align="center" width="100%" border="0" cellPadding="0" cellSpacing="0" role="presentation"><tbody><tr><td><hr style="width:32px;border:0;border-top:3px solid #00897b;margin:0 0 16px"/><p style="font-size:13px;line-height:20px;color:#334155;font-weight:700;letter-spacing:1px;margin:0 0 32px;text-transform:uppercase;margin-top:0;margin-right:0;margin-bottom:32px;margin-left:0">{{ project_name }}</p></td></tr></tbody></table><table align="center" width="100%" border="0" cellPadding="0" cellSpacing="0" role="presentation"><tbody><tr><td><h1 style="color:#17212b;font-size:26px;font-weight:700;letter-spacing:-0.3px;line-height:34px;margin:0 0 20px">Items are due</h1><p style="font-size:15px;line-height:26px;color:#334155;margin:0 0 18px;margin-top:0;margin-right:0;margin-bottom:18px;margin-left:0">Hi,</p><p style="font-size:15px;line-height:26px;color:#334155;margin:0 0 18px;margin-top:0;margin-right:0;margin-bottom:18px;margin-left:0">These items on <!-- -->{{ project_name }}<!-- --> are overdue or due today:</p><table align="center" width="100%" border="0" cellPadding="0" cellSpacing="0" role="presentation" style="background-color:#f2f8f7;border-left:3px solid #00897b;margin:24px 0 28px;padding:6px 18px"><tbody><tr><td>{% for item in items %}<p style="font-size:14px;line-height:24px;margin:12px 0;margin-top:12px;margin-right:0;margin-bottom:12px;margin-left:0"><span style="color:#64748b;font-size:11px;font-weight:700;letter-spacing:1px;line-height:16px;text-transform:uppercase">{{ item.due_on }}</span><br/><span style="color:#1e293b;font-family:Consolas, &quot;Courier New&quot;, monospace;font-size:14px;font-weight:700;line-height:22px;word-break:break-all">{{ item.title }}</span></p>{% endfor %}</td></tr></tbody></table><p style="font-size:15px;line-height:26px;color:#334155;margin:0 0 18px;margin-top:0;margin-right:0;margin-bottom:18px;margin-left:0">Sign in to your dashboard to see them:</p><a href="{{ link }}" style="line-height:20px;text-decoration:none;display:inline-block;max-width:100%;mso-padding-alt:0px;background-color:#00796b;border-radius:6px;color:#ffffff;font-size:14px;font-weight:700;margin:8px 0 28px;padding:13px 28px;text-align:center;padding-top:13px;padding-right:28px;padding-bottom:13px;padding-left:28px" target="_blank"><span><!--[if mso]><i style="mso-font-width:466.6666666666667%;mso-text-raise:19.5" hidden>&#8202;&#8202;&#8202;</i><![endif]--></span><span style="max-width:100%;display:inline-block;line-height:120%;mso-padding-alt:0px;mso-text-raise:9.75px">Go to Dashboard</span><span><!--[if mso]><i style="mso-font-width:466.6666666666667%" hidden>&#8202;&#8202;&#8202;&#8203;</i><![endif]--></span></a><p style="font-size:14px;line-height:23px;color:#64748b;margin:0 0 16px;margin-top:0;margin-right:0;margin-bottom:16px;margin-left:0">Or copy and paste this link into your browser:<br/><a href="{{ link }}" style="color:#00695c;text-decoration-line:none;text-decoration:underline;word-break:break-all" target="_blank">{{ link }}</a></p></td></tr></tbody></table><hr style="width:100%;border:0;border-top:1px solid #dce7e5;margin:36px 0 18px"/><table align="center" width="100%" border="0" cellPadding="0" cellSpacing="0" role="presentation"><tbody><tr><td><p style="font-size:12px;line-height:20px;color:#64748b;margin:0;margin-top:0;margin-bottom:0;margin-left:0;margin-right:0">© <!-- -->2026<!-- --> <!-- -->{{ project_name }}<!-- -->. All rights reserved.</p><p style="font-size:12px;line-height:20px;color:#64748b;margin:0;margin-top:0;margin-bottom:0;margin-left:0;margin-right:0">You can switch these mails off in your settings.</p></td></tr></tbody></table></td></tr></tbody></table></td></tr></tbody></table></td></tr></tbody></table><!--/$--></body></html>
+\ No newline at end of file
+diff --git a/backend/app/models.py b/backend/app/models.py
+index 4e9ccab..b7d24b2 100644
+--- a/backend/app/models.py
++++ b/backend/app/models.py
+@@ -229,6 +229,23 @@ class ItemSharesPublic(SQLModel):
+     count: int
+ 
+ 
++# Properties to receive when handing an item to somebody else
++class ItemTransfer(SQLModel):
++    email: EmailStr = Field(max_length=255)
++
++
++# Where somebody stands, in numbers
++class OverviewPublic(SQLModel):
++    items: int
++    overdue: int
++    due_this_week: int
++    new_comments: int
++
++
++class RemindersSent(SQLModel):
++    sent: int
++
++
+ # Properties to return via API, id is always required
+ class ItemPublic(ItemBase):
+     id: uuid.UUID
+@@ -267,6 +284,7 @@ class ItemEventAction(StrEnum):
+     restored = "restored"
+     commented = "commented"
+     comment_deleted = "comment_deleted"
++    transferred = "transferred"
+ 
+ 
+ # History entries that only those may see who may see the item's comments
+diff --git a/backend/app/utils.py b/backend/app/utils.py
+index 796e893..fe473b4 100644
+--- a/backend/app/utils.py
++++ b/backend/app/utils.py
+@@ -37,7 +37,10 @@ def send_email(
+     email_to: str,
+     subject: str = "",
+     html_content: str = "",
+-) -> None:
++) -> bool:
++    """
++    Return whether the mail server accepted the mail: a refusal does not raise.
++    """
+     assert settings.emails_enabled, "no provided configuration for email variables"
+     assert settings.EMAILS_FROM_EMAIL  # For type checker
+     message = emails.message.Message(
+@@ -56,6 +59,7 @@ def send_email(
+         smtp_options["password"] = settings.SMTP_PASSWORD
+     response = message.send(to=email_to, smtp=smtp_options)
+     logger.info(f"send email result: {response}")
++    return bool(response and response.success)
+ 
+ 
+ def generate_test_email(email_to: str) -> EmailData:
+@@ -163,6 +167,46 @@ def generate_item_assigned_email(
+     return EmailData(html_content=html_content, subject=" ".join(subject.split()))
+ 
+ 
++def generate_item_transferred_email(
++    *, email_to: str, item_title: str, transferred_by: str
++) -> EmailData:
++    project_name = settings.PROJECT_NAME
++    subject = f'{project_name} - {transferred_by} handed "{item_title}" over to you'
++    # The template is not autoescaped, and title and name are user input
++    html_content = render_email_template(
++        template_name="item_transferred.html",
++        context={
++            "project_name": settings.PROJECT_NAME,
++            "item_title": html.escape(item_title),
++            "transferred_by": html.escape(transferred_by),
++            "email": email_to,
++            "link": settings.FRONTEND_HOST,
++        },
++    )
++    # A subject is a single header line
++    return EmailData(html_content=html_content, subject=" ".join(subject.split()))
++
++
++def generate_items_due_email(*, items: list[tuple[str, date]]) -> EmailData:
++    """
++    The reminder listing `(title, due_on)` of the items.
++    """
++    subject = f"{settings.PROJECT_NAME} - Items that are due"
++    # The template is not autoescaped, and the titles are user input
++    html_content = render_email_template(
++        template_name="items_due.html",
++        context={
++            "project_name": settings.PROJECT_NAME,
++            "items": [
++                {"title": html.escape(title), "due_on": due_on.isoformat()}
++                for title, due_on in items
++            ],
++            "link": settings.FRONTEND_HOST,
++        },
++    )
++    return EmailData(html_content=html_content, subject=subject)
++
++
+ def generate_password_reset_token(email: str) -> str:
+     delta = timedelta(hours=settings.EMAIL_RESET_TOKEN_EXPIRE_HOURS)
+     now = datetime.now(UTC)
+diff --git a/backend/tests/api/routes/test_archive.py b/backend/tests/api/routes/test_archive.py
+index c90cd17..ab76b0a 100644
+--- a/backend/tests/api/routes/test_archive.py
++++ b/backend/tests/api/routes/test_archive.py
+@@ -42,6 +42,7 @@ WRITING: dict[tuple[str, str], dict[str, Any]] = {
+     ("post", "/items/{id}/restore"): {},
+     ("post", "/items/{id}/shares"): {"json": {"permission": "edit"}},
+     ("delete", "/items/{id}/shares/{user_id}"): {},
++    ("post", "/items/{id}/transfer"): {"json": {"email": "no@example.com"}},
+     ("post", "/items/{id}/comments"): {"json": {"text": "more"}},
+     ("delete", "/items/{id}/comments/{comment_id}"): {},
+ }
+@@ -382,6 +383,8 @@ def test_frozen_for_writing(
+         ("owner", "post", "/shares", {"email": "{stranger}", "permission": "view"}),
+         ("owner", "post", "/shares", {"email": "{owner}", "permission": "view"}),
+         ("owner", "post", "/shares", {"email": "no@example.com", "permission": "view"}),
++        ("owner", "post", "/transfer", {"email": "{owner}"}),
++        ("owner", "post", "/transfer", {"email": "no@example.com"}),
+     ],
+ )
+ def test_frozen_before_anything_else(
+diff --git a/backend/tests/api/routes/test_item_history.py b/backend/tests/api/routes/test_item_history.py
+index 2a5dfe0..e0f3821 100644
+--- a/backend/tests/api/routes/test_item_history.py
++++ b/backend/tests/api/routes/test_item_history.py
+@@ -389,6 +389,7 @@ def test_writing_operations_are_known() -> None:
+         ("DELETE", "/items/{id}"),  # the history goes with the item
+         ("POST", "/items/{id}/shares"),  # shared, permission_changed
+         ("DELETE", "/items/{id}/shares/{user_id}"),  # unshared
++        ("POST", "/items/{id}/transfer"),  # transferred
+         ("POST", "/items/{id}/comments"),  # commented
+         ("DELETE", "/items/{id}/comments/{comment_id}"),  # comment_deleted
+         ("DELETE", "/users/me"),  # unshared
+diff --git a/backend/tests/api/routes/test_new_api_rules.py b/backend/tests/api/routes/test_new_api_rules.py
+index faf5d98..2b86702 100644
+--- a/backend/tests/api/routes/test_new_api_rules.py
++++ b/backend/tests/api/routes/test_new_api_rules.py
+@@ -23,7 +23,12 @@ EXISTING = {
+ 
+ 
+ # POSTs that change something which exists, so there is no 201 to answer
+-CREATE_NOTHING = {"/items/{id}/archive", "/items/{id}/restore"}
++CREATE_NOTHING = {
++    "/items/{id}/archive",
++    "/items/{id}/restore",
++    "/items/{id}/transfer",
++    "/overview/reminders",
++}
+ 
+ 
+ def new_operations() -> list[tuple[str, str, dict]]:  # type: ignore[type-arg]
+diff --git a/backend/tests/api/routes/test_overview.py b/backend/tests/api/routes/test_overview.py
+new file mode 100644
+index 0000000..d3820c6
+--- /dev/null
++++ b/backend/tests/api/routes/test_overview.py
+@@ -0,0 +1,308 @@
++import uuid
++from collections.abc import Generator
++from datetime import UTC, date, datetime, timedelta
++from typing import Any
++from unittest.mock import MagicMock, patch
++from zoneinfo import ZoneInfo
++
++import pytest
++from fastapi.testclient import TestClient
++from sqlmodel import Session
++
++from app.core.config import settings
++from app.models import Item, ItemComment, ItemShare, SharePermission, User
++from app.utils import send_email
++from tests.api.routes.test_comments import make_user
++from tests.utils.user import authentication_token_from_email
++
++API = settings.API_V1_STR
++# Already 16 June on Kiritimati (UTC+14), still 14 June on Pago Pago (UTC-11)
++NOW = datetime(2030, 6, 15, 10, 30, tzinfo=UTC)
++TODAY = date(2030, 6, 15)
++
++
++def day(offset: int) -> date:
++    return TODAY + timedelta(days=offset)
++
++
++@pytest.fixture(autouse=True)
++def clock() -> Generator[None]:
++    with patch("app.models.get_datetime_utc", return_value=NOW):
++        yield
++
++
++@pytest.fixture(autouse=True)
++def mail() -> Generator[MagicMock]:
++    with (
++        patch("app.api.routes.overview.send_email", return_value=True) as send,
++        patch("app.core.config.settings.SMTP_HOST", "smtp.example.com"),
++        patch("app.core.config.settings.EMAILS_FROM_EMAIL", "info@example.com"),
++    ):
++        yield send
++
++
++def person(db: Session, **fields: Any) -> User:
++    user = make_user(db)
++    user.sqlmodel_update(fields)
++    db.add(user)
++    db.commit()
++    db.refresh(user)
++    return user
++
++
++def headers(client: TestClient, db: Session, user: User) -> dict[str, str]:
++    return authentication_token_from_email(client=client, email=user.email, db=db)
++
++
++def item(db: Session, owner: User, **fields: Any) -> uuid.UUID:
++    new = Item(**{"title": "t", **fields}, owner_id=owner.id)
++    db.add(new)
++    db.commit()
++    return new.id
++
++
++def share(db: Session, item_id: uuid.UUID, user: User) -> None:
++    db.add(ItemShare(item_id=item_id, user_id=user.id, permission=SharePermission.edit))
++    db.commit()
++
++
++def comment(
++    db: Session, item_id: uuid.UUID, author: User | None, at: datetime = NOW
++) -> None:
++    author_id = author.id if author else None
++    db.add(ItemComment(item_id=item_id, author_id=author_id, text="x", created_at=at))
++    db.commit()
++
++
++def overview(client: TestClient, db: Session, user: User) -> dict[str, int]:
++    response = client.get(f"{API}/overview/", headers=headers(client, db, user))
++    assert response.status_code == 200, response.text
++    data: dict[str, int] = response.json()
++    return data
++
++
++@pytest.mark.parametrize("is_superuser", [False, True])
++def test_counts_items(client: TestClient, db: Session, is_superuser: bool) -> None:
++    me = person(db, is_superuser=is_superuser)
++    other = person(db)
++    item(db, me)
++    share(db, item(db, other), me)
++    item(db, other)
++    item(db, me, archived_at=NOW)
++    share(db, item(db, other, archived_at=NOW), me)
++
++    assert overview(client, db, me) == {
++        "items": 2,
++        "overdue": 0,
++        "due_this_week": 0,
++        "new_comments": 0,
++    }
++
++
++def test_counts_due_items(client: TestClient, db: Session) -> None:
++    me, other = person(db), person(db)
++    for offset in (-30, -1):
++        item(db, me, assignee_id=me.id, due_on=day(offset))
++    for offset in (0, 1, 6):
++        item(db, me, assignee_id=me.id, due_on=day(offset))
++    item(db, me, assignee_id=me.id, due_on=day(7))
++    item(db, me, assignee_id=me.id)
++    for offset in (-1, 0):
++        # Mine, but somebody else's to do, or nobody's
++        item(db, me, assignee_id=other.id, due_on=day(offset))
++        item(db, me, due_on=day(offset))
++        item(db, me, assignee_id=me.id, due_on=day(offset), archived_at=NOW)
++
++    result = overview(client, db, me)
++    assert (result["overdue"], result["due_this_week"]) == (2, 3)
++
++
++@pytest.mark.parametrize(
++    "zone,expected", [("Pacific/Pago_Pago", (0, 1)), ("Pacific/Kiritimati", (1, 0))]
++)
++def test_counts_by_the_callers_day(
++    client: TestClient, db: Session, zone: str, expected: tuple[int, int]
++) -> None:
++    me = person(db, time_zone=zone)
++    item(db, me, assignee_id=me.id, due_on=TODAY)
++
++    result = overview(client, db, me)
++    assert (result["overdue"], result["due_this_week"]) == expected
++
++
++@pytest.mark.parametrize("zone", ["UTC", "Pacific/Kiritimati"])
++def test_counts_comments_of_seven_days(
++    client: TestClient, db: Session, zone: str
++) -> None:
++    me = person(db, time_zone=zone)
++    other = person(db)
++    mine = item(db, me)
++    today = NOW.astimezone(ZoneInfo(zone)).date()
++    start = datetime.combine(
++        today - timedelta(days=6), datetime.min.time(), ZoneInfo(zone)
++    )
++    comment(db, mine, other, start)
++    comment(db, mine, other, start - timedelta(seconds=1))
++
++    assert overview(client, db, me)["new_comments"] == 1
++
++
++@pytest.mark.parametrize("is_superuser", [False, True])
++def test_counts_comments_of_others_on_my_items(
++    client: TestClient, db: Session, is_superuser: bool
++) -> None:
++    me = person(db, is_superuser=is_superuser)
++    other = person(db)
++    mine = item(db, me)
++    shared = item(db, other)
++    share(db, shared, me)
++    comment(db, mine, other)
++    comment(db, mine, None)
++    comment(db, shared, other)
++    comment(db, mine, me)
++    comment(db, item(db, other), other)
++    comment(db, item(db, me, archived_at=NOW), other)
++
++    assert overview(client, db, me)["new_comments"] == 3
++
++
++def remind(client: TestClient, db: Session, caller: User | None = None) -> int:
++    caller = caller or person(db, is_superuser=True)
++    response = client.post(
++        f"{API}/overview/reminders", headers=headers(client, db, caller)
++    )
++    assert response.status_code == 200, response.text
++    sent: int = response.json()["sent"]
++    return sent
++
++
++def mails_to(mail: MagicMock, user: User) -> list[dict[str, Any]]:
++    return [
++        call.kwargs
++        for call in mail.call_args_list
++        if call.kwargs["email_to"] == user.email
++    ]
++
++
++def test_reminder_is_for_superusers(
++    client: TestClient, db: Session, mail: MagicMock
++) -> None:
++    me = person(db)
++    item(db, me, assignee_id=me.id, due_on=day(-1))
++
++    response = client.post(f"{API}/overview/reminders", headers=headers(client, db, me))
++    assert response.status_code == 403
++    mail.assert_not_called()
++
++
++def test_reminder_lists_what_is_due(
++    client: TestClient, db: Session, mail: MagicMock
++) -> None:
++    me, other, later = person(db), person(db), person(db)
++    item(db, other, title="<today>", assignee_id=me.id, due_on=TODAY)
++    item(db, me, title="old one", assignee_id=me.id, due_on=day(-9))
++    item(db, me, title="tomorrow", assignee_id=me.id, due_on=day(1))
++    item(db, me, title="archived", assignee_id=me.id, due_on=TODAY, archived_at=NOW)
++    item(db, me, title="not mine", assignee_id=other.id, due_on=TODAY)
++    item(db, later, assignee_id=later.id, due_on=day(1))
++    item(db, later, assignee_id=later.id)
++
++    sent = remind(client, db)
++
++    assert sent == mail.call_count
++    assert mails_to(mail, later) == []
++    [message] = mails_to(mail, me)
++    html = message["html_content"]
++    assert html.index("old one") < html.index("&lt;today&gt;")
++    assert day(-9).isoformat() in html and TODAY.isoformat() in html
++    for absent in ("<today>", "tomorrow", "archived", "not mine", "{%", "{{"):
++        assert absent not in html
++    assert settings.FRONTEND_HOST in html
++    assert message["subject"] == f"{settings.PROJECT_NAME} - Items that are due"
++    [theirs] = mails_to(mail, other)
++    assert "not mine" in theirs["html_content"]
++
++    mail.reset_mock()
++    remind(client, db)
++    assert len(mails_to(mail, me)) == 1
++
++
++def test_reminder_uses_the_recipients_day(
++    client: TestClient, db: Session, mail: MagicMock
++) -> None:
++    behind = person(db, time_zone="Pacific/Pago_Pago")
++    ahead = person(db, time_zone="Pacific/Kiritimati")
++    for user in (behind, ahead):
++        item(db, user, assignee_id=user.id, due_on=TODAY)
++
++    remind(client, db, person(db, is_superuser=True, time_zone="Pacific/Kiritimati"))
++
++    assert mails_to(mail, behind) == []
++    assert len(mails_to(mail, ahead)) == 1
++
++
++@pytest.mark.parametrize(
++    "fields", [{"email_notifications": False}, {"is_active": False}]
++)
++def test_reminder_leaves_out(
++    client: TestClient, db: Session, mail: MagicMock, fields: dict[str, bool]
++) -> None:
++    user = person(db)
++    item(db, user, assignee_id=user.id, due_on=TODAY)
++    user.sqlmodel_update(fields)
++    db.add(user)
++    db.commit()
++    db.refresh(user)
++
++    remind(client, db)
++
++    assert mails_to(mail, user) == []
++
++
++def test_reminder_reaches_the_calling_superuser(
++    client: TestClient, db: Session, mail: MagicMock
++) -> None:
++    boss = person(db, is_superuser=True)
++    item(db, boss, assignee_id=boss.id, due_on=TODAY)
++
++    remind(client, db, boss)
++
++    assert len(mails_to(mail, boss)) == 1
++
++
++def test_reminder_survives_bad_addresses(
++    client: TestClient, db: Session, mail: MagicMock
++) -> None:
++    broken, refused, fine = person(db), person(db), person(db)
++    for user in (broken, refused, fine):
++        item(db, user, assignee_id=user.id, due_on=TODAY)
++
++    def deliver(*, email_to: str, **_: str) -> bool:
++        if email_to == broken.email:
++            raise OSError("boom")
++        return email_to != refused.email
++
++    mail.side_effect = deliver
++
++    sent = remind(client, db)
++
++    assert len(mails_to(mail, fine)) == 1
++    assert sent == mail.call_count - 2
++
++
++def test_reminder_without_mail_configuration(
++    client: TestClient, db: Session, mail: MagicMock
++) -> None:
++    me = person(db)
++    item(db, me, assignee_id=me.id, due_on=TODAY)
++
++    with patch("app.core.config.settings.SMTP_HOST", None):
++        assert remind(client, db) == 0
++    mail.assert_not_called()
++
++
++@pytest.mark.parametrize("success", [True, False])
++def test_reminder_counts_only_accepted_mails(success: bool) -> None:
++    """`send_email` says whether the server took the mail."""
++    with patch("emails.message.Message.send", return_value=MagicMock(success=success)):
++        assert send_email(email_to="a@example.com") is success
+diff --git a/backend/tests/api/routes/test_transfer.py b/backend/tests/api/routes/test_transfer.py
+new file mode 100644
+index 0000000..5e47a00
+--- /dev/null
++++ b/backend/tests/api/routes/test_transfer.py
+@@ -0,0 +1,311 @@
++import threading
++import uuid
++from collections.abc import Generator
++from datetime import date
++from typing import Any
++from unittest.mock import MagicMock, patch
++
++import pytest
++from fastapi.testclient import TestClient
++from httpx import Response
++from sqlmodel import Session, col, select
++
++from app import crud
++from app.core.config import settings
++from app.core.db import engine
++from app.models import (
++    Item,
++    ItemComment,
++    ItemEvent,
++    ItemEventAction,
++    ItemShare,
++    SharePermission,
++    User,
++    get_datetime_utc,
++)
++from tests.api.routes.test_comments import make_user
++from tests.utils.user import authentication_token_from_email
++
++API = settings.API_V1_STR
++
++
++@pytest.fixture(autouse=True)
++def mail() -> Generator[MagicMock]:
++    with (
++        patch("app.api.routes.items.send_email") as send,
++        patch("app.core.config.settings.SMTP_HOST", "smtp.example.com"),
++        patch("app.core.config.settings.EMAILS_FROM_EMAIL", "info@example.com"),
++    ):
++        yield send
++
++
++class World:
++    def __init__(self, client: TestClient, db: Session) -> None:
++        self.client = client
++        self.db = db
++        self.owner = make_user(db, full_name="Olive <Owner>")
++        self.new = make_user(db)
++        self.editor = make_user(db)
++        self.viewer = make_user(db)
++        self.stranger = make_user(db)
++        self.boss = make_user(db)
++        self.boss.is_superuser = True
++        db.add(self.boss)
++        item = Item(
++            title="<Fence>",
++            owner_id=self.owner.id,
++            assignee_id=self.editor.id,
++            due_on=date(2030, 1, 2),
++        )
++        db.add(item)
++        db.commit()
++        self.item_id = item.id
++        for user, permission in (
++            (self.editor, SharePermission.edit),
++            (self.viewer, SharePermission.view),
++            (self.new, SharePermission.view),
++        ):
++            db.add(ItemShare(item_id=item.id, user_id=user.id, permission=permission))
++        db.add(ItemComment(item_id=item.id, author_id=self.editor.id, text="hi"))
++        db.commit()
++        for user in (self.owner, self.new, self.editor, self.viewer, self.boss):
++            db.refresh(user)
++
++    def headers(self, user: User) -> dict[str, str]:
++        return authentication_token_from_email(
++            client=self.client, email=user.email, db=self.db
++        )
++
++    def transfer(
++        self, who: User, to: str | None = None, item_id: uuid.UUID | None = None
++    ) -> Response:
++        return self.client.post(
++            f"{API}/items/{item_id or self.item_id}/transfer",
++            headers=self.headers(who),
++            json={"email": to or self.new.email},
++        )
++
++    def state(self) -> tuple[Any, ...]:
++        self.db.expire_all()
++        item = self.db.get(Item, self.item_id)
++        assert item
++        shares = self.db.exec(
++            select(ItemShare).where(ItemShare.item_id == self.item_id)
++        ).all()
++        events = self.db.exec(
++            select(ItemEvent)
++            .where(ItemEvent.item_id == self.item_id)
++            .order_by(col(ItemEvent.at))
++        ).all()
++        result = (
++            item.owner_id,
++            item.assignee_id,
++            item.due_on,
++            {share.user_id: share.permission for share in shares},
++            [(event.action, event.actor_id) for event in events],
++        )
++        self.db.commit()
++        return result
++
++
++@pytest.fixture
++def world(client: TestClient, db: Session) -> World:
++    return World(client, db)
++
++
++@pytest.mark.parametrize("by_superuser", [False, True])
++def test_hand_over(world: World, by_superuser: bool) -> None:
++    actor = world.boss if by_superuser else world.owner
++
++    response = world.transfer(actor)
++
++    assert response.status_code == 200, response.text
++    body = response.json()
++    assert body["id"] == str(world.item_id)
++    assert body["owner_id"] == str(world.new.id)
++    assert body["access"] == ("owner" if by_superuser else "edit")
++    assert world.state() == (
++        world.new.id,
++        world.editor.id,
++        date(2030, 1, 2),
++        {
++            world.owner.id: "edit",
++            world.editor.id: "edit",
++            world.viewer.id: "view",
++        },
++        [(ItemEventAction.transferred, actor.id)],
++    )
++    comments = world.client.get(
++        f"{API}/items/{world.item_id}/comments", headers=world.headers(world.new)
++    )
++    assert comments.json()["count"] == 1
++
++
++@pytest.mark.parametrize("who", ["editor", "viewer", "stranger"])
++def test_only_owner_and_superuser(world: World, who: str) -> None:
++    before = world.state()
++
++    # An unknown address: refused before it is looked up
++    response = world.transfer(getattr(world, who), "no@example.com")
++
++    assert response.status_code == 403
++    assert response.json() == {"detail": "Not enough permissions"}
++    assert world.state() == before
++
++
++def test_unknown_item(world: World) -> None:
++    response = world.transfer(world.owner, item_id=uuid.uuid4())
++    assert response.status_code == 404
++    assert response.json() == {"detail": "Item not found"}
++
++
++@pytest.mark.parametrize("case", ["unknown", "deactivated", "owner"])
++def test_refused_addresses(world: World, case: str) -> None:
++    address = {"unknown": "no@example.com", "owner": world.owner.email}.get(
++        case, world.new.email
++    )
++    if case == "deactivated":
++        world.new.is_active = False
++        world.db.add(world.new)
++        world.db.commit()
++    before = world.state()
++
++    response = world.transfer(world.boss, address)
++
++    if case == "owner":
++        assert response.status_code == 400
++        assert response.json() == {"detail": "Item already belongs to this user"}
++    else:
++        assert response.status_code == 404
++        assert response.json() == {"detail": "User not found"}
++    assert world.state() == before
++
++
++def test_archived_item_stays(world: World) -> None:
++    item = world.db.get(Item, world.item_id)
++    assert item
++    item.archived_at = get_datetime_utc()
++    world.db.add(item)
++    world.db.commit()
++    before = world.state()
++
++    response = world.transfer(world.boss, "no@example.com")
++
++    assert response.status_code == 409
++    assert response.json() == {"detail": "Item is archived"}
++    assert world.state() == before
++
++
++def test_concurrent_transfers(world: World) -> None:
++    headers = world.headers(world.boss)
++    targets = [world.new, world.stranger]
++    emails = [user.email for user in targets]
++    ids = {user.id for user in targets}
++    url = f"{API}/items/{world.item_id}/transfer"
++    responses: list[Response] = []
++
++    def run(email: str) -> None:
++        responses.append(world.client.post(url, headers=headers, json={"email": email}))
++
++    threads = [threading.Thread(target=run, args=(email,)) for email in emails]
++    with Session(engine) as blocker:
++        # Both are under way before either can change the item
++        blocker.get(Item, world.item_id, with_for_update=True)
++        for thread in threads:
++            thread.start()
++        for thread in threads:
++            thread.join(timeout=1)
++    for thread in threads:
++        thread.join(timeout=30)
++
++    assert [response.status_code for response in responses] == [200, 200]
++    owner_id, _, _, shares, events = world.state()
++    assert owner_id in ids
++    assert owner_id not in shares
++    # The one who was owner in between keeps it too
++    assert (ids - {owner_id}) <= set(shares)
++    assert shares[world.owner.id] == "edit"
++    assert len(events) == 2
++
++
++def test_previous_owner_cannot_delete_meanwhile(world: World) -> None:
++    headers = world.headers(world.owner)
++    url = f"{API}/items/{world.item_id}"
++    responses: list[Response] = []
++    thread = threading.Thread(
++        target=lambda: responses.append(world.client.delete(url, headers=headers))
++    )
++    with Session(engine) as session:
++        item = session.get(Item, world.item_id, with_for_update={"key_share": True})
++        assert item
++        thread.start()
++        thread.join(timeout=1)
++        crud.transfer_item(
++            session=session,
++            db_item=item,
++            new_owner_id=world.new.id,
++            actor_id=world.owner.id,
++        )
++    thread.join(timeout=30)
++
++    assert [response.status_code for response in responses] == [403]
++    assert world.state()[0] == world.new.id
++
++
++def test_mail_to_the_new_owner(world: World, mail: MagicMock) -> None:
++    assert world.transfer(world.owner).status_code == 200
++
++    mail.assert_called_once()
++    message = mail.call_args.kwargs
++    assert message["email_to"] == world.new.email
++    assert message["subject"] == (
++        f'{settings.PROJECT_NAME} - Olive <Owner> handed "<Fence>" over to you'
++    )
++    html = message["html_content"]
++    assert "&lt;Fence&gt;" in html and "Olive &lt;Owner&gt;" in html
++    assert "<Fence>" not in html and world.owner.email not in html
++    assert settings.FRONTEND_HOST in html
++
++
++def test_mail_names_the_superuser_who_did_it(world: World, mail: MagicMock) -> None:
++    assert world.transfer(world.boss).status_code == 200
++
++    message = mail.call_args.kwargs
++    name = world.boss.email.split("@")[0]
++    assert name in message["subject"] and name in message["html_content"]
++    assert "Olive" not in message["html_content"]
++    assert world.boss.email not in message["html_content"]
++
++
++@pytest.mark.parametrize("case", ["refused", "off", "own"])
++def test_no_mail(world: World, mail: MagicMock, case: str) -> None:
++    if case == "off":
++        world.new.email_notifications = False
++        world.db.add(world.new)
++        world.db.commit()
++    if case == "refused":
++        assert world.transfer(world.editor).status_code == 403
++    elif case == "own":
++        assert world.transfer(world.boss, world.boss.email).status_code == 200
++    else:
++        assert world.transfer(world.owner).status_code == 200
++    mail.assert_not_called()
++
++
++@pytest.mark.parametrize("problem", ["send", "render", "not configured"])
++def test_mail_problem_never_fails(world: World, mail: MagicMock, problem: str) -> None:
++    broken = {
++        "send": patch("app.api.routes.items.send_email", side_effect=OSError),
++        "render": patch(
++            "app.api.routes.items.generate_item_transferred_email",
++            side_effect=ValueError,
++        ),
++        "not configured": patch("app.core.config.settings.SMTP_HOST", None),
++    }[problem]
++    with broken:
++        response = world.transfer(world.owner)
++
++    assert response.status_code == 200
++    assert world.state()[0] == world.new.id
++    if problem == "not configured":
++        mail.assert_not_called()
+diff --git a/packages/react-email/emails/item_transferred.tsx b/packages/react-email/emails/item_transferred.tsx
+new file mode 100644
+index 0000000..af67f77
+--- /dev/null
++++ b/packages/react-email/emails/item_transferred.tsx
+@@ -0,0 +1,60 @@
++import { Text } from "@react-email/components"
++import { LinkButton } from "../ui/Button"
++import { Callout, Detail } from "../ui/Callout"
++import { Heading } from "../ui/Heading"
++import { Layout } from "../ui/Layout"
++import { Link } from "../ui/Link"
++
++type ItemTransferredProps = {
++  project_name: string
++  item_title: string
++  transferred_by: string
++  link: string
++}
++
++export default function ItemTransferred({
++  project_name = "{{ project_name }}",
++  item_title = "{{ item_title }}",
++  transferred_by = "{{ transferred_by }}",
++  link = "{{ link }}",
++}: ItemTransferredProps) {
++  return (
++    <Layout
++      title={`${project_name} - Item handed over`}
++      preview={`An item on ${project_name} is now yours`}
++      project_name={project_name}
++      switchable
++    >
++      <Heading>An item is now yours</Heading>
++      <Text style={bodyTextStyle}>Hi,</Text>
++      <Text style={bodyTextStyle}>
++        You are now the owner of an item on {project_name}:
++      </Text>
++      <Callout>
++        <Detail label="Item" value={item_title} />
++        <Detail label="Handed over by" value={transferred_by} />
++      </Callout>
++      <Text style={bodyTextStyle}>Sign in to your dashboard to see it:</Text>
++      <LinkButton href={link}>Go to Dashboard</LinkButton>
++      <Text style={supportingTextStyle}>
++        Or copy and paste this link into your browser:
++        <br />
++        <Link href={link}>{link}</Link>
++      </Text>
++    </Layout>
++  )
++}
++
++const bodyTextStyle = {
++  color: "#334155",
++  fontSize: "15px",
++  lineHeight: "26px",
++  margin: "0 0 18px",
++}
++
++const supportingTextStyle = {
++  color: "#64748b",
++  fontSize: "14px",
++  lineHeight: "23px",
++  margin: "0 0 16px",
++}
+diff --git a/packages/react-email/emails/items_due.tsx b/packages/react-email/emails/items_due.tsx
+new file mode 100644
+index 0000000..e995f19
+--- /dev/null
++++ b/packages/react-email/emails/items_due.tsx
+@@ -0,0 +1,57 @@
++import { Text } from "@react-email/components"
++import { LinkButton } from "../ui/Button"
++import { Callout, Detail } from "../ui/Callout"
++import { Heading } from "../ui/Heading"
++import { Layout } from "../ui/Layout"
++import { Link } from "../ui/Link"
++
++type ItemsDueProps = {
++  project_name: string
++  link: string
++}
++
++export default function ItemsDue({
++  project_name = "{{ project_name }}",
++  link = "{{ link }}",
++}: ItemsDueProps) {
++  return (
++    <Layout
++      title={`${project_name} - Items that are due`}
++      preview={`Items on ${project_name} are due`}
++      project_name={project_name}
++      switchable
++    >
++      <Heading>Items are due</Heading>
++      <Text style={bodyTextStyle}>Hi,</Text>
++      <Text style={bodyTextStyle}>
++        These items on {project_name} are overdue or due today:
++      </Text>
++      <Callout>
++        {"{% for item in items %}"}
++        <Detail label="{{ item.due_on }}" value="{{ item.title }}" />
++        {"{% endfor %}"}
++      </Callout>
++      <Text style={bodyTextStyle}>Sign in to your dashboard to see them:</Text>
++      <LinkButton href={link}>Go to Dashboard</LinkButton>
++      <Text style={supportingTextStyle}>
++        Or copy and paste this link into your browser:
++        <br />
++        <Link href={link}>{link}</Link>
++      </Text>
++    </Layout>
++  )
++}
++
++const bodyTextStyle = {
++  color: "#334155",
++  fontSize: "15px",
++  lineHeight: "26px",
++  margin: "0 0 18px",
++}
++
++const supportingTextStyle = {
++  color: "#64748b",
++  fontSize: "14px",
++  lineHeight: "23px",
++  margin: "0 0 16px",
++}
+diff --git a/specgraph/graph.json b/specgraph/graph.json
+index 40d6567..6a4ea56 100644
+--- a/specgraph/graph.json
++++ b/specgraph/graph.json
+@@ -336,6 +336,36 @@
+       "id": "TASK-08",
+       "path": "nodes/behaviors/TASK-08.json",
+       "expectedType": "behavior"
++    },
++    {
++      "id": "OVERVIEW",
++      "path": "nodes/features/OVERVIEW.json",
++      "expectedType": "feature"
++    },
++    {
++      "id": "HANDOVER",
++      "path": "nodes/features/HANDOVER.json",
++      "expectedType": "feature"
++    },
++    {
++      "id": "OVER-01",
++      "path": "nodes/behaviors/OVER-01.json",
++      "expectedType": "behavior"
++    },
++    {
++      "id": "OVER-02",
++      "path": "nodes/behaviors/OVER-02.json",
++      "expectedType": "behavior"
++    },
++    {
++      "id": "HAND-01",
++      "path": "nodes/behaviors/HAND-01.json",
++      "expectedType": "behavior"
++    },
++    {
++      "id": "HAND-02",
++      "path": "nodes/behaviors/HAND-02.json",
++      "expectedType": "behavior"
+     }
+   ]
+ }
+diff --git a/specgraph/nodes/behaviors/HAND-01.json b/specgraph/nodes/behaviors/HAND-01.json
+new file mode 100644
+index 0000000..15203d7
+--- /dev/null
++++ b/specgraph/nodes/behaviors/HAND-01.json
+@@ -0,0 +1,37 @@
++{
++  "$schema": "https://ursus.invalid/schemas/node.schema.json",
++  "id": "HAND-01",
++  "type": "behavior",
++  "title": "Hand an item to somebody else",
++  "expectation": "When the owner or a superuser sends POST /items/{id}/transfer with email, the user with that address becomes the owner and the previous owner keeps the item shared with edit. The answer is 200 with the item. An address that belongs to nobody gives 404 'User not found', that of the current owner 400 'Item already belongs to this user'.",
++  "constraints": [
++    "A deactivated account counts as nobody: 404.",
++    "A share the new owner had is gone. Assignee and due day stay, as do the other shares and the comments.",
++    "The history gets one entry, 'transferred', by the caller."
++  ],
++  "verification": [
++    {
++      "command": "cd backend && pytest tests/api/routes/test_transfer.py -k 'not mail'",
++      "asserts": [
++        "owner and superuser may, edit, view and strangers get 403, unknown item 404",
++        "new owner owns, previous owner has edit, new owner's share gone, others and assignee and due day stay",
++        "404 for unknown and deactivated address, 400 for the owner, nothing changes",
++        "one 'transferred' entry by the caller",
++        "409 on an archived item before the address is looked up",
++        "the answer says the caller's access",
++        "concurrent transfers leave one owner without a share",
++        "the previous owner can no longer delete it, also not by a request made while it is being handed over"
++      ]
++    }
++  ],
++  "links": {
++    "implements": [
++      "DOM-ACCESS"
++    ],
++    "depends_on": [
++      "DEC-ACCESS",
++      "DM-SHARE",
++      "DM-EVENT"
++    ]
++  }
++}
+diff --git a/specgraph/nodes/behaviors/HAND-02.json b/specgraph/nodes/behaviors/HAND-02.json
+new file mode 100644
+index 0000000..c862e6a
+--- /dev/null
++++ b/specgraph/nodes/behaviors/HAND-02.json
+@@ -0,0 +1,27 @@
++{
++  "$schema": "https://ursus.invalid/schemas/node.schema.json",
++  "id": "HAND-02",
++  "type": "behavior",
++  "title": "The new owner is told by mail",
++  "expectation": "After an item is handed over, the new owner gets one mail that names the item and who handed it over.",
++  "constraints": [
++    "Who handed it over is the caller, a superuser too, named without the address.",
++    "Subject '{PROJECT_NAME} - {name} handed \"{title}\" over to you'; title and name are escaped in the body, which links to the frontend.",
++    "A mail problem, or mail not being configured, never fails the request."
++  ],
++  "verification": [
++    {
++      "command": "cd backend && pytest tests/api/routes/test_transfer.py -k mail",
++      "asserts": [
++        "one mail to the new owner with item and caller's name, no address, escaped",
++        "no mail when refused, switched off, or a superuser takes the item themselves",
++        "a mail problem never fails the transfer"
++      ]
++    }
++  ],
++  "links": {
++    "depends_on": [
++      "HAND-01"
++    ]
++  }
++}
+diff --git a/specgraph/nodes/behaviors/OVER-01.json b/specgraph/nodes/behaviors/OVER-01.json
+new file mode 100644
+index 0000000..ccd47f9
+--- /dev/null
++++ b/specgraph/nodes/behaviors/OVER-01.json
+@@ -0,0 +1,31 @@
++{
++  "$schema": "https://ursus.invalid/schemas/node.schema.json",
++  "id": "OVER-01",
++  "type": "behavior",
++  "title": "GET /overview/ counts where I stand",
++  "expectation": "GET /overview/ answers the caller with four numbers: items (items that belong to the caller or are shared with them), overdue (items assigned to the caller that are overdue), due_this_week (items assigned to the caller that are due today or in the six days after) and new_comments (comments that others wrote in the last seven days on items that belong to the caller or are shared with them).",
++  "constraints": [
++    "Superusers are counted like everybody else: only what is theirs, shared with them or assigned to them.",
++    "The last seven days are today and the six days before, as calendar days where the caller is, not the last 168 hours.",
++    "Comments of deleted accounts count as written by others."
++  ],
++  "verification": [
++    {
++      "command": "cd backend && pytest tests/api/routes/test_overview.py -k counts",
++      "asserts": [
++        "items counts own and shared items, not others', also for superusers",
++        "overdue counts assigned items due before today, due_this_week today up to six days after, both only the caller's",
++        "new_comments counts others' comments of today and the six days before on own and shared items only, deleted authors included, superusers from outside excluded",
++        "archived items count in no number",
++        "days are the caller's days"
++      ]
++    }
++  ],
++  "links": {
++    "depends_on": [
++      "TASK-06",
++      "DM-COMMENT",
++      "DEC-ACCESS"
++    ]
++  }
++}
+diff --git a/specgraph/nodes/behaviors/OVER-02.json b/specgraph/nodes/behaviors/OVER-02.json
+new file mode 100644
+index 0000000..0560aee
+--- /dev/null
++++ b/specgraph/nodes/behaviors/OVER-02.json
+@@ -0,0 +1,34 @@
++{
++  "$schema": "https://ursus.invalid/schemas/node.schema.json",
++  "id": "OVER-02",
++  "type": "behavior",
++  "title": "The morning reminder mails what is due",
++  "expectation": "When a superuser calls POST /overview/reminders, everyone who has items assigned that are overdue or due today gets one mail that lists the titles and days of those items. The answer is {\"sent\": n}, the number of mails. Anybody else gets 403 and nothing is sent. A mail problem with one address does not keep the others from theirs.",
++  "constraints": [
++    "Today is the day where the recipient is. Archived items are left out. Deactivated accounts and people with mails switched off get nothing.",
++    "The reminder is nobody's doing: the superuser who calls gets one too when something is due for them.",
++    "The mails are sent before the answer: sent counts those the mail server accepted, and is 0 when mail is not configured.",
++    "Every call sends again; calling once a morning is up to the scheduler.",
++    "Days are written YYYY-MM-DD, the earliest first; titles are escaped; the mail links to the frontend."
++  ],
++  "verification": [
++    {
++      "command": "cd backend && pytest tests/api/routes/test_overview.py -k reminder",
++      "asserts": [
++        "403 for others and nothing sent",
++        "one mail per person with all overdue and today's items, titles and days, nothing later",
++        "today is the recipient's",
++        "archived, switched off and deactivated get nothing",
++        "the calling superuser gets theirs",
++        "a failing or refused address leaves the others and is not counted",
++        "sent is 0 without mail configuration",
++        "escaped titles, frontend link, a second call sends again"
++      ]
++    }
++  ],
++  "links": {
++    "depends_on": [
++      "TASK-06"
++    ]
++  }
++}
+diff --git a/specgraph/nodes/data-models/DM-EVENT.json b/specgraph/nodes/data-models/DM-EVENT.json
+index 8b10cae..93d2197 100644
+--- a/specgraph/nodes/data-models/DM-EVENT.json
++++ b/specgraph/nodes/data-models/DM-EVENT.json
+@@ -3,7 +3,7 @@
+   "id": "DM-EVENT",
+   "type": "data_model",
+   "title": "ItemEvent table",
+-  "statement": "Table itemevent, one row per history entry: id UUID; item_id (FK item, cascade on delete); actor_id (FK user, set null on delete, so entries outlive the person who acted); action (ItemEventAction: created, changed, shared, permission_changed, unshared, archived, restored, commented, comment_deleted); at (timezone aware). The name of the actor is not stored: it is read when the history is read.",
++  "statement": "Table itemevent, one row per history entry: id UUID; item_id (FK item, cascade on delete); actor_id (FK user, set null on delete, so entries outlive the person who acted); action (ItemEventAction: created, changed, shared, permission_changed, unshared, archived, restored, commented, comment_deleted, transferred); at (timezone aware). The name of the actor is not stored: it is read when the history is read.",
+   "verification": [
+     {
+       "command": "cd backend && pytest tests/api/routes/test_item_history.py -k 'migration or goes_with_item or names_people'",
+diff --git a/specgraph/nodes/decisions/DEC-ACCESS.json b/specgraph/nodes/decisions/DEC-ACCESS.json
+index 0f8b307..e0dae05 100644
+--- a/specgraph/nodes/decisions/DEC-ACCESS.json
++++ b/specgraph/nodes/decisions/DEC-ACCESS.json
+@@ -3,7 +3,7 @@
+   "type": "decision",
+   "title": "One function decides item access",
+   "category": "architecture",
+-  "statement": "Access is computed in one place, `get_item_access(*, session, user, item) -> ItemAccess | None` in backend/app/crud.py. Read, update, delete, archive, restore and share-management routes all decide from its result instead of comparing owner_id inline. Comments, where being a superuser counts for nothing, decide from get_membership in the same module, on which get_item_access is built. So does who can be assigned an item, for the same reason. `ItemAccess` (StrEnum: owner, edit, view) is in app/models.py.",
++  "statement": "Access is computed in one place, `get_item_access(*, session, user, item) -> ItemAccess | None` in backend/app/crud.py. Read, update, delete, archive, restore, transfer and share-management routes all decide from its result instead of comparing owner_id inline. Comments, where being a superuser counts for nothing, decide from get_membership in the same module, on which get_item_access is built. So does who can be assigned an item, for the same reason. `ItemAccess` (StrEnum: owner, edit, view) is in app/models.py.",
+   "verification": [
+     {
+       "kind": "observation",
+diff --git a/specgraph/nodes/decisions/DEC-MAIL.json b/specgraph/nodes/decisions/DEC-MAIL.json
+index 2e1a24d..d763760 100644
+--- a/specgraph/nodes/decisions/DEC-MAIL.json
++++ b/specgraph/nodes/decisions/DEC-MAIL.json
+@@ -3,7 +3,7 @@
+   "type": "decision",
+   "title": "Notification emails are sent in the background and may fail silently",
+   "category": "pattern",
+-  "statement": "After the share, comment or assignment is committed, the route schedules the mail with FastAPI BackgroundTasks, only when settings.emails_enabled. The task gets plain strings (never the request session or ORM objects) and wraps both rendering and sending in try/except Exception that logs and swallows. Each route module imports send_email from app.utils by name, so tests patch `app.api.routes.item_shares.send_email` , `app.api.routes.item_comments.send_email` or `app.api.routes.items.send_email`. Tests of sharing, commenting and assigning must patch send_email: the development .env points SMTP at localhost, so emails count as enabled.",
++  "statement": "After the share, comment, assignment or transfer is committed, the route schedules the mail with FastAPI BackgroundTasks, only when settings.emails_enabled. The task gets plain strings (never the request session or ORM objects) and wraps both rendering and sending in try/except Exception that logs and swallows. Each route module imports send_email from app.utils by name, so tests patch `app.api.routes.item_shares.send_email` , `app.api.routes.item_comments.send_email` or `app.api.routes.items.send_email`. Tests of sharing, commenting and assigning must patch send_email: the development .env points SMTP at localhost, so emails count as enabled.",
+   "verification": [
+     {
+       "kind": "command",
+@@ -28,7 +28,8 @@
+     "constrains": [
+       "SHARE-MAIL",
+       "CMT-04",
+-      "TASK-04"
++      "TASK-04",
++      "HAND-02"
+     ]
+   }
+ }
+diff --git a/specgraph/nodes/domain/DOM-ACCESS.json b/specgraph/nodes/domain/DOM-ACCESS.json
+index f70f092..7e6ed1b 100644
+--- a/specgraph/nodes/domain/DOM-ACCESS.json
++++ b/specgraph/nodes/domain/DOM-ACCESS.json
+@@ -2,7 +2,7 @@
+   "id": "DOM-ACCESS",
+   "type": "domain",
+   "title": "Item access levels",
+-  "statement": "A user's access to an item is exactly one of: `owner` (the user is the item's owner OR is a superuser, whether or not a share also exists), `edit` or `view` (the permission of the user's share on that item), or none. owner may read, change, delete, archive, restore and manage shares. edit may read and change the content (title and description). view may only read. Neither edit nor view may delete the item or share it on (manage shares), with these exceptions: any user may remove their own share, and comments follow their own rule: whoever the item belongs to (owner_id) or is shared with, view included, may read, write and remove their own, and only the item's owner_id may remove any; being a superuser gives nothing there. Error order on every endpoint that takes an item id: unknown item -> 404 `Item not found`; then existing item but insufficient access -> 403 `Not enough permissions` (the codes and texts the item routes already use); only then anything else (share lookup, user lookup by email), so people without the right cannot probe emails or shares. Decision: superusers report `owner` on items they do not own, because `access` says what the caller may do and they may do everything.",
++  "statement": "A user's access to an item is exactly one of: `owner` (the user is the item's owner OR is a superuser, whether or not a share also exists), `edit` or `view` (the permission of the user's share on that item), or none. owner may read, change, delete, archive, restore, hand over and manage shares. edit may read and change the content (title and description). view may only read. Neither edit nor view may delete the item or share it on (manage shares), with these exceptions: any user may remove their own share, and comments follow their own rule: whoever the item belongs to (owner_id) or is shared with, view included, may read, write and remove their own, and only the item's owner_id may remove any; being a superuser gives nothing there. Error order on every endpoint that takes an item id: unknown item -> 404 `Item not found`; then existing item but insufficient access -> 403 `Not enough permissions` (the codes and texts the item routes already use); only then anything else (share lookup, user lookup by email), so people without the right cannot probe emails or shares. Decision: superusers report `owner` on items they do not own, because `access` says what the caller may do and they may do everything.",
+   "verification": [
+     {
+       "kind": "command",
+diff --git a/specgraph/nodes/features/APP.json b/specgraph/nodes/features/APP.json
+index d460def..1cef6db 100644
+--- a/specgraph/nodes/features/APP.json
++++ b/specgraph/nodes/features/APP.json
+@@ -12,7 +12,9 @@
+       "ARCH",
+       "COMMENTS",
+       "NOTIFY",
+-      "TASKS"
++      "TASKS",
++      "OVERVIEW",
++      "HANDOVER"
+     ]
+   }
+ }
+diff --git a/specgraph/nodes/features/HANDOVER.json b/specgraph/nodes/features/HANDOVER.json
+new file mode 100644
+index 0000000..7ac74fa
+--- /dev/null
++++ b/specgraph/nodes/features/HANDOVER.json
+@@ -0,0 +1,13 @@
++{
++  "$schema": "https://ursus.invalid/schemas/node.schema.json",
++  "id": "HANDOVER",
++  "type": "feature",
++  "title": "Hand an item over",
++  "description": "An item can be given to somebody else, who then owns it. Backend only (backend/); all paths are below /api/v1.",
++  "links": {
++    "contains": [
++      "HAND-01",
++      "HAND-02"
++    ]
++  }
++}
+diff --git a/specgraph/nodes/features/OVERVIEW.json b/specgraph/nodes/features/OVERVIEW.json
+new file mode 100644
+index 0000000..0885f5e
+--- /dev/null
++++ b/specgraph/nodes/features/OVERVIEW.json
+@@ -0,0 +1,13 @@
++{
++  "$schema": "https://ursus.invalid/schemas/node.schema.json",
++  "id": "OVERVIEW",
++  "type": "feature",
++  "title": "Where people stand, in the morning",
++  "description": "People see in numbers where they stand and are reminded of what is due. Backend only (backend/); all paths are below /api/v1.",
++  "links": {
++    "contains": [
++      "OVER-01",
++      "OVER-02"
++    ]
++  }
++}
+diff --git a/specgraph/nodes/policies/POL-BACKEND.json b/specgraph/nodes/policies/POL-BACKEND.json
+index 4028673..166c09e 100644
+--- a/specgraph/nodes/policies/POL-BACKEND.json
++++ b/specgraph/nodes/policies/POL-BACKEND.json
+@@ -19,7 +19,9 @@
+       "ARCH",
+       "COMMENTS",
+       "NOTIFY",
+-      "TASKS"
++      "TASKS",
++      "OVERVIEW",
++      "HANDOVER"
+     ]
+   }
+ }
+diff --git a/specgraph/nodes/policies/POL-HISTORY.json b/specgraph/nodes/policies/POL-HISTORY.json
+index c44c8ab..b1104c1 100644
+--- a/specgraph/nodes/policies/POL-HISTORY.json
++++ b/specgraph/nodes/policies/POL-HISTORY.json
+@@ -3,7 +3,7 @@
+   "id": "POL-HISTORY",
+   "type": "policy",
+   "title": "Everything done to an item or to who can reach it is in its history",
+-  "statement": "Whatever people do to an item, or to who can reach it, is recorded in the item's history, no matter who does it, superusers included; this binds every way of doing it, including ones added later. Today that is created, changed, shared, permission_changed, unshared, archived, restored, commented and comment_deleted. A request that changes nothing records nothing. The record is stored together with the change, so neither exists without the other. The history goes when the item goes.",
++  "statement": "Whatever people do to an item, or to who can reach it, is recorded in the item's history, no matter who does it, superusers included; this binds every way of doing it, including ones added later. Today that is created, changed, shared, permission_changed, unshared, archived, restored, commented, comment_deleted and transferred. A request that changes nothing records nothing. The record is stored together with the change, so neither exists without the other. The history goes when the item goes.",
+   "severity": "hard",
+   "constraints": [
+     "Deactivating an account or changing its superuser status is done to the account, not to an item, and records nothing."
