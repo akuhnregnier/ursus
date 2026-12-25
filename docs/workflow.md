@@ -7,7 +7,7 @@ The graph is the contract between a person and an agent: people decide what the 
 
 ## Implement a behavior
 
-1. **Pick** a behavior, preferably one whose `depends_on` targets are already implemented. A request for something new has no node yet: [write it into the graph](#change-the-graph) before the code, in the same commit. Only then can `ursus context` say which rules bind it.
+1. **Pick** a behavior, preferably one whose `depends_on` targets are already implemented. A request for something new has no node yet: [write it into the graph](#change-the-graph) before the code, in the same commit. Only then can `ursus context` say which rules bind it: `ursus context --since HEAD --titles` shows, for all nodes just written or changed, the rules that do and those that do not. Read it before the first line of code: a rule that should bind a node and does not needs a link.
 2. **Gather context.** What the agent must know:
     - the node itself: `expectation`, own `constraints`;
     - its **effective constraints**, from [propagation](constraints.md): policies, decisions and design tokens constraining it or its ancestors, or reaching it through layers;

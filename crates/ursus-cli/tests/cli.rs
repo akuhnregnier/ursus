@@ -187,6 +187,16 @@ fn affected_since_lists_what_the_edits_reach_and_nobody_edited() {
         (Some(0), "Nothing else is reached.\n".into())
     );
     assert!(since("HEAD^").1.contains("Changed: SHOP, LONE, SHOP-01"));
+    // `context` takes the same nodes, and `affected` says so
+    let context = |more: &[&str]| run(&[&["context", "--since"], more].concat());
+    let all = ["context", "SHOP", "LONE", "SHOP-01", "SHOP-02"];
+    assert_eq!(context(&["HEAD^"]), run(&all));
+    let nothing = "no node is new or says something else than at HEAD\n";
+    assert_eq!(context(&["HEAD"]), (Some(0), nothing.into()));
+    assert!(!since("HEAD").1.contains("context"));
+    for wrong in [&["HEAD", "SHOP"][..], &["HEAD", "--outline"], &["nope"]] {
+        assert_eq!(context(wrong).0, Some(2), "{wrong:?}");
+    }
     let file = tmp.path().join("specgraph/nodes/behaviors/SHOP-01.json");
     let edit = |a: &str, b: &str| {
         let text = std::fs::read_to_string(&file).unwrap();
@@ -202,6 +212,13 @@ fn affected_since_lists_what_the_edits_reach_and_nobody_edited() {
     assert_eq!(code, Some(0));
     assert!(text.starts_with("Changed: SHOP-01\n"), "{text}");
     assert!(text.contains("SHOP-02\tGoods\tvia SHOP-01"), "{text}");
+    let next = "`ursus context --since HEAD --titles`\n";
+    assert!(text.ends_with(next), "{text}");
+    for flag in ["--rule-titles", "--titles", "--checks", "--json"] {
+        let by_id = run(&["context", "SHOP-01", flag]);
+        assert_eq!(context(&["HEAD", flag]), by_id);
+        assert!(by_id.1.contains("SHOP-01"));
+    }
     assert_eq!(since("nope").0, Some(2));
     assert_eq!(run(&["affected"]).0, Some(2));
     // a new rule on a group names few nodes and counts many
@@ -948,11 +965,12 @@ fn show_takes_several_ids() {
         ])
     );
     let (_, text) = run(&["show", "SHOP-02", "SHOP-01", "--checks"]);
+    let checks = |id: &str| format!("# {id} [behavior]: Goods\n\nrun the test\n");
     assert_eq!(
-        text.matches("--- checks:\nrun the test\n--- links").count(),
-        2,
-        "{text}"
+        text,
+        format!("{}\n{}", checks("SHOP-02"), checks("SHOP-01"))
     );
+    assert!(run(&["show", "SHOP", "--checks"]).1.ends_with("\n\nnone\n"));
     assert!(!one("SHOP-01").contains("run the test"));
     let (code, text) = run(&["show", "SHOP-01", "NOPE"]);
     assert_eq!((code, text.contains("SHOP-01")), (Some(2), false), "{text}");
@@ -1188,9 +1206,37 @@ fn edit_changes_a_node_and_keeps_the_graph_valid() {
     assert_eq!(run(&more).1, "no change\n");
     let (_, text) = run(&["show", "SHOP-01", "--checks"]);
     assert!(
-        text.contains("run the test\n  - sold out goods are there\n  - in any order\n---"),
+        text.ends_with("run the test\n  - sold out goods are there\n  - in any order\n"),
         "{text}"
     );
+    // an assert in front of a further check could be meant for either
+    let either = |first: &[&str]| {
+        let a = [
+            "edit",
+            "SHOP-01",
+            "--assert",
+            "x",
+            "--verification",
+            "run b",
+        ];
+        run(&[&a, first].concat())
+    };
+    let (code, why) = either(&[]);
+    assert_eq!(
+        (code, why.contains("has 2 checks")),
+        (Some(2), true),
+        "{why}"
+    );
+    assert_eq!(run(&["show", "SHOP-01", "--checks"]).1, text);
+    // not when the further one replaces the other
+    assert_eq!(either(&["--drop-verification", "run the test"]).0, Some(0));
+    let (_, text) = run(&["show", "SHOP-01", "--checks"]);
+    assert!(text.ends_with("\n\nrun b\n  - x\n"), "{text}");
+    // a command changes in place
+    let command = ["edit", "SHOP-01", "--replace", "run b", "run c"];
+    assert_eq!(run(&command).0, Some(0));
+    let (_, text) = run(&["show", "SHOP-01", "--checks"]);
+    assert!(text.ends_with("\n\nrun c\n  - x\n"), "{text}");
     // a text may start with dashes
     let dashes = ["edit", "SHOP-01", "--constraint", "--all lists everything."];
     assert_eq!(run(&dashes).0, Some(0));
@@ -1199,12 +1245,32 @@ fn edit_changes_a_node_and_keeps_the_graph_valid() {
     assert_eq!(run(&["edit", "SHOP-01"]).0, Some(2));
     assert_eq!(run(&["edit", "NOPE", "--title", "Other"]).0, Some(2));
     // long text without quoting trouble
-    ursus()
+    let done = ursus()
         .args(["edit", "SHOP-01", "--text", "-", "-g"])
         .arg(tmp.path())
         .write_stdin("Goods with `ticks` and \"quotes\".\n")
         .assert()
         .code(0);
+    let said = String::from_utf8_lossy(&done.get_output().stderr).into_owned();
+    assert!(
+        said.ends_with("\n- Sold out goods too.\n- --all lists everything.\n"),
+        "{said}"
+    );
+    // no reminder where the rules were looked at, or for another part
+    for more in [["--constraint", "New."], ["--title", "Other goods"]] {
+        let text = match more[0] {
+            "--title" => &[][..],
+            _ => &["--text", "Goods are sold."],
+        };
+        let (_, said) = run(&[&["edit", "SHOP-01"], text, &more].concat());
+        assert_eq!(said, "edited\n");
+    }
+    run(&[
+        "edit",
+        "SHOP-01",
+        "--text",
+        "Goods with `ticks` and \"quotes\".",
+    ]);
     let (_, text) = run(&["show", "SHOP-01"]);
     assert!(
         text.contains("Goods with `ticks` and \"quotes\".\n"),
@@ -1262,14 +1328,29 @@ fn context_names_shared_rules_once_and_outlines_a_product() {
     let (_, text) = run(&["context", "SHOP-01", "--checks"]);
     assert_eq!(
         text,
-        "# Checks of the nodes\n\nrun the test\n  for SHOP-01\n\n# Checks of the rules and contracts that bind them\n\nears  # POL-ALL, POL-ONE\n"
+        "# Checks of the nodes\n\nrun the test  # SHOP-01\n\n# Checks of the rules and contracts that bind them\n\nears  # POL-ALL, POL-ONE\n"
     );
-    // both in one call: the short context, then the checks
-    let (code, both) = run(&["context", "SHOP-01", "--rule-titles", "--checks"]);
-    assert_eq!(code, Some(0), "{both}");
-    assert!(both.ends_with(&format!("\n\n{text}")), "{both}");
-    assert!(both.contains("- POL-ALL [policy]: Quiet\n"), "{both}");
-    assert!(!both.contains("No sounds."), "{both}");
+    // the checks alone, also here: they name no rule by its text
+    let both = run(&["context", "SHOP-01", "--rule-titles", "--checks"]);
+    assert_eq!(both, (Some(0), text));
+
+    // which rule binds which node, and nothing of what they say
+    let lone = ["LONE", "SHOP-01", "SHOP-02"];
+    assert_eq!(
+        run(&["link", "SHOP-02", "depends_on", "SHOP-01"]).0,
+        Some(0)
+    );
+    let (code, text) = run(&[&["context", "--titles"], &lone[1..]].concat());
+    assert_eq!(
+        (code, &text[..]),
+        (Some(0), "# Nodes\n\nSHOP-01 [behavior]: Goods (in SHOP)\nSHOP-02 [behavior]: Goods (in SHOP, depends_on SHOP-01)\n\n# Rules that bind them (`ursus show ID` has the text)\n\n- POL-ALL [policy]: Quiet (binds all of them)\n- POL-ONE [policy]: Quiet (binds all but SHOP-02)\n")
+    );
+    let (_, text) = run(&["context", "--titles", "SHOP", "SHOP-01", "SHOP-02"]);
+    assert!(text.contains("Quiet (binds only SHOP-01)\n"), "{text}");
+    let (_, text) = run(&["context", "--titles", "LONE"]);
+    let missing = "constrains ID`)\n\n- POL-ALL [policy]: Quiet\n- POL-ONE [policy]: Quiet\n";
+    assert!(text.ends_with(missing), "{text}");
+    assert!(!text.contains("that bind them"), "{text}");
     // a feature has no check of its own
     let (_, text) = run(&["context", "SHOP", "--checks"]);
     assert!(

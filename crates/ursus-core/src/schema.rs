@@ -78,6 +78,13 @@ pub fn validate(kind: Kind, doc: &Value) -> Result<(), Vec<String>> {
             (ValidationErrorKind::FalseSchema, Some(ty)) => {
                 format!("{}: a {ty} node has no such field", e.instance_path())
             }
+            // the crate's text names two of the options and counts the others
+            (ValidationErrorKind::Enum { options }, _) => {
+                let all = options.as_array().into_iter().flatten();
+                let all: Vec<_> = all.map(Value::to_string).collect();
+                let (at, is) = (e.instance_path(), e.instance());
+                format!("{at}: {is} is not one of {}", all.join(", "))
+            }
             _ => format!("{}: {e}", e.instance_path()),
         })
         .collect();
@@ -107,5 +114,13 @@ mod tests {
             let errs = validate(Kind::Node, &doc(bad)).unwrap_err();
             assert!(errs[0].starts_with("/$schema"), "{errs:?}");
         }
+    }
+
+    #[test]
+    fn a_wrong_value_is_answered_with_all_that_are_right() {
+        let doc = json!({"id": "D-1", "type": "decision", "title": "A decision", "statement": "s", "category": "product", "verification": ["look"], "metadata": {"rationale": "because it is so"}});
+        let says =
+            r#"/category: "product" is not one of "architecture", "stack", "pattern", "interface""#;
+        assert_eq!(validate(Kind::Node, &doc).unwrap_err(), [says]);
     }
 }

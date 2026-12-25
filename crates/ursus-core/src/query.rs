@@ -457,7 +457,11 @@ fn add_checks(g: &Graph, i: usize, own: bool, out: &mut Vec<Check>) {
         if own {
             let asserts = entry.get("asserts").and_then(Value::as_array);
             let new = asserts.into_iter().flatten().filter_map(Value::as_str);
-            out[k].asserts.extend(new.map(str::to_owned));
+            for a in new {
+                if !out[k].asserts.iter().any(|b| b == a) {
+                    out[k].asserts.push(a.to_owned());
+                }
+            }
         }
     }
 }
@@ -517,8 +521,24 @@ pub fn outline(g: &Graph, asked: &[usize]) -> Outline {
         let members = reachable(g, i, &["contains".into()], Direction::Out, Some(1));
         stack.extend(members.iter().rev().map(|&(j, _)| (j, depth + 1)));
     }
+    let rules = rules_over(g, order.iter().map(|o| o.0));
+    let node = |&(i, depth): &(usize, usize)| OutlineNode {
+        id: g.nodes[i].id.clone(),
+        ty: g.nodes[i].ty.clone(),
+        title: g.nodes[i].label.clone(),
+        depth,
+        superseded_by: superseded_by(g, i),
+    };
+    Outline {
+        nodes: order.iter().map(node).collect(),
+        rules,
+    }
+}
+
+/// The rules that bind any of `nodes`, each with those it binds.
+fn rules_over(g: &Graph, nodes: impl Iterator<Item = usize>) -> Vec<OutlineRule> {
     let mut rules: Vec<OutlineRule> = vec![];
-    for &(i, _) in &order {
+    for i in nodes {
         for r in rules_of(g, i) {
             let id = g.nodes[i].id.clone();
             match rules.iter_mut().find(|x| x.rule.id == r.id) {
@@ -530,16 +550,53 @@ pub fn outline(g: &Graph, asked: &[usize]) -> Outline {
             }
         }
     }
-    let node = |&(i, depth): &(usize, usize)| OutlineNode {
-        id: g.nodes[i].id.clone(),
-        ty: g.nodes[i].ty.clone(),
-        title: g.nodes[i].label.clone(),
-        depth,
-        superseded_by: superseded_by(g, i),
+    rules
+}
+
+/// Which rules reach some nodes and which do not (`ursus context --titles`).
+#[derive(Clone, Debug, Serialize)]
+pub struct Reach {
+    pub nodes: Vec<String>,
+    /// Rules that bind any of `nodes`.
+    pub rules: Vec<ReachRule>,
+    /// Rules that bind other nodes of the graph but none of `nodes`, and are neither one of them nor replaced.
+    pub elsewhere: Vec<Text>,
+}
+
+/// A rule with the nodes it binds, and those it does not. Rules that it does not bind are not mentioned: that is usual.
+#[derive(Clone, Debug, Serialize)]
+pub struct ReachRule {
+    pub rule: Text,
+    pub binds: Vec<String>,
+    pub misses: Vec<String>,
+}
+
+/// Panics if an index is out of range.
+pub fn reach(g: &Graph, asked: &[usize]) -> Reach {
+    let nodes: Vec<String> = asked.iter().map(|&i| g.nodes[i].id.clone()).collect();
+    let rules = rules_over(g, asked.iter().copied());
+    let all = rules_over(g, 0..g.nodes.len());
+    let others = nodes
+        .iter()
+        .filter(|id| !all.iter().any(|r| r.rule.id == **id));
+    let with_misses = |r: OutlineRule| ReachRule {
+        misses: others
+            .clone()
+            .filter(|id| !r.binds.contains(id))
+            .cloned()
+            .collect(),
+        rule: r.rule,
+        binds: r.binds,
     };
-    Outline {
-        nodes: order.iter().map(node).collect(),
-        rules,
+    let elsewhere = all.iter().map(|r| &r.rule).filter(|t| {
+        !nodes.contains(&t.id)
+            && t.superseded_by.is_empty()
+            && !rules.iter().any(|r| r.rule.id == t.id)
+    });
+    Reach {
+        elsewhere: elsewhere.cloned().collect(),
+        rules: rules.into_iter().map(with_misses).collect(),
+        nodes,
     }
 }
 
@@ -1309,6 +1366,52 @@ mod tests {
         assert_eq!(nodes, ["B-1", "B-1"]);
         assert_eq!(c[0].nodes, ["B-1", "P-1"]);
         assert_eq!(c[0].asserts, ["it works"]);
+        // two nodes that share a check and what it must prove
+        let twin = json!({"id": "B-2", "type": "behavior", "title": "Two", "expectation": "two", "verification": [run("test one", "it works"), run("test one", "twice")]});
+        let g = build(&[g.nodes[0].data.clone(), twin]);
+        assert_eq!(own_checks(&g, &[0, 1])[0].asserts, ["it works", "twice"]);
+    }
+
+    #[test]
+    fn reach_tells_the_rules_that_bind_from_those_that_do_not() {
+        let g = product();
+        let of = |ids: &[&str]| {
+            let r = reach(&g, &at(&g, ids));
+            let binds = |r: &ReachRule| {
+                format!(
+                    "{}: {} - {}",
+                    r.rule.id,
+                    r.binds.join(" "),
+                    r.misses.join(" ")
+                )
+            };
+            let rules: Vec<_> = r.rules.iter().map(binds).collect();
+            let elsewhere: Vec<_> = r.elsewhere.iter().map(|t| t.id.clone()).collect();
+            (rules, elsewhere)
+        };
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            of(&["B-1", "B-3"]),
+            (
+                s(&["P-1: B-1 B-3 - ", "P-2: B-1 - B-3", "P-L: B-1 B-3 - "]),
+                vec![]
+            )
+        );
+        assert_eq!(of(&["F2"]), (s(&["P-1: F2 - "]), s(&["P-2", "P-L"])));
+        // rules seldom bind each other, so that is no gap; where one does, it is said
+        assert_eq!(of(&["B-1", "P-L"]).0[2], "P-L: B-1 - ");
+        assert_eq!(of(&["P-1"]).0, ["P-2: P-1 - "]);
+        // a rule that is itself asked for is none that is missing
+        assert_eq!(of(&["F2", "P-L"]).1, ["P-2"]);
+        // neither is one that another replaces
+        let mut nodes: Vec<Value> = g.nodes.iter().map(|n| n.data.clone()).collect();
+        nodes.push(json!({"id": "P-3", "type": "policy", "title": "New", "statement": "s", "severity": "hard", "verification": ["run"], "links": {"constrains": ["B-2"], "supersedes": ["P-2"]}}));
+        let g = build(&nodes);
+        let left = reach(&g, &at(&g, &["F2"])).elsewhere;
+        assert_eq!(
+            left.iter().map(|t| &t.id).collect::<Vec<_>>(),
+            ["P-L", "P-3"]
+        );
     }
 
     #[test]
