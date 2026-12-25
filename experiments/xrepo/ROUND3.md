@@ -173,3 +173,22 @@ Written on 2026-12-25 before any session of this run.
   sessions that change existing nodes (all).
 - **Also, without a limit:** share of `context` text shown before (18 %), cost (4.74 USD API, 6.06 UI; less than 15 % difference with three chains says nothing), work logs.
 - **Known weakness:** same requests for the sixth time. The skill and a line of output now ask for the look, so question 2 measures obedience; only question 3 says something about its use.
+
+## Seventh run of the graph chains (`r3g`)
+
+Written on 2026-12-25 before any session of this run.
+
+- Six chains as in `r3f`: same requests, prompts, starting graphs, hidden tests and model. Only ursus differs, by one commit: the four findings of "What stands in the way now" (sixth run, REPORT3.md). The author skill says that every
+  type except feature and layer needs a `--verification`; checks that are done by hand are printed as `# By hand: ...` instead of JSON; the help says that `edit --replace` reaches their description; `show` and `context` put `Constraints:`
+  between a node's text and its own rules.
+- **Question 1, does it still hold?** As before: at most 1 of 6 chains loses an earlier agreement with the four corrected tests; frozen results reported too; a test found wrong only afterwards counts as failed.
+- **Question 2, are the refusals gone?** Refused calls besides `check` (`probes/r3e/refused.py`): 10 or fewer works, more than 20 doesn't (`r3f`: 23, `r3e`: 10). Of these `new` without `--verification`: 3 or fewer works, 8 or more doesn't
+  (`r3f`: 15, `r3e`: 3, so the number varies by itself and one good run says little).
+- **Question 3, do the rules reach new nodes again?** In `r3f` this was a count thought of afterwards, now it is a prediction (`probes/r3e/rule_reach.py`): `POL-BACKEND` binds none of a session's new nodes in at most 2 of the 12 API sessions
+  from step 2 on (`r3f`: 0; the runs before: 4, 6, 5, 9). 5 or more: `r3f` was luck. The other two rules are reported without a limit.
+- **Question 4, are the checks read whole?** Not worked on. Sessions that cut `context --checks` or `show --checks`: 10 or fewer works, 16 or more doesn't (`r3f`: 14, `r3e`: 19).
+- **Must not get worse:** uncut look at the new nodes before the code in at least 24 of 30 sessions (29); `context` before the first code change in at least 24 (30); nodes first in at least 20 (29); `ursus edit` in at least two thirds of
+  the sessions that change existing nodes (all).
+- **Also, without a limit:** node files edited by hand because `edit` seemed unable to, passages across text and constraints, share of `context` text shown before (22 %), cost (4.85 USD API, 5.96 UI; less than 15 % difference with three
+  chains says nothing), work logs.
+- **Known weakness:** same requests for the seventh time. What is fixed are obstacles that these very requests brought up, so a good result says little about other projects.
