@@ -423,7 +423,8 @@ pub struct Check {
     pub asserts: Vec<String>,
 }
 
-/// What proves the nodes `asked`: their own `verification`, then that of what binds them, each check once.
+/// What proves the nodes `asked`: their own `verification`, then that of what binds them, each check once. In both
+/// parts commands that begin alike stand together: those can often be run in one call.
 /// Panics if an index is out of range.
 pub fn checks(g: &Graph, asked: &[usize]) -> Vec<Check> {
     let mut out = own_checks(g, asked);
@@ -431,7 +432,63 @@ pub fn checks(g: &Graph, asked: &[usize]) -> Vec<Check> {
     for i in binding.iter().filter_map(|b| g.index_of(&b.id)) {
         add_checks(g, i, false, &mut out);
     }
+    let (own, rules): (Vec<_>, Vec<_>) = out.into_iter().partition(|c| c.own);
+    [alike_together(own, 0), alike_together(rules, 0)].concat()
+}
+
+/// The words and signs of a command: `a/b.py::c -k d` is `a/b.py`, `::`, `c`, `-k`, `d`. Says nothing about any tool.
+fn tokens(run: &str) -> Vec<&str> {
+    let kind = |c: char| match c {
+        c if c.is_whitespace() => 0,
+        c if c.is_alphanumeric() || "_-./@".contains(c) => 1,
+        _ => 2,
+    };
+    let mut out = vec![];
+    let mut start = 0;
+    for (i, c) in run.char_indices() {
+        let next = i + c.len_utf8();
+        if run[next..].chars().next().map(kind) != Some(kind(c)) {
+            if kind(c) != 0 {
+                out.push(&run[start..next]);
+            }
+            start = next;
+        }
+    }
     out
+}
+
+/// Checks that share their first `depth` tokens, reordered so that the more two have in common, the closer they are;
+/// apart from that in the order they had.
+fn alike_together(checks: Vec<Check>, depth: usize) -> Vec<Check> {
+    if checks.len() < 3 {
+        return checks;
+    }
+    let mut groups: Vec<(Option<String>, Vec<Check>)> = vec![];
+    for c in checks {
+        let token = tokens(&c.run).get(depth).map(|t| t.to_string());
+        match groups
+            .iter_mut()
+            .find(|(t, _)| *t == token && token.is_some())
+        {
+            Some((_, group)) => group.push(c),
+            None => groups.push((token, vec![c])),
+        }
+    }
+    let parts = groups.into_iter();
+    parts
+        .flat_map(|(_, group)| alike_together(group, depth + 1))
+        .collect()
+}
+
+/// How many of the commands begin with the same two words as at least two others.
+pub fn begin_alike(checks: &[Check]) -> usize {
+    let commands = checks.iter().filter(|c| !c.by_hand);
+    let mut count: HashMap<Vec<&str>, usize> = HashMap::new();
+    for c in commands {
+        let first: Vec<_> = tokens(&c.run).into_iter().take(2).collect();
+        *count.entry(first).or_default() += 1;
+    }
+    count.into_values().filter(|&n| n > 2).sum()
 }
 
 /// The `verification` of the nodes `asked` alone, each check once. Panics if an index is out of range.
@@ -1490,6 +1547,35 @@ mod tests {
         let twin = json!({"id": "B-2", "type": "behavior", "title": "Two", "expectation": "two", "verification": [run("test one", "it works"), run("test one", "twice")]});
         let g = build(&[g.nodes[0].data.clone(), twin]);
         assert_eq!(own_checks(&g, &[0, 1])[0].asserts, ["it works", "twice"]);
+    }
+
+    #[test]
+    fn checks_that_begin_alike_stand_together() {
+        let node = |id: &str, runs: &[&str]| json!({"id": id, "type": "behavior", "title": id, "expectation": "x", "verification": runs.iter().map(|r| json!({"command": r})).collect::<Vec<_>>()});
+        let g = build(&[
+            node("B-1", &["run t/a.x -k one", "make docs", "run t/b.x"]),
+            node(
+                "B-2",
+                &["run t/a.x::two", "run t/a.x -k three", "run t/ab.x"],
+            ),
+        ]);
+        let all = checks(&g, &at(&g, &["B-1", "B-2"]));
+        let got: Vec<_> = all.iter().map(|c| c.run.as_str()).collect();
+        let want = [
+            "run t/a.x -k one",
+            "run t/a.x -k three",
+            "run t/a.x::two",
+            "run t/b.x",
+            "run t/ab.x",
+            "make docs",
+        ];
+        assert_eq!(got, want);
+        assert_eq!(begin_alike(&all), 3);
+        assert_eq!(begin_alike(&all[1..]), 0);
+        assert_eq!(
+            tokens("(cd 'ä b' && x)  y"),
+            ["(", "cd", "'", "ä", "b", "'", "&&", "x", ")", "y"]
+        );
     }
 
     #[test]

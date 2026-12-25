@@ -645,6 +645,7 @@ fn checks(g: &Graph, ids: &[usize], as_json: bool) {
     if as_json {
         return print_json(&all);
     }
+    let alike = query::begin_alike(&all);
     let (own, rules): (Vec<_>, Vec<_>) = all.into_iter().partition(|c| c.own);
     println!("# Checks of the nodes\n");
     print_own_checks(&own, true);
@@ -652,6 +653,9 @@ fn checks(g: &Graph, ids: &[usize], as_json: bool) {
         println!("\n# Checks of the rules and contracts that bind them\n");
     }
     rules.iter().for_each(|c| print_run(c, true));
+    if alike > 0 {
+        println!("\n# {alike} of these commands begin alike. Where the tool takes several files or filters at once, run together what they select, above and below, in as few calls as it allows. Nothing they select may be left out.");
+    }
 }
 
 /// `context --titles`

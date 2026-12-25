@@ -1455,6 +1455,25 @@ fn context_names_shared_rules_once_and_outlines_a_product() {
         text,
         "# Checks of the nodes\n\nrun the test  # SHOP-01\n\n# Checks of the rules and contracts that bind them\n\nears  # POL-ALL, POL-ONE\n"
     );
+    // three that begin alike can perhaps share a call
+    let more = ["run the test -k b", "run the test -k c"];
+    for command in more {
+        assert_eq!(
+            run(&["edit", "SHOP-02", "--verification", command]).0,
+            Some(0)
+        );
+    }
+    let (_, all) = run(&["context", "SHOP-01", "SHOP-02", "--checks"]);
+    assert!(
+        all.contains("\n# 3 of these commands begin alike."),
+        "{all}"
+    );
+    for command in more {
+        assert_eq!(
+            run(&["edit", "SHOP-02", "--drop-verification", command]).0,
+            Some(0)
+        );
+    }
     // the checks alone, also here: they name no rule by its text
     let both = run(&["context", "SHOP-01", "--rule-titles", "--checks"]);
     assert_eq!(both, (Some(0), text));
