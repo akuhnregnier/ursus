@@ -1,0 +1,5 @@
+- (minor) Repo: `resetDb` in src/testing/setup-tests.ts only clears localStorage, so the in-memory mock database keeps records between tests of one file. My count assertions failed on leftovers; I wanted a clean database per test. Cleared the tables in my own test files, left the shared setup alone.
+- (minor) Request: it lists six entry types "so far" and also demands that whatever anybody does in a discussion shows up; pinning and unpinning are not among the six. Guessed: added discussion_pinned and discussion_unpinned.
+- (minor) Graph: POL-CLOSED-FROZEN ("nothing in a closed discussion changes... including what is added later") could be read as forbidding mute on a closed discussion. Decided that muting is a reader's own setting and said so in the rule.
+- (minor) Repo: TablePagination's "Next" link goes to the last page, not the next one. Found when reusing it for the activity; left unchanged, as it is outside this task.
+- (minor) Repo: the comment and discussion delete handlers do not check the team, so an admin of another team can delete them. Seen while adding the activity entries; left unchanged, as it is outside this task.

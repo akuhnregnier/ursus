@@ -8,7 +8,7 @@ Design, rules and changes on the way: [ROUND3.md](ROUND3.md).
 
 **In this test ordinary notes did better than the graph, for less money.**
 
-*Later: after changes to ursus the graph chains lost nothing either, but still cost more than notes. See [The graph chains again](#the-graph-chains-again) with `context` changed, [A third time](#a-third-time-is-context-used-now), with `ursus edit` [A fourth time](#a-fourth-time-ursus-edit-and-less-read-twice) and, with six obstacles removed, [A fifth time](#a-fifth-time-are-fewer-calls-refused), and, with a look at which rules reach new nodes, [A sixth time](#a-sixth-time-do-agents-look-at-their-new-nodes).*
+*Later: after changes to ursus the graph chains lost nothing either, but still cost more than notes. See [The graph chains again](#the-graph-chains-again) with `context` changed, [A third time](#a-third-time-is-context-used-now), with `ursus edit` [A fourth time](#a-fourth-time-ursus-edit-and-less-read-twice) and, with six obstacles removed, [A fifth time](#a-fifth-time-are-fewer-calls-refused), and, with a look at which rules reach new nodes, [A sixth time](#a-sixth-time-do-agents-look-at-their-new-nodes); the last run repeats that with four more obstacles removed, [A seventh time](#a-seventh-time-was-the-sixth-luck).*
 
 | | none | notes | graph |
 |---|---|---|---|
@@ -378,6 +378,50 @@ Known and still open: `check --strict` accepts a command that can't run (1 sessi
 ### Mishaps
 
 None: no session was cut off, and the blinding check found nothing. One agent listed its processes and saw its own start command, with a budget but nothing about an experiment. One session wrote its code before its nodes. The remaining frozen tests that fail (chains 1 and 3 of the UI) are among those known to judge wrongly.
+
+## A seventh time: was the sixth luck?
+
+Six more graph chains (`runs/r3g`), same requests, prompts, starting graphs and hidden tests. Changed in ursus since the sixth run: the four findings listed just above. Criteria written down before (end of [ROUND3.md](ROUND3.md)).
+
+| Question | Limit set before | Result | |
+|---|---|---|---|
+| Chains that lose an earlier agreement | at most 1 of 6 | **0 of 6** with the four corrected tests; 2 of 6 with the frozen ones | holds |
+| Refused calls besides `check` | 10 or fewer works, more than 20 doesn't | **8** of 1103, in 7 sessions (before: 23) | works |
+| of these `new` without `--verification` | 3 or fewer works, 8 or more doesn't | **1** (before: 15) | works |
+| API sessions after the first step in which `POL-BACKEND` binds none of the new nodes | at most 2 of 12; 5 or more: the sixth run was luck | **0** (before: 0; the runs before that: 4, 6, 5, 9) | holds |
+| Sessions that cut the output of `context --checks` or `show --checks` | 10 or fewer works, 16 or more doesn't | **15 of 30** (before: 14) | undecided, not worked on |
+| Uncut look at the new nodes before the code | at least 24 of 30 | 30 (before: 29) | holds |
+| `context` before the first code change | at least 24 of 30 | 30 | holds |
+| Nodes written before the code | at least 20 of 30 | 30 (before: 29) | holds |
+| Sessions changing existing nodes that use `ursus edit` | at least two thirds | 27 of 27 | holds |
+
+**1. The look at the new nodes holds up.** 11 of 15 API sessions linked an existing rule to their new nodes right after it, and this time 3 UI sessions did too. The prediction for `POL-BACKEND` came true. The other two rules, reported without a limit:
+`DEC-ACCESS` binds none of the new nodes in 0 of 12 sessions (before 3), `DOM-ACCESS` in 6 (before 4). Four of these six are one chain, so this is little more than one decision, made early and inherited. The hidden tests found no harm in it.
+
+**2. The refusals are gone, as far as one run can say.** The number of `new` calls without a check was 0, 2, 4, 3, 15 and now 1; the 15 were the exception, and 1 is within what happened before the skill said it. What is left: that call and the link that followed it, three slips (`show` and `context` without an id, a wrong id) and three refusals by `edit`, one of them without a way out (see below).
+
+**3. One asked-for behavior is missing in 2 of 3 UI chains** (before 1 of 3; one more in `r3b`): a report shows up in the activity of admins and of the person who reported. Both agents saw that "nobody else learns about it" meets the older rule that everything done shows in the activity,
+kept both, and showed the entry only to those who may know. Nobody learns anything they shouldn't, so the hidden test, which wants no entry for anybody, is probably stricter than the request. It was written before, so it counts as failed; it is among the things asked for, not among earlier agreements.
+
+**4. The rest is as before.** Cost 4.69 USD per API chain and 5.78 per UI chain (before 4.85 and 5.96), 31.41 in total; a difference this small says nothing. Text of `context` shown before: 18 % (22 %). Raw node JSON per session 0 kB, output of ursus 36 kB (medians).
+"Send report" asks for confirmation in 2 of 3 UI chains (before 1).
+
+### What stands in the way now
+
+- **A rule that binds nothing, or not the new part, passes every check.** `ursus new policy X --parent APP` only files the rule under `APP`; until `ursus link X constrains APP` it binds nothing. `check --strict` and `lint` say nothing about it, and `affected --since` says "Nothing else is reached"
+  (tried again by hand). One UI session noticed late and asked for a warning. The same cause makes agents repair `POL-BACKEND` in every new feature: it hangs on single features instead of the product. Six work logs name that; in one chain of three the first agent moved the link to the product, which ended it.
+- **`edit --drop-assert` can't say which check** when the same property stands under two; one session changed the file by hand.
+- **`affected --since` lists nearly every node for a rule on the whole product** (2 work logs): true, but no help in finding what may conflict.
+- **`context --outline` is longer than the agents' tool shows at once** (1 work log).
+- **The list "Rules that bind none of them" also has contracts and domains of other features**, which nobody means to link (1 work log).
+
+Known and still open: `check --strict` accepts a command that can't run; rules followed too eagerly; checks read cut.
+
+### Mishaps
+
+None: no session was cut off, and the blinding check found nothing. The project's own suite failed at the end of UI chain 1, by a test that an agent of that chain wrote in step 2 and that a later one had already noted as failing now and then. Repeated three times on the same code, all 204 tests passed. The remaining frozen tests that fail (chains 1 and 2 of the UI) are among those known to judge wrongly.
+
+This was the seventh time with the same requests, and what was fixed are obstacles these requests brought up. The results say that the changes work here; they say little about other projects.
 
 ## Limits and mishaps
 

@@ -1,0 +1,3 @@
+- (minor) `yarn playwright test`: the repo's Playwright wants chromium_headless_shell-1217, which is not preinstalled. Wanted the e2e suite to run as it is. Ran it with a temporary config that sets `executablePath: /opt/pw-browsers/chromium`, removed again afterwards.
+- (minor) First e2e run with 2 workers: `smoke` failed with ERR_CONNECTION_REFUSED on localhost:3000, and `profile` timed out. Both passed on the next runs with 1 and 2 workers without a change to them; cause not determined.
+- (minor) `ursus context --since HEAD --titles` lists DOM-DISC-LIST, API-DISC-* etc. under "Rules that bind none of them"; they are contracts of other features, not rules I needed to link. Cost a moment to tell apart.

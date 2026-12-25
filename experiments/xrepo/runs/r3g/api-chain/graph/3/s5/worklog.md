@@ -1,0 +1,2 @@
+- (minor) The guard tests in test_item_archive.py build request bodies per route in `call()`, so the new transfer route answered 422 there. POL-BACKEND says existing tests stay unchanged; I only added the transfer body to the helper, no assertion changed.
+- (minor) The full `pytest` run takes just over 120 s, the default command timeout; it moved to the background.

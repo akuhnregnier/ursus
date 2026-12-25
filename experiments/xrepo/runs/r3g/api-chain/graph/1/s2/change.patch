@@ -1,0 +1,1083 @@
+diff --git a/backend/app/alembic/versions/a4f1c9d27e35_add_item_archived_at.py b/backend/app/alembic/versions/a4f1c9d27e35_add_item_archived_at.py
+new file mode 100644
+index 0000000..ec3986b
+--- /dev/null
++++ b/backend/app/alembic/versions/a4f1c9d27e35_add_item_archived_at.py
+@@ -0,0 +1,26 @@
++"""Add item.archived_at
++
++Revision ID: a4f1c9d27e35
++Revises: bb130f42c1d3
++Create Date: 2026-12-25 12:00:00.000000
++
++"""
++from alembic import op
++import sqlalchemy as sa
++
++
++# revision identifiers, used by Alembic.
++revision = 'a4f1c9d27e35'
++down_revision = 'bb130f42c1d3'
++branch_labels = None
++depends_on = None
++
++
++def upgrade():
++    op.add_column('item', sa.Column('archived_at', sa.DateTime(timezone=True), nullable=True))
++
++
++def downgrade():
++    # The older code cannot read these actions
++    op.execute("DELETE FROM itemevent WHERE action IN ('archived', 'restored')")
++    op.drop_column('item', 'archived_at')
+diff --git a/backend/app/api/routes/item_shares.py b/backend/app/api/routes/item_shares.py
+index 7ebc7cb..1682d34 100644
+--- a/backend/app/api/routes/item_shares.py
++++ b/backend/app/api/routes/item_shares.py
+@@ -67,6 +67,7 @@ def create_item_share(
+     item, access = get_item_and_access(session, current_user, id)
+     if access != ItemAccess.owner:
+         raise HTTPException(status_code=403, detail="Not enough permissions")
++    crud.ensure_not_archived(item)
+     recipient = crud.get_user_by_email(session=session, email=share_in.email)
+     if not recipient or not recipient.is_active:
+         raise HTTPException(status_code=404, detail="User not found")
+diff --git a/backend/app/api/routes/items.py b/backend/app/api/routes/items.py
+index 31035fa..6b2495a 100644
+--- a/backend/app/api/routes/items.py
++++ b/backend/app/api/routes/items.py
+@@ -36,12 +36,14 @@ def read_items(
+     skip: int = 0,
+     limit: int = 100,
+     scope: Literal["shared", "all"] | None = None,
++    archived: bool = False,
+ ) -> Any:
+     """
+     Retrieve items.
+ 
+     Without `scope`: own items (superusers: all items). `shared`: items shared
+-    with you. `all`: own items and items shared with you.
++    with you. `all`: own items and items shared with you. Archived items are
++    listed only with `archived=true`, and then instead of the others.
+     """
+ 
+     is_own = col(Item.owner_id) == current_user.id
+@@ -56,6 +58,8 @@ def read_items(
+         filters = [or_(is_own, is_shared_with_me)]
+     elif not current_user.is_superuser:
+         filters = [is_own]
++    is_archived = col(Item.archived_at).is_not(None)
++    filters.append(is_archived if archived else ~is_archived)
+ 
+     count_statement = select(func.count()).select_from(Item).where(*filters)
+     count = session.exec(count_statement).one()
+@@ -163,6 +167,39 @@ def update_item(
+     return to_public(updated_item, access)
+ 
+ 
++def set_archived(
++    session: SessionDep, current_user: User, id: uuid.UUID, archived: bool
++) -> ItemPublic:
++    item = session.get(Item, id)
++    if not item:
++        raise HTTPException(status_code=404, detail="Item not found")
++    access = crud.get_item_access(session=session, user=current_user, item=item)
++    if access != ItemAccess.owner:
++        raise HTTPException(status_code=403, detail="Not enough permissions")
++    updated_item = crud.set_item_archived(
++        session=session, item_id=id, archived=archived, actor_id=current_user.id
++    )
++    if not updated_item:
++        raise HTTPException(status_code=404, detail="Item not found")
++    return to_public(updated_item, access)
++
++
++@router.post("/{id}/archive", response_model=ItemPublic)
++def archive_item(session: SessionDep, current_user: CurrentUser, id: uuid.UUID) -> Any:
++    """
++    Put an item away.
++    """
++    return set_archived(session, current_user, id, True)
++
++
++@router.post("/{id}/restore", response_model=ItemPublic)
++def restore_item(session: SessionDep, current_user: CurrentUser, id: uuid.UUID) -> Any:
++    """
++    Bring an archived item back.
++    """
++    return set_archived(session, current_user, id, False)
++
++
+ @router.delete("/{id}")
+ def delete_item(
+     session: SessionDep, current_user: CurrentUser, id: uuid.UUID
+diff --git a/backend/app/crud.py b/backend/app/crud.py
+index f1f725f..d79cafa 100644
+--- a/backend/app/crud.py
++++ b/backend/app/crud.py
+@@ -2,6 +2,7 @@ import uuid
+ from collections.abc import Sequence
+ from typing import Any
+ 
++from fastapi import HTTPException
+ from sqlalchemy.dialects.postgresql import insert
+ from sqlmodel import Session, col, delete, select
+ 
+@@ -96,6 +97,37 @@ def _record(
+     session.add(ItemEvent(item_id=item_id, actor_id=actor_id, action=action))
+ 
+ 
++class ItemArchivedError(HTTPException):
++    def __init__(self) -> None:
++        super().__init__(status_code=409, detail="Item is archived")
++
++
++def ensure_not_archived(item: Item) -> None:
++    """
++    An archived item is frozen: refuse to change it or its shares.
++    """
++    if item.archived_at is not None:
++        raise ItemArchivedError
++
++
++def _lock_item(session: Session, item_id: uuid.UUID) -> Item | None:
++    """
++    Lock the item until the commit, so that changes to it and to its shares
++    happen one after the other with archiving it.
++    """
++    # FOR NO KEY UPDATE: rows that only refer to the item are not held off
++    return session.get(
++        Item, item_id, with_for_update={"key_share": True}, populate_existing=True
++    )
++
++
++def _lock_changeable_item(session: Session, item_id: uuid.UUID) -> Item | None:
++    item = _lock_item(session, item_id)
++    if item:
++        ensure_not_archived(item)
++    return item
++
++
+ def create_item(*, session: Session, item_in: ItemCreate, owner_id: uuid.UUID) -> Item:
+     """
+     Create an item; its owner is the one recorded as having created it.
+@@ -117,7 +149,7 @@ def update_item(
+     Change an item. Return None if it no longer exists.
+     """
+     # Locked, so that the comparison is with the values that get replaced
+-    db_item = session.get(Item, item_id, with_for_update=True, populate_existing=True)
++    db_item = _lock_changeable_item(session, item_id)
+     if not db_item:
+         return None
+     update_data = item_in.model_dump(exclude_unset=True)
+@@ -130,6 +162,25 @@ def update_item(
+     return db_item
+ 
+ 
++def set_item_archived(
++    *, session: Session, item_id: uuid.UUID, archived: bool, actor_id: uuid.UUID
++) -> Item | None:
++    """
++    Archive or restore an item. Return None if it no longer exists.
++    """
++    db_item = _lock_item(session, item_id)
++    if not db_item:
++        return None
++    if (db_item.archived_at is not None) != archived:
++        db_item.archived_at = get_datetime_utc() if archived else None
++        session.add(db_item)
++        action = ItemAction.archived if archived else ItemAction.restored
++        _record(session, item_id=item_id, actor_id=actor_id, action=action)
++    session.commit()
++    session.refresh(db_item)
++    return db_item
++
++
+ def _item_access(
+     user: User, item: Item, permission: SharePermission | None
+ ) -> ItemAccess | None:
+@@ -182,6 +233,7 @@ def set_item_share(
+     Return True only if this call inserted the share. Safe against concurrent
+     calls: the primary key decides which one inserts.
+     """
++    _lock_changeable_item(session, item_id)
+     insert_statement = (
+         insert(ItemShare)
+         .values(
+@@ -228,6 +280,7 @@ def remove_item_share(
+     """
+     Remove a share. Return False if there is none.
+     """
++    _lock_changeable_item(session, item_id)
+     share = session.get(
+         ItemShare, (item_id, user_id), with_for_update=True, populate_existing=True
+     )
+diff --git a/backend/app/models.py b/backend/app/models.py
+index 7935e9f..9b8c1db 100644
+--- a/backend/app/models.py
++++ b/backend/app/models.py
+@@ -3,7 +3,7 @@ from datetime import UTC, datetime
+ from enum import StrEnum
+ 
+ from pydantic import EmailStr
+-from sqlmodel import Field, Relationship, SQLModel, String
++from sqlmodel import DateTime, Field, Relationship, SQLModel, String
+ 
+ 
+ def get_datetime_utc() -> datetime:
+@@ -94,6 +94,11 @@ class Item(ItemBase, table=True):
+         foreign_key="user.id", nullable=False, ondelete="CASCADE"
+     )
+     owner: User | None = Relationship(back_populates="items")
++    # None while the item is not archived
++    archived_at: datetime | None = Field(
++        default=None,
++        sa_type=DateTime(timezone=True),
++    )
+ 
+ 
+ class SharePermission(StrEnum):
+@@ -126,6 +131,8 @@ class ItemAction(StrEnum):
+     shared = "shared"
+     permission_changed = "permission_changed"
+     unshared = "unshared"
++    archived = "archived"
++    restored = "restored"
+ 
+ 
+ # History of an item, rows are removed by the database cascade with the item
+@@ -175,6 +182,7 @@ class ItemPublic(ItemBase):
+     id: uuid.UUID
+     owner_id: uuid.UUID
+     created_at: datetime | None = None
++    archived_at: datetime | None = None
+     access: ItemAccess
+ 
+ 
+diff --git a/backend/tests/api/routes/test_item_archive.py b/backend/tests/api/routes/test_item_archive.py
+new file mode 100644
+index 0000000..7a03dac
+--- /dev/null
++++ b/backend/tests/api/routes/test_item_archive.py
+@@ -0,0 +1,415 @@
++import time
++import uuid
++from collections.abc import Callable, Generator
++from concurrent.futures import ThreadPoolExecutor
++from pathlib import Path
++from typing import Any
++from unittest.mock import patch
++
++import pytest
++from alembic import command
++from alembic.config import Config
++from fastapi.testclient import TestClient
++from sqlalchemy import inspect
++from sqlmodel import Session, col, func, select
++
++from app import crud
++from app.core.config import settings
++from app.core.db import engine
++from app.models import (
++    Item,
++    ItemAction,
++    ItemEvent,
++    ItemShare,
++    ItemUpdate,
++    SharePermission,
++    User,
++    get_datetime_utc,
++)
++from tests.utils.item import create_random_item
++from tests.utils.user import authentication_token_from_email, create_random_user
++
++ITEMS = f"{settings.API_V1_STR}/items"
++ARCHIVED = {"detail": "Item is archived"}
++FORBIDDEN = {"detail": "Not enough permissions"}
++
++Headers = dict[str, str]
++
++
++@pytest.fixture(autouse=True)
++def no_mail() -> Generator[None]:
++    with patch("app.api.routes.item_shares.send_email"):
++        yield
++
++
++def auth(client: TestClient, db: Session, user: User) -> Headers:
++    return authentication_token_from_email(client=client, email=user.email, db=db)
++
++
++def make_admin(db: Session) -> User:
++    user = create_random_user(db)
++    user.is_superuser = True
++    db.add(user)
++    db.commit()
++    db.refresh(user)
++    return user
++
++
++class World:
++    """An item of an owner, shared with an editor and a viewer."""
++
++    def __init__(self, client: TestClient, db: Session) -> None:
++        self.owner = create_random_user(db)
++        self.editor = create_random_user(db)
++        self.viewer = create_random_user(db)
++        self.stranger = create_random_user(db)
++        self.admin = make_admin(db)
++        self.as_owner = auth(client, db, self.owner)
++        self.as_editor = auth(client, db, self.editor)
++        self.as_viewer = auth(client, db, self.viewer)
++        self.as_stranger = auth(client, db, self.stranger)
++        self.as_admin = auth(client, db, self.admin)
++        self.item_id = new_item(client, self.as_owner)
++        self.url = f"{ITEMS}/{self.item_id}"
++        for user, permission in ((self.editor, "edit"), (self.viewer, "view")):
++            response = client.post(
++                f"{self.url}/shares",
++                headers=self.as_owner,
++                json={"email": user.email, "permission": permission},
++            )
++            assert response.status_code == 200
++
++
++def new_item(client: TestClient, headers: Headers) -> str:
++    response = client.post(
++        f"{ITEMS}/", headers=headers, json={"title": "Tea", "description": "green"}
++    )
++    assert response.status_code == 200
++    assert response.json()["archived_at"] is None
++    return str(response.json()["id"])
++
++
++def archive(client: TestClient, headers: Headers, item_id: str) -> dict[str, Any]:
++    response = client.post(f"{ITEMS}/{item_id}/archive", headers=headers)
++    assert response.status_code == 200
++    body: dict[str, Any] = response.json()
++    return body
++
++
++def state(db: Session, item_id: str) -> tuple[Any, ...]:
++    """Everything that could change about an item."""
++    db.expire_all()
++    item = db.get(Item, uuid.UUID(item_id))
++    assert item
++    shares = db.exec(select(ItemShare).where(ItemShare.item_id == item.id)).all()
++    events = db.exec(
++        select(func.count())
++        .select_from(ItemEvent)
++        .where(col(ItemEvent.item_id) == item.id)
++    ).one()
++    return (
++        item.title,
++        item.description,
++        item.owner_id,
++        item.archived_at,
++        sorted((str(s.user_id), s.permission) for s in shares),
++        events,
++    )
++
++
++def test_archive_and_restore(client: TestClient, db: Session) -> None:
++    w = World(client, db)
++    for headers in (w.as_owner, w.as_admin):
++        before = state(db, w.item_id)
++        first = archive(client, headers, w.item_id)
++        assert first["id"] == w.item_id
++        assert first["access"] == "owner"
++        assert first["archived_at"] is not None
++        archived = state(db, w.item_id)
++        assert archive(client, headers, w.item_id) == first
++        assert state(db, w.item_id) == archived
++
++        response = client.post(f"{w.url}/restore", headers=headers)
++        assert response.status_code == 200
++        assert response.json()["archived_at"] is None
++        restored = state(db, w.item_id)
++        assert restored[:5] == before[:5]
++        assert client.post(f"{w.url}/restore", headers=headers).status_code == 200
++        assert state(db, w.item_id) == restored
++        assert restored[5] == before[5] + 2
++
++    events = db.exec(
++        select(ItemEvent.action, ItemEvent.actor_id)
++        .where(ItemEvent.item_id == uuid.UUID(w.item_id))
++        .order_by(col(ItemEvent.created_at).desc())
++        .limit(4)
++    ).all()
++    assert list(events) == [
++        (ItemAction.restored, w.admin.id),
++        (ItemAction.archived, w.admin.id),
++        (ItemAction.restored, w.owner.id),
++        (ItemAction.archived, w.owner.id),
++    ]
++    history = client.get(f"{w.url}/history", headers=w.as_owner).json()
++    assert [e["action"] for e in history["data"][:2]] == ["restored", "archived"]
++
++
++@pytest.mark.parametrize("action", ["archive", "restore"])
++def test_only_owner_archives_and_restores(
++    client: TestClient, db: Session, action: str
++) -> None:
++    w = World(client, db)
++    if action == "restore":
++        archive(client, w.as_owner, w.item_id)
++    before = state(db, w.item_id)
++    for headers in (w.as_editor, w.as_viewer, w.as_stranger):
++        response = client.post(f"{w.url}/{action}", headers=headers)
++        assert response.status_code == 403
++        assert response.json() == FORBIDDEN
++    assert state(db, w.item_id) == before
++    response = client.post(f"{ITEMS}/{uuid.uuid4()}/{action}", headers=w.as_admin)
++    assert response.status_code == 404
++    assert response.json() == {"detail": "Item not found"}
++
++
++def test_only_owner_beyond_content(client: TestClient, db: Session) -> None:
++    w = World(client, db)
++    before = state(db, w.item_id)
++    share = {"email": w.stranger.email, "permission": "view"}
++    response = client.post(f"{w.url}/shares", headers=w.as_editor, json=share)
++    assert response.status_code == 403
++    response = client.delete(f"{w.url}/shares/{w.viewer.id}", headers=w.as_editor)
++    assert response.status_code == 403
++    assert state(db, w.item_id) == before
++
++    response = client.put(
++        w.url,
++        headers=w.as_editor,
++        json={
++            "title": "Coffee",
++            "description": "black",
++            "owner_id": str(w.editor.id),
++            "archived_at": get_datetime_utc().isoformat(),
++        },
++    )
++    assert response.status_code == 200
++    assert response.json()["archived_at"] is None
++    after = state(db, w.item_id)
++    assert after[:2] == ("Coffee", "black")
++    assert after[2:5] == before[2:5]
++
++
++def test_frozen(client: TestClient, db: Session) -> None:
++    w = World(client, db)
++    archive(client, w.as_owner, w.item_id)
++    before = state(db, w.item_id)
++    shares = f"{w.url}/shares"
++    requests: list[tuple[str, str, Headers, dict[str, str] | None]] = []
++    for headers in (w.as_owner, w.as_admin, w.as_editor):
++        requests.append(("PUT", w.url, headers, {"title": "Coffee"}))
++        requests.append(("PUT", w.url, headers, {}))
++    for headers in (w.as_owner, w.as_admin):
++        for email, permission in (
++            (w.stranger.email, "view"),  # new share
++            (w.viewer.email, "edit"),  # other permission
++            (w.viewer.email, "view"),  # same permission
++            ("nobody@example.com", "view"),
++            (w.owner.email, "view"),
++        ):
++            body = {"email": email, "permission": permission}
++            requests.append(("POST", shares, headers, body))
++        requests.append(("DELETE", f"{shares}/{w.viewer.id}", headers, None))
++        requests.append(("DELETE", f"{shares}/{uuid.uuid4()}", headers, None))
++    for user, headers in ((w.editor, w.as_editor), (w.viewer, w.as_viewer)):
++        requests.append(("DELETE", f"{shares}/{user.id}", headers, None))
++    for method, url, headers, json in requests:
++        response = client.request(method, url, headers=headers, json=json)
++        assert response.status_code == 409, (method, url, json)
++        assert response.json() == ARCHIVED
++
++    for method, url, headers, json in (
++        ("PUT", w.url, w.as_viewer, {"title": "Coffee"}),
++        ("PUT", w.url, w.as_stranger, {"title": "Coffee"}),
++        ("DELETE", f"{shares}/{w.viewer.id}", w.as_editor, None),
++        ("DELETE", f"{shares}/{w.stranger.id}", w.as_stranger, None),
++    ):
++        response = client.request(method, url, headers=headers, json=json)
++        assert response.status_code == 403, (method, url)
++    assert state(db, w.item_id) == before
++
++
++def test_frozen_item_opens_and_can_be_deleted(client: TestClient, db: Session) -> None:
++    w = World(client, db)
++    archived_at = archive(client, w.as_owner, w.item_id)["archived_at"]
++    for headers in (w.as_owner, w.as_admin, w.as_editor, w.as_viewer):
++        response = client.get(w.url, headers=headers)
++        assert response.status_code == 200
++        assert response.json()["archived_at"] == archived_at
++    assert client.get(w.url, headers=w.as_stranger).status_code == 403
++    assert client.delete(w.url, headers=w.as_editor).status_code == 403
++    assert client.delete(w.url, headers=w.as_owner).status_code == 200
++    assert client.get(w.url, headers=w.as_owner).status_code == 404
++
++
++def test_frozen_item_lets_accounts_be_deleted(client: TestClient, db: Session) -> None:
++    w = World(client, db)
++    archive(client, w.as_owner, w.item_id)
++    viewer_id = w.viewer.id
++    response = client.delete(f"{settings.API_V1_STR}/users/me", headers=w.as_viewer)
++    assert response.status_code == 200
++    db.expire_all()
++    assert db.get(ItemShare, (uuid.UUID(w.item_id), viewer_id)) is None
++    history = client.get(f"{w.url}/history", headers=w.as_owner).json()
++    assert history["data"][0]["action"] == "unshared"
++
++
++def listed(
++    client: TestClient, headers: Headers, **params: str | int
++) -> tuple[set[str], int]:
++    response = client.get(f"{ITEMS}/", headers=headers, params=params)
++    assert response.status_code == 200
++    body = response.json()
++    for item in body["data"]:
++        assert (item["archived_at"] is not None) == (params.get("archived") == "true")
++    return {item["id"] for item in body["data"]}, body["count"]
++
++
++def test_list_archive(client: TestClient, db: Session) -> None:
++    w = World(client, db)
++    other = World(client, db)
++    # the editor of `w` has an item of their own, active and archived
++    own_active = new_item(client, w.as_editor)
++    own_archived = new_item(client, w.as_editor)
++    shared_active = new_item(client, w.as_owner)
++    response = client.post(
++        f"{ITEMS}/{shared_active}/shares",
++        headers=w.as_owner,
++        json={"email": w.editor.email, "permission": "view"},
++    )
++    assert response.status_code == 200
++    archive(client, w.as_owner, w.item_id)
++    archive(client, w.as_editor, own_archived)
++    archive(client, other.as_owner, other.item_id)
++
++    expected: list[tuple[dict[str, str], set[str], set[str]]] = [
++        ({}, {own_active}, {own_archived}),
++        ({"scope": "shared"}, {shared_active}, {w.item_id}),
++        ({"scope": "all"}, {own_active, shared_active}, {own_archived, w.item_id}),
++    ]
++    for scope, active, archived in expected:
++        for params in (scope, scope | {"archived": "false"}):
++            assert listed(client, w.as_editor, **params) == (active, len(active))
++        assert listed(client, w.as_editor, **scope, archived="true") == (
++            archived,
++            len(archived),
++        )
++    assert listed(client, w.as_stranger, archived="true") == (set(), 0)
++    assert listed(client, w.as_owner, limit=1, archived="true") == ({w.item_id}, 1)
++
++    db.expire_all()
++    for flag, condition in (
++        ("false", col(Item.archived_at).is_(None)),
++        ("true", col(Item.archived_at).is_not(None)),
++    ):
++        total = db.exec(select(func.count()).select_from(Item).where(condition)).one()
++        ids, count = listed(client, w.as_admin, archived=flag, limit=total + 1)
++        assert count == total
++        assert len(ids) == total
++        assert (w.item_id in ids) == (flag == "true")
++
++    assert client.get(f"{w.url}/shares", headers=w.as_owner).json()["count"] == 2
++    assert client.get(f"{w.url}/history", headers=w.as_viewer).json()["count"] == 4
++
++
++def update(session: Session, item_id: uuid.UUID, actor_id: uuid.UUID) -> object:
++    return crud.update_item(
++        session=session,
++        item_id=item_id,
++        item_in=ItemUpdate(title="Coffee"),
++        actor_id=actor_id,
++    )
++
++
++def reshare(session: Session, item_id: uuid.UUID, actor_id: uuid.UUID) -> object:
++    share = session.exec(select(ItemShare).where(ItemShare.item_id == item_id)).one()
++    return crud.set_item_share(
++        session=session,
++        item_id=item_id,
++        user_id=share.user_id,
++        permission=SharePermission.edit,
++        actor_id=actor_id,
++    )
++
++
++def unshare(session: Session, item_id: uuid.UUID, actor_id: uuid.UUID) -> object:
++    share = session.exec(select(ItemShare).where(ItemShare.item_id == item_id)).one()
++    return crud.remove_item_share(
++        session=session, item_id=item_id, user_id=share.user_id, actor_id=actor_id
++    )
++
++
++@pytest.mark.parametrize("change", [update, reshare, unshare])
++def test_change_made_meanwhile_is_refused(
++    db: Session, change: Callable[[Session, uuid.UUID, uuid.UUID], object]
++) -> None:
++    item = create_random_item(db)
++    item_id, owner_id = item.id, item.owner_id
++    crud.set_item_share(
++        session=db,
++        item_id=item_id,
++        user_id=create_random_user(db).id,
++        permission=SharePermission.view,
++        actor_id=owner_id,
++    )
++    before = state(db, str(item_id))
++    db.commit()
++
++    def in_own_session() -> object:
++        with Session(engine) as session:
++            return change(session, item_id, owner_id)
++
++    with Session(engine) as archiving:
++        locked = archiving.get(Item, item_id, with_for_update=True)
++        assert locked
++        locked.archived_at = get_datetime_utc()
++        archiving.add(locked)
++        archiving.flush()
++        with ThreadPoolExecutor(max_workers=1) as pool:
++            future = pool.submit(in_own_session)
++            # Long enough for the change to reach the lock
++            time.sleep(1)
++            archiving.commit()
++            with pytest.raises(crud.ItemArchivedError):
++                future.result(timeout=10)
++    after = state(db, str(item_id))
++    assert after[:3] == before[:3]
++    assert after[4:] == before[4:]
++
++
++def test_migration(db: Session) -> None:
++    item = create_random_item(db)
++    item_id, owner_id = item.id, item.owner_id
++    for archived in (True, False, True):
++        crud.set_item_archived(
++            session=db, item_id=item_id, archived=archived, actor_id=owner_id
++        )
++    # End the transaction so that the migration can change the table
++    db.commit()
++    backend = Path(__file__).parents[3]
++    config = Config(str(backend / "alembic.ini"))
++    config.set_main_option("script_location", str(backend / "app" / "alembic"))
++    try:
++        command.downgrade(config, "bb130f42c1d3")
++        columns = [c["name"] for c in inspect(engine).get_columns("item")]
++        assert "archived_at" not in columns
++    finally:
++        command.upgrade(config, "head")
++    db.expire_all()
++    migrated = db.get(Item, item_id)
++    assert migrated
++    assert migrated.archived_at is None
++    actions = db.exec(
++        select(ItemEvent.action).where(ItemEvent.item_id == item_id)
++    ).all()
++    assert list(actions) == [ItemAction.created]
++    db.commit()
+diff --git a/backend/tests/api/routes/test_items_sharing.py b/backend/tests/api/routes/test_items_sharing.py
+index 0a2f5e7..faf036a 100644
+--- a/backend/tests/api/routes/test_items_sharing.py
++++ b/backend/tests/api/routes/test_items_sharing.py
+@@ -5,7 +5,7 @@ from typing import Any
+ import pytest
+ from fastapi.testclient import TestClient
+ from sqlalchemy import event
+-from sqlmodel import Session, func, select
++from sqlmodel import Session, col, func, select
+ 
+ from app import crud
+ from app.core.config import settings
+@@ -292,10 +292,16 @@ def test_list_items_default_superuser_sees_all(
+     client: TestClient, superuser_token_headers: dict[str, str], db: Session
+ ) -> None:
+     item = create_random_item(db)
++    archived = create_random_item(db)
++    crud.set_item_archived(
++        session=db, item_id=archived.id, archived=True, actor_id=archived.owner_id
++    )
+     db.expire_all()
+-    total = db.exec(select(func.count()).select_from(Item)).one()
++    total = db.exec(
++        select(func.count()).select_from(Item).where(col(Item.archived_at).is_(None))
++    ).one()
+ 
+-    content = list_items(client, superuser_token_headers, limit=total)
++    content = list_items(client, superuser_token_headers, limit=total + 1)
+ 
+     assert content["count"] == total
+     assert len(content["data"]) == total
+diff --git a/specgraph/graph.json b/specgraph/graph.json
+index 782253c..554ce59 100644
+--- a/specgraph/graph.json
++++ b/specgraph/graph.json
+@@ -206,6 +206,41 @@
+       "id": "USER-01",
+       "path": "nodes/behaviors/USER-01.json",
+       "expectedType": "behavior"
++    },
++    {
++      "id": "ARCHIVE",
++      "path": "nodes/features/ARCHIVE.json",
++      "expectedType": "feature"
++    },
++    {
++      "id": "POL-CONTENT-ONLY",
++      "path": "nodes/policies/POL-CONTENT-ONLY.json",
++      "expectedType": "policy"
++    },
++    {
++      "id": "POL-ARCHIVE-HIDDEN",
++      "path": "nodes/policies/POL-ARCHIVE-HIDDEN.json",
++      "expectedType": "policy"
++    },
++    {
++      "id": "POL-ARCHIVE-FROZEN",
++      "path": "nodes/policies/POL-ARCHIVE-FROZEN.json",
++      "expectedType": "policy"
++    },
++    {
++      "id": "ARCH-01",
++      "path": "nodes/behaviors/ARCH-01.json",
++      "expectedType": "behavior"
++    },
++    {
++      "id": "ARCH-02",
++      "path": "nodes/behaviors/ARCH-02.json",
++      "expectedType": "behavior"
++    },
++    {
++      "id": "DM-ARCHIVE",
++      "path": "nodes/data-models/DM-ARCHIVE.json",
++      "expectedType": "data_model"
+     }
+   ]
+ }
+diff --git a/specgraph/nodes/behaviors/ARCH-01.json b/specgraph/nodes/behaviors/ARCH-01.json
+new file mode 100644
+index 0000000..e0dd812
+--- /dev/null
++++ b/specgraph/nodes/behaviors/ARCH-01.json
+@@ -0,0 +1,31 @@
++{
++  "$schema": "https://ursus.invalid/schemas/node.schema.json",
++  "id": "ARCH-01",
++  "type": "behavior",
++  "title": "Archive and restore an item",
++  "expectation": "When the owner or a superuser calls POST /items/{id}/archive or POST /items/{id}/restore, the item is archived or restored and returned with 200. Items have the field `archived_at`: the time it was archived, `null` while it is not. Archiving something archived or restoring something that is not changes nothing and is no error.",
++  "constraints": [
++    "Archiving again keeps the first archived_at. A restored item is as before, with its shares.",
++    "The history gets `archived` or `restored`, by the caller.",
++    "Unknown item 404, no access or edit or view 403."
++  ],
++  "verification": [
++    {
++      "command": "cd backend && pytest tests/api/routes/test_item_archive.py -k 'archive_and_restore or only_owner'",
++      "asserts": [
++        "owner and superuser get the item with archived_at set, then null",
++        "repeating changes nothing and records nothing",
++        "archived and restored are recorded by the caller",
++        "unknown 404, others 403"
++      ]
++    }
++  ],
++  "links": {
++    "depends_on": [
++      "DM-ARCHIVE"
++    ],
++    "implements": [
++      "DOM-ACCESS"
++    ]
++  }
++}
+diff --git a/specgraph/nodes/behaviors/ARCH-02.json b/specgraph/nodes/behaviors/ARCH-02.json
+new file mode 100644
+index 0000000..9e58d00
+--- /dev/null
++++ b/specgraph/nodes/behaviors/ARCH-02.json
+@@ -0,0 +1,25 @@
++{
++  "$schema": "https://ursus.invalid/schemas/node.schema.json",
++  "id": "ARCH-02",
++  "type": "behavior",
++  "title": "Look into the archive",
++  "expectation": "When GET /items/?archived=true is called, `data` and `count` hold the archived items instead of the others, with every `scope` choosing among them as it does otherwise. Without `archived` or with false it holds only items that are not archived.",
++  "constraints": [
++    "Decision: it is the same list as without the parameter, so skip, limit and order are unchanged."
++  ],
++  "verification": [
++    {
++      "command": "cd backend && pytest tests/api/routes/test_item_archive.py -k list",
++      "asserts": [
++        "without scope, shared and all return exactly the archived items and their count",
++        "a normal user sees nobody else's archive"
++      ]
++    }
++  ],
++  "links": {
++    "depends_on": [
++      "DM-ARCHIVE",
++      "ITEM-07"
++    ]
++  }
++}
+diff --git a/specgraph/nodes/behaviors/ITEM-02.json b/specgraph/nodes/behaviors/ITEM-02.json
+index c1eee5c..f8816d3 100644
+--- a/specgraph/nodes/behaviors/ITEM-02.json
++++ b/specgraph/nodes/behaviors/ITEM-02.json
+@@ -2,7 +2,7 @@
+   "id": "ITEM-02",
+   "type": "behavior",
+   "title": "Edit permission allows changing the item",
+-  "expectation": "When a user holding an edit share calls PUT /items/{id}, the change is saved and returned with access `edit`; with a view share the call gets 403 and the item is unchanged.",
++  "expectation": "When a user holding an edit share calls PUT /items/{id} for an item that is not archived, the change is saved and returned with access `edit`; with a view share the call gets 403 and the item is unchanged.",
+   "verification": [
+     {
+       "command": "cd backend && pytest tests/api/routes/test_items_sharing.py::test_update_item_shared_edit tests/api/routes/test_items_sharing.py::test_update_item_shared_view_forbidden",
+diff --git a/specgraph/nodes/behaviors/ITEM-05.json b/specgraph/nodes/behaviors/ITEM-05.json
+index 848c5e9..64ad827 100644
+--- a/specgraph/nodes/behaviors/ITEM-05.json
++++ b/specgraph/nodes/behaviors/ITEM-05.json
+@@ -2,18 +2,18 @@
+   "id": "ITEM-05",
+   "type": "behavior",
+   "title": "Listing without scope is unchanged",
+-  "expectation": "When GET /items/ is called without `scope`, it returns what it did before this change: a normal user gets only their own items (not shared ones), a superuser gets all items, newest first, with skip (default 0), limit (default 100) and a count of the whole filtered set.",
++  "expectation": "When GET /items/ is called without `scope`, a normal user gets only their own items (not shared ones), a superuser gets all items, in both cases without archived ones, newest first, with skip (default 0), limit (default 100) and a count of the whole filtered set.",
+   "verification": [
+     {
+       "command": "cd backend && pytest tests/api/routes/test_items_sharing.py::test_list_items_default_excludes_shared tests/api/routes/test_items_sharing.py::test_list_items_default_superuser_sees_all",
+       "asserts": [
+         "first: a recipient's data and count hold only own items",
+-        "second: count equals the number of rows in item. Both also assert access on every entry"
++        "second: count equals the number of items that are not archived. Both also assert access on every entry"
+       ]
+     }
+   ],
+   "constraints": [
+-    "The only allowed differences are the added `access` field and, decision, a tie-break order by id desc after created_at desc (all scopes) so that pages are stable."
++    "Each item also carries `access` and `archived_at`, and, decision, a tie-break order by id desc after created_at desc (all scopes) keeps pages stable."
+   ],
+   "links": {
+     "depends_on": [
+diff --git a/specgraph/nodes/behaviors/MANAGE-06.json b/specgraph/nodes/behaviors/MANAGE-06.json
+index dce073b..4fb19fd 100644
+--- a/specgraph/nodes/behaviors/MANAGE-06.json
++++ b/specgraph/nodes/behaviors/MANAGE-06.json
+@@ -2,7 +2,7 @@
+   "id": "MANAGE-06",
+   "type": "behavior",
+   "title": "Recipients can remove themselves",
+-  "expectation": "When a user with a view or edit share calls DELETE /items/{id}/shares/{their own user_id}, their share is removed with 200; other shares stay.",
++  "expectation": "When a user with a view or edit share calls DELETE /items/{id}/shares/{their own user_id} of an item that is not archived, their share is removed with 200; other shares stay.",
+   "verification": [
+     {
+       "command": "cd backend && pytest tests/api/routes/test_item_shares.py::test_delete_own_share",
+diff --git a/specgraph/nodes/data-models/DM-ARCHIVE.json b/specgraph/nodes/data-models/DM-ARCHIVE.json
+new file mode 100644
+index 0000000..d591642
+--- /dev/null
++++ b/specgraph/nodes/data-models/DM-ARCHIVE.json
+@@ -0,0 +1,19 @@
++{
++  "$schema": "https://ursus.invalid/schemas/node.schema.json",
++  "id": "DM-ARCHIVE",
++  "type": "data_model",
++  "title": "Archive time of an item",
++  "statement": "Item.archived_at is a nullable time with time zone; null means not archived. Items that existed before are not archived.",
++  "constraints": [
++    "Downgrading the migration forgets what was archived and removes the `archived` and `restored` history events, which the older code cannot read."
++  ],
++  "verification": [
++    {
++      "command": "cd backend && pytest tests/api/routes/test_item_archive.py -k migration",
++      "asserts": [
++        "existing items get null",
++        "downgrade removes the column and the two kinds of events, and upgrade works again"
++      ]
++    }
++  ]
++}
+diff --git a/specgraph/nodes/data-models/DM-EVENT.json b/specgraph/nodes/data-models/DM-EVENT.json
+index bc6a486..856a318 100644
+--- a/specgraph/nodes/data-models/DM-EVENT.json
++++ b/specgraph/nodes/data-models/DM-EVENT.json
+@@ -3,7 +3,7 @@
+   "id": "DM-EVENT",
+   "type": "data_model",
+   "title": "Item history storage",
+-  "statement": "One row per event: the item, who did it, the action (created, changed, shared, permission_changed, unshared) and when. The rows go when the item is deleted. When the account of the person who did it is deleted the row stays, without a person. Items that existed before the history was introduced have none: nothing is backfilled.",
++  "statement": "One row per event: the item, who did it, the action (created, changed, shared, permission_changed, unshared, archived, restored) and when. The rows go when the item is deleted. When the account of the person who did it is deleted the row stays, without a person. Items that existed before the history was introduced have none: nothing is backfilled.",
+   "verification": [
+     {
+       "command": "cd backend && pytest tests/api/routes/test_item_history.py -k 'goes_with_item or deleted_account or migration'",
+diff --git a/specgraph/nodes/decisions/DEC-ACCESS.json b/specgraph/nodes/decisions/DEC-ACCESS.json
+index 44f361a..7dfe2a1 100644
+--- a/specgraph/nodes/decisions/DEC-ACCESS.json
++++ b/specgraph/nodes/decisions/DEC-ACCESS.json
+@@ -17,7 +17,8 @@
+     "constrains": [
+       "SHARE-ITEMS",
+       "SHARE-MANAGE",
+-      "HIST-01"
++      "HIST-01",
++      "ARCHIVE"
+     ]
+   }
+ }
+diff --git a/specgraph/nodes/domain/DOM-ACCESS.json b/specgraph/nodes/domain/DOM-ACCESS.json
+index 7304691..a150f42 100644
+--- a/specgraph/nodes/domain/DOM-ACCESS.json
++++ b/specgraph/nodes/domain/DOM-ACCESS.json
+@@ -2,7 +2,7 @@
+   "id": "DOM-ACCESS",
+   "type": "domain",
+   "title": "Item access levels",
+-  "statement": "A user's access to an item is exactly one of: `owner` (the user is the item's owner OR is a superuser, whether or not a share also exists), `edit` or `view` (the permission of the user's share on that item), or none. owner may read, change, delete and manage shares. edit may read and change. view may only read. Neither edit nor view may delete the item or share it on (manage shares), with one exception: any user may remove their own share. Error order on every endpoint that takes an item id: unknown item -> 404 `Item not found`; then existing item but insufficient access -> 403 `Not enough permissions` (the codes and texts the item routes already use); only then anything else (share lookup, user lookup by email), so people without the right cannot probe emails or shares. Decision: superusers report `owner` on items they do not own, because `access` says what the caller may do and they may do everything.",
++  "statement": "A user's access to an item is exactly one of: `owner` (the user is the item's owner OR is a superuser, whether or not a share also exists), `edit` or `view` (the permission of the user's share on that item), or none. owner may read, change, delete and manage shares. edit may read and change title and description. view may only read. Neither edit nor view may delete the item or share it on (manage shares), with one exception: any user may remove their own share (not while the item is archived). Error order on every endpoint that takes an item id: unknown item -> 404 `Item not found`; then existing item but insufficient access -> 403 `Not enough permissions` (the codes and texts the item routes already use); only then anything else (share lookup, user lookup by email), so people without the right cannot probe emails or shares. Decision: superusers report `owner` on items they do not own, because `access` says what the caller may do and they may do everything.",
+   "verification": [
+     {
+       "kind": "command",
+diff --git a/specgraph/nodes/features/APP.json b/specgraph/nodes/features/APP.json
+index cd1d269..19df0db 100644
+--- a/specgraph/nodes/features/APP.json
++++ b/specgraph/nodes/features/APP.json
+@@ -8,7 +8,8 @@
+     "contains": [
+       "SHARE",
+       "HISTORY",
+-      "USERS"
++      "USERS",
++      "ARCHIVE"
+     ]
+   }
+ }
+diff --git a/specgraph/nodes/features/ARCHIVE.json b/specgraph/nodes/features/ARCHIVE.json
+new file mode 100644
+index 0000000..4b04985
+--- /dev/null
++++ b/specgraph/nodes/features/ARCHIVE.json
+@@ -0,0 +1,14 @@
++{
++  "$schema": "https://ursus.invalid/schemas/node.schema.json",
++  "id": "ARCHIVE",
++  "type": "feature",
++  "title": "Put items away",
++  "description": "Owners put items away without deleting them, look them up in the archive and bring them back.",
++  "links": {
++    "contains": [
++      "ARCH-01",
++      "ARCH-02",
++      "DM-ARCHIVE"
++    ]
++  }
++}
+diff --git a/specgraph/nodes/policies/POL-ARCHIVE-FROZEN.json b/specgraph/nodes/policies/POL-ARCHIVE-FROZEN.json
+new file mode 100644
+index 0000000..e796b29
+--- /dev/null
++++ b/specgraph/nodes/policies/POL-ARCHIVE-FROZEN.json
+@@ -0,0 +1,32 @@
++{
++  "$schema": "https://ursus.invalid/schemas/node.schema.json",
++  "id": "POL-ARCHIVE-FROZEN",
++  "type": "policy",
++  "title": "An archived item is frozen",
++  "statement": "Nothing about an archived item can be changed, by anyone, superusers included, neither by what exists now nor by what is added later: the attempt gives 409 `Item is archived` and changes nothing. Only restoring and deleting it are possible. Whoever could open it still can, by its address.",
++  "severity": "hard",
++  "constraints": [
++    "Also refused: a save or share that would change nothing, and a recipient removing their own share.",
++    "The 409 comes after 404 and 403 and before anything else, such as the lookup of a share or of a person by email.",
++    "Deleting an account is not a change to the items it had a share on: it succeeds and ends those shares, archived or not.",
++    "Every change of an item or its shares goes through the helpers of backend/app/crud.py, which lock the item and refuse an archived one, so that a change and archiving at the same time cannot both win."
++  ],
++  "verification": [
++    {
++      "command": "cd backend && pytest tests/api/routes/test_item_archive.py -k 'frozen or meanwhile'",
++      "asserts": [
++        "update, share, change of permission and removal of a share are refused with 409 for owner, superuser, edit and the recipient, and nothing changes",
++        "no access stays 403",
++        "409 before the lookup of person or share",
++        "reading by address and deleting still work",
++        "deleting a recipient's account still ends the share",
++        "a change that waits for an archiving is refused"
++      ]
++    }
++  ],
++  "links": {
++    "constrains": [
++      "APP"
++    ]
++  }
++}
+diff --git a/specgraph/nodes/policies/POL-ARCHIVE-HIDDEN.json b/specgraph/nodes/policies/POL-ARCHIVE-HIDDEN.json
+new file mode 100644
+index 0000000..b02421f
+--- /dev/null
++++ b/specgraph/nodes/policies/POL-ARCHIVE-HIDDEN.json
+@@ -0,0 +1,22 @@
++{
++  "$schema": "https://ursus.invalid/schemas/node.schema.json",
++  "id": "POL-ARCHIVE-HIDDEN",
++  "type": "policy",
++  "title": "What is archived is out of the way",
++  "statement": "An archived item is in no list of items and counts in no number of items, for everyone, superusers included, in whatever exists now or is added later. The one exception is who asks for the archive with GET /items/?archived=true. Lists that belong to one item and are read by its address (its shares, its history) are not affected.",
++  "severity": "hard",
++  "verification": [
++    {
++      "command": "cd backend && pytest tests/api/routes/test_item_archive.py -k list",
++      "asserts": [
++        "no archived item in data or count of any scope, superusers included",
++        "shares and history of an archived item can still be read"
++      ]
++    }
++  ],
++  "links": {
++    "constrains": [
++      "APP"
++    ]
++  }
++}
+diff --git a/specgraph/nodes/policies/POL-BACKEND.json b/specgraph/nodes/policies/POL-BACKEND.json
+index f5fa6f7..955b5e1 100644
+--- a/specgraph/nodes/policies/POL-BACKEND.json
++++ b/specgraph/nodes/policies/POL-BACKEND.json
+@@ -15,7 +15,8 @@
+     "constrains": [
+       "SHARE",
+       "HISTORY",
+-      "USERS"
++      "USERS",
++      "ARCHIVE"
+     ]
+   }
+ }
+diff --git a/specgraph/nodes/policies/POL-CONTENT-ONLY.json b/specgraph/nodes/policies/POL-CONTENT-ONLY.json
+new file mode 100644
+index 0000000..bba65fd
+--- /dev/null
++++ b/specgraph/nodes/policies/POL-CONTENT-ONLY.json
+@@ -0,0 +1,23 @@
++{
++  "$schema": "https://ursus.invalid/schemas/node.schema.json",
++  "id": "POL-CONTENT-ONLY",
++  "type": "policy",
++  "title": "edit is for content; everything else is the owner's",
++  "statement": "People with `edit` work on the content of an item, that is its title and description. Everything else about it, whether it is put away, who gets to see it, who is in charge of it, is up to the owner and superusers, and so is whatever else is added to items later. The one exception: anyone may remove their own share.",
++  "severity": "hard",
++  "verification": [
++    {
++      "command": "cd backend && pytest tests/api/routes/test_item_archive.py -k only_owner",
++      "asserts": [
++        "edit and view recipients and strangers cannot archive or restore",
++        "an edit recipient cannot change who has a share",
++        "an update by an edit recipient changes nothing but title and description"
++      ]
++    }
++  ],
++  "links": {
++    "constrains": [
++      "APP"
++    ]
++  }
++}

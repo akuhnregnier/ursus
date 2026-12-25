@@ -1,0 +1,1 @@
+- ursus-author: `ursus new policy X --parent APP` only files the rule under APP; it binds nothing until `ursus link X constrains APP`. `check --strict` stayed ok, and I only noticed late from `context --rule-titles`. Wanted: a lint warning for a policy that binds nothing. Did: linked all four new rules. Minor.

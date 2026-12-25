@@ -1,0 +1,5 @@
+- prettier over `src` (no format script in the repo) also reformatted the untouched src/index.css; wanted only my files; reverted it. minor
+- `ursus edit FORM-GUARD --assert ...` on a node with two checks was refused and asked for `--verification` first; clear message, redid it. minor
+- jsdom/userEvent submits on Enter without a `submitter` (buttons linked by `form=` are ignored), unlike browsers; made only an explicit 'Submit' publish. minor
+- The mswjs mock database is not emptied between tests of one file (`resetDb` clears localStorage only); a draft test saw an earlier test's record. Cleared by title in the test. minor
+- Focus and outside-click behaviour of the nested discard dialog was wrong in Chromium while all jsdom tests passed; found with a temporary Playwright script, fixed. major

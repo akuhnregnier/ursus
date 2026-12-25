@@ -1,0 +1,2 @@
+- e2e (minor): `yarn playwright test` in apps/react-vite fails: the local Playwright wants chromium_headless_shell-1217, which is not installed (and downloads are not allowed). Wanted: the repo config to use the preinstalled Chromium. Did: ran with a temporary config setting `launchOptions.executablePath=/opt/pw-browsers/chromium` and deleted it afterwards.
+- tests (minor): the mock database keeps its rows between tests of one file, so counting all rows fails. Did: count only the test's own rows.
