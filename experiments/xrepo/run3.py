@@ -126,12 +126,32 @@ def graph0(b):
     f.write_text(code + s.git(f"diff $(git rev-list --max-parents=0 HEAD) HEAD -- specgraph") + "\n"); s.slim("w")
 
 
+AREAS = {"RCP": "recipes themselves (`/api/recipes`: creating, reading, changing, duplicating, deleting, slugs, images and assets, settings, last made, search and paging, bulk actions, exports).",
+    "SOC": "what people add to recipes (comments, timeline events, ratings and favourites) and share links of recipes.",
+    "IMP": "getting recipes in (importing from an address, from HTML, JSON, zip and images, the ingredient parser, AI providers, migrations from other apps with their reports).",
+    "ORG": "cookbooks and organizers (categories, tags, tools), with the query filters they use.",
+    "FOOD": "foods, units, labels and seeding them, with merging and aliases.",
+    "SHOP": "shopping lists and their items (`/api/households/shopping`), with recipes on lists and label order. Shopping lists only, not the meal plan.",
+    "HH": "households (`/api/households`: preferences, members and their permissions, invitations, webhooks, notifications, recipe actions, meal plan rules, statistics).",
+    "USR": "users and signing in (login, tokens, password reset, registration, OIDC and LDAP, profile and picture, API tokens, lockout).",
+    "ADM": "administration (`/api/admin`: managing groups, households and users, backups and restore, maintenance, e-mail, about) and scheduled tasks.",
+    "PUB": "what is reachable without signing in (`/api/explore`, media, link previews, the calendar feed only where it is not the meal plan's) and the group's own pages (`/api/groups`: self service, preferences, storage)."}
+
+
+def area(p):
+    """Round five: one more area of the product in the starting graph, by an agent that knows only today's code."""
+    s = Chain("base", f"mealie-api-chain/none/{p.lower()}"); s.ursus = True; w = s.ws / "w"
+    if (s.run / "area/result.json").exists(): return
+    s.start(graph=True); s.agent("area", "w", s.fill("r5/area.md", AREA=AREAS[p], PREFIX=p), True, 6)
+    s.git("add specgraph && git commit -qm Graph"); shutil.copytree(w / "specgraph", s.run / "area/graph", dirs_exist_ok=True); s.slim("w"); print(f"{time.strftime('%H:%M:%S')} {p}: {len(list((w / 'specgraph/nodes').rglob('*.json')))} nodes", flush=True)
+
+
 if __name__ == "__main__":
     rnd, stage, a = sys.argv[1], sys.argv[2], sys.argv[3:]
     if stage == "in":
         f = Chain(rnd, a[0]); sys.exit(subprocess.run(ns(a[1], f.ws / "w", f.project, [(f.dir / "accept", "/work/accept")], f.ursus), env=f.env("w")).returncode)
     def go(x):
         for st in stage.split(","):
-            try: {"notes": notes, "graph0": graph0}[st](x) if st in ("notes", "graph0") else getattr(Chain(rnd, x), st)()
+            try: {"notes": notes, "graph0": graph0, "area": area}[st](x) if st in ("notes", "graph0", "area") else getattr(Chain(rnd, x), st)()
             except (Exception, SystemExit) as e: return print(f"{x} {st}: FAILED {type(e).__name__} {e}", flush=True)
     with cf.ThreadPoolExecutor(int(os.environ.get("XSLOTS", "3"))) as p: list(p.map(go, a))

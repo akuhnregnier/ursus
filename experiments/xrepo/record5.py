@@ -1,0 +1,70 @@
+#!/usr/bin/env python3
+"""The record of the whole product for round five, in both forms with the same text.   record5.py OUT
+OUT/specgraph: the graph of the meal plan, the areas (runs/base/.../area) and the owner's agreements (rules5.py). OUT/product: the same nodes as notes in files by area. Written by this script and not by an agent, so that both forms say the same."""
+import json, os, re, shutil, sys
+from pathlib import Path
+from rules5 import A
+from run3 import AREAS
+
+W = Path(os.environ["XWORK"]) / "runs/base/mealie-api-chain/none"; out = Path(sys.argv[1]); TEXT = ("description", "expectation", "statement", "rationale")
+def load(g):
+    i = json.loads((g / "graph.json").read_text()); return i, {n["id"]: (n["path"], json.loads((g / n["path"]).read_text())) for n in i["nodes"]}
+
+idx, nodes = load(W / "g/graph0/graph"); base = json.loads(json.dumps(nodes)); top = {"MEALPLAN": "MEALPLAN", "ALL": "MEALIE"}
+def links(a, b):
+    for e, ts in (b.get("links") or {}).items():
+        l = a.setdefault("links", {}).setdefault(e, []); l += [t for t in ts if t not in l]
+for p in AREAS:
+    _, new = load(W / p.lower() / "area/graph")
+    for i, (path, n) in new.items():
+        if i not in nodes: nodes[i] = (path, n)
+        elif i in base:
+            links(nodes[i][1], n); b = base[i][1]; d = [k for k in n if k != "links" and n[k] != b.get(k)]
+            if d: print("changed by", p, i, d, "(left as it was)")
+        elif n != nodes[i][1]: print("two authors:", i)
+    mine = [c for c in new["MEALIE"][1]["links"]["contains"] if c not in base["MEALIE"][1]["links"]["contains"] and new[c][1]["type"] == "feature"]
+    top[p] = next((c for c in mine), None); print(p, len(new) - len(base), "nodes, top", mine)
+for i, home, binds, title, text, _ in A:
+    nodes[i] = (f"nodes/policies/{i}.json", {"$schema": "https://ursus.invalid/schemas/node.schema.json", "id": i, "type": "policy", "title": title, "statement": text, "severity": "hard", "links": {"constrains": [top[b] for b in binds]}})
+    links(nodes[top[home]][1], {"links": {"contains": [i]}})
+shutil.rmtree(out, ignore_errors=True); (out / "product").mkdir(parents=True)
+dump = lambda p, x: (p.parent.mkdir(parents=True, exist_ok=True), p.write_text(json.dumps(x, indent=2, ensure_ascii=False) + "\n"))
+idx["nodes"] = [{"id": i, "path": p, "expectedType": n["type"]} for i, (p, n) in nodes.items()]; dump(out / "specgraph/graph.json", idx)
+for p, n in nodes.values(): dump(out / "specgraph" / p, n)
+
+# -- as notes
+N = {i: n for i, (_, n) in nodes.items()}; up = {c: i for i, n in N.items() for c in (n.get("links") or {}).get("contains", [])}
+ids = re.compile(r"\b(" + "|".join(sorted(map(re.escape, N), key=len, reverse=True)) + r")\b")
+def area(i):
+    while up.get(i, "MEALIE") != "MEALIE": i = up[i]
+    return i
+plain = lambda t: ids.sub(lambda m: f'"{N[m[1]]["title"]}"', t)
+seen = set()
+def write(i, depth, home):
+    if i in seen: return []
+    seen.add(i); n = N[i]; l = n.get("links") or {}; t = [f"{'#' * depth} {n['title']}", ""] + [x for k in TEXT if n.get(k) for x in (("Why: " if k == "rationale" else "") + plain(n[k]), "")]
+    if n.get("constraints"): t += [f"- {plain(c if isinstance(c, str) else c.get('text', json.dumps(c)))}" for c in n["constraints"]] + [""]
+    for e, w in (("constrains", "Applies to"), ("implements", "Follows"), ("depends_on", "Builds on")):
+        x = [c for c in l.get(e, []) if not (e == "constrains" and c == home)]
+        if x: t += [f"{w}: " + ", ".join(f"{N[c]['title']}" if c != "MEALIE" else "the whole product" for c in x) + ".", ""]
+    kids = l.get("contains", []); order = sorted(kids, key=lambda c: ("policy", "decision", "domain").index(N[c]["type"]) if N[c]["type"] in ("policy", "decision", "domain") else 9)
+    for c in order: t += write(c, min(depth + 1, 6), home)
+    return t
+files = []
+tops = [c for c in N["MEALIE"]["links"]["contains"] if N[c]["type"] == "feature"]; seen |= {"MEALIE"}
+loose = [i for i in N if i not in up and i != "MEALIE"] + [c for c in N["MEALIE"]["links"]["contains"] if N[c]["type"] != "feature"]
+def home(i):  # a node that no group holds stands where a person would put it: with the one area that it is about, else in front
+    l = N[i].get("links") or {}; users = {area(j) for j, n in N.items() if i in sum(((n.get("links") or {}).get(e, []) for e in ("implements", "depends_on")), []) and area(j) != j}
+    to = {area(c) for c in l.get("constrains", [])} or users; return next(iter(to)) if len(to) == 1 and to <= set(tops) else None
+where = {i: home(i) for i in loose}
+for c in tops:
+    t = write(c, 1, c)
+    for i in loose:
+        if where[i] == c: t += write(i, 2, c)
+    f = re.sub(r"[^a-z]+", "-", N[c]["title"].lower()).strip("-")[:40] + ".md"; (out / "product" / f).write_text("\n".join(t).rstrip() + "\n"); files.append((f, N[c]["title"]))
+g = ["# Rules for the whole product", ""]
+for i in loose:
+    if where[i] is None: g += write(i, 2, "MEALIE")
+(out / "product/general.md").write_text("\n".join(g).rstrip() + "\n")
+(out / "product/README.md").write_text(f"# Rules and decisions of the product\n\n{plain(N['MEALIE'].get('description', ''))}\n\nEvery area has its own file. What holds for the whole product is in general.md. A rule stands once, in the area where it was made; \"Applies to\" says where else it holds.\n\n- [general.md](general.md): Rules for the whole product\n" + "".join(f"- [{f}]({f}): {t}\n" for f, t in files))
+print("left out:", sorted(set(N) - seen)); print(len(N), "nodes,", sum(f.stat().st_size for f in (out / "product").iterdir()) // 1000, "KB notes,", sum(f.stat().st_size for f in (out / "specgraph").rglob("*.json")) // 1000, "KB graph")
