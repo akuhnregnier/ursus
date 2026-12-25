@@ -3,7 +3,7 @@
 use clap::{ArgMatches, CommandFactory, FromArgMatches, Parser, Subcommand};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use ursus_core::edit::{Dir, NewCheck, NodeEdit, NodeSpec};
+use ursus_core::edit::{Dir, DropAssert, NewCheck, NodeEdit, NodeSpec};
 use ursus_core::query;
 use ursus_core::{lint, specdir, validate, Graph, SpecDir};
 
@@ -92,6 +92,24 @@ fn checks_arg(m: &ArgMatches) -> (Vec<NewCheck>, Vec<String>) {
         }
     }
     (checks, loose)
+}
+
+/// The asserts to drop, each with the check named before it.
+fn drop_asserts_arg(m: &ArgMatches) -> Vec<DropAssert> {
+    let args = |name: &str| -> Vec<(usize, String)> {
+        let at = m.indices_of(name).into_iter().flatten();
+        let values = m.get_many::<String>(name).into_iter().flatten().cloned();
+        at.zip(values).collect()
+    };
+    let commands = args("verification");
+    let of = |at: usize| commands.iter().rfind(|c| c.0 < at).map(|c| c.1.clone());
+    let drops = args("drop_asserts").into_iter();
+    drops
+        .map(|(at, text)| DropAssert {
+            text,
+            command: of(at),
+        })
+        .collect()
 }
 
 fn parse_link(s: &str) -> Result<(String, String), String> {
@@ -269,7 +287,7 @@ enum Cmd {
         /// --replace. The last check needs a --verification that replaces it.
         #[arg(long, value_name = "TEXT", group = "change")]
         drop_verification: Vec<String>,
-        /// Drop the assert that contains TEXT (repeatable).
+        /// Drop the assert that contains TEXT (repeatable). When several checks have it: the --verification before it names the check.
         #[arg(
             long = "drop-assert",
             value_name = "TEXT",
@@ -628,6 +646,13 @@ fn titles(g: &Graph, nodes: &[usize], as_json: bool) {
         let links = match links.is_empty() {
             true => "no links".into(),
             false => links.join(", "),
+        };
+        let links = match lint::binds_nothing(g, i) {
+            true => format!(
+                "{links}; BINDS NOTHING: `ursus link {} constrains ID`",
+                n.id
+            ),
+            false => links,
         };
         println!("{} [{}]: {} ({links})", n.id, n.ty, n.label);
     }
@@ -1068,7 +1093,6 @@ fn run(cli: Cli, args: &ArgMatches) -> Result<u8, String> {
             constraints,
             drop_constraints,
             drop_verification,
-            drop_asserts,
             category,
             severity,
             rationale,
@@ -1089,7 +1113,7 @@ fn run(cli: Cli, args: &ArgMatches) -> Result<u8, String> {
                 verification,
                 asserts,
                 drop_verification,
-                drop_asserts,
+                drop_asserts: drop_asserts_arg(args),
                 category,
                 severity,
                 rationale,

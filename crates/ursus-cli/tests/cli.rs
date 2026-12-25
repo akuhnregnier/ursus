@@ -415,6 +415,48 @@ fn init_starts_a_strictly_valid_graph_found_from_subdirectories() {
 }
 
 #[test]
+fn a_policy_that_is_only_filed_in_a_group_is_pointed_out() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path();
+    let run = |args: &[&str]| {
+        let o = ursus().args(args).current_dir(repo).output().unwrap();
+        let text = [o.stdout, o.stderr].concat();
+        (o.status.code(), String::from_utf8(text).unwrap())
+    };
+    let init = ["init", "APP", "--title", "App", "--description"];
+    assert_eq!(run(&[&init[..], &["Sells things."]].concat()).0, Some(0));
+    let new = ["new", "policy", "POL-1", "--parent", "APP", "--title"];
+    let more = ["Quiet", "--text", "No sounds at all.", "--severity", "hard"];
+    let check = ["--verification", "ears", "--assert", "quiet"];
+    assert_eq!(run(&[&new[..], &more, &check].concat()).0, Some(0));
+    let hint = "ursus link POL-1 constrains ID";
+    let (code, text) = run(&["lint", "--strict"]);
+    assert_eq!(code, Some(1), "{text}");
+    assert!(text.contains("[binds_nothing] POL-1:") && text.contains(hint));
+    let (_, text) = run(&["context", "--titles", "POL-1", "APP"]);
+    assert!(text.contains("(in APP; BINDS NOTHING: "), "{text}");
+    assert_eq!(text.matches(hint).count(), 1, "{text}");
+    // it is advice: the graph stays valid
+    assert_eq!(run(&["check", "--strict"]).0, Some(0));
+    assert_eq!(run(&["link", "POL-1", "constrains", "APP"]).0, Some(0));
+    assert_eq!(run(&["lint", "--strict"]).0, Some(0));
+    let (_, text) = run(&["context", "--titles", "POL-1"]);
+    assert!(!text.contains("BINDS NOTHING"), "{text}");
+
+    // --verification names the check that loses the assert, whatever stands before it
+    let second = ["edit", "POL-1", "--verification", "mouth", "--assert"];
+    assert_eq!(run(&[&second[..], &["quiet"]].concat()).0, Some(0));
+    let (code, text) = run(&["edit", "POL-1", "--drop-assert", "quiet"]);
+    assert_eq!(code, Some(2), "{text}");
+    assert!(text.contains("--verification COMMAND before the --drop-assert"));
+    let drop = ["edit", "POL-1", "--verification", "mouth", "--drop-assert"];
+    let (code, text) = run(&[&drop[..], &["quiet"]].concat());
+    assert_eq!((code, text.trim()), (Some(0), "edited"));
+    let (_, text) = run(&["show", "POL-1", "--checks"]);
+    assert!(text.contains("ears\n  - quiet\nmouth\n"), "{text}");
+}
+
+#[test]
 fn context_prints_shared_rules_once_and_takes_a_subtree() {
     let g = golden().join("examples/03-layered-webapp");
     let ctx = |args: &[&str]| out(ursus().arg("context").args(args).arg("-g").arg(&g));

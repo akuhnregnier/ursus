@@ -3,7 +3,8 @@
 //! Orphans are an error in [`crate::check`], not a lint finding. [`components`] adds an informational report
 //! of the weakly connected components. Codes: `redundant_edge` (a `depends_on` already implied by a longer
 //! `depends_on` path), `near_duplicate` (same type, near-identical title or normative text), `stale_pin`
-//! (`pin_missing` / `pin_mismatch` from [`crate::check`]), `outside_root` (see [`outside_root`]).
+//! (`pin_missing` / `pin_mismatch` from [`crate::check`]), `outside_root` (see [`outside_root`]), `binds_nothing`
+//! (see [`binds_nothing`]).
 use crate::model::Graph;
 use crate::query::{reachable, Direction};
 use crate::specdir::SpecDir;
@@ -132,7 +133,26 @@ pub fn lint_graph(g: &Graph) -> Vec<Finding> {
             }
         }
     }
+    for i in (0..g.nodes.len()).filter(|&i| binds_nothing(g, i)) {
+        let id = &g.nodes[i].id;
+        out.push(Finding {
+            code: "binds_nothing",
+            node: id.clone(),
+            message: format!(
+                "it has no `constrains` link, and being in a group binds nothing (`ursus link {id} constrains ID`)"
+            ),
+        });
+    }
     out
+}
+
+/// Whether node `i` is a policy without a `constrains` link to an existing node. Decisions are left out: many only
+/// record a choice that others `depends_on`. So is a policy that another one supersedes.
+pub fn binds_nothing(g: &Graph, i: usize) -> bool {
+    let linked = |e: &crate::model::Edge| {
+        (e.from == i && e.ty == "constrains") || (e.to == i && e.ty == "supersedes")
+    };
+    g.nodes[i].ty == "policy" && !g.edges.iter().any(linked)
 }
 
 /// Features and behaviors that the feature `root` does not contain, so that rules on it miss them. A node inside
@@ -243,6 +263,29 @@ mod tests {
             node("B", "Bravo item", &[]),
         ]);
         assert!(lint_graph(&g).is_empty());
+    }
+
+    #[test]
+    fn a_policy_that_constrains_nothing_is_reported_even_inside_a_group() {
+        let n = |id: &str, ty: &str, links: Value| json!({"id": id, "type": ty, "title": id, "links": links});
+        let g = graph(vec![
+            n("APP", "feature", json!({"contains": ["P-FILED", "D"]})),
+            n("P-FILED", "policy", json!({"depends_on": ["APP"]})),
+            n(
+                "P-LINKED",
+                "policy",
+                json!({"constrains": ["APP"], "supersedes": ["P-OLD"]}),
+            ),
+            n("P-OLD", "policy", json!({})),
+            n("P-DANGLING", "policy", json!({"constrains": ["GONE"]})),
+            n("D", "decision", json!({})),
+        ]);
+        let found: Vec<String> = codes(&g)
+            .into_iter()
+            .filter(|c| c.0 == "binds_nothing")
+            .map(|c| c.1)
+            .collect();
+        assert_eq!(found, ["P-FILED", "P-DANGLING"]);
     }
 
     #[test]

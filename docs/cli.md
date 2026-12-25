@@ -197,7 +197,7 @@ Changes what a node says without opening its file. Prints `edited` or `no change
 
 - `--replace OLD NEW` is for small changes. `OLD` has to stand exactly once in the node's title, text, constraints, checks, asserts and metadata. It also changes the command of a check, which keeps its asserts, and the description or steps of a check that is done by hand. A passage lies within the text or within one constraint, not across: one `--replace` for each. An `OLD` with `- ` in front, as `show` and `context` print it, also means a constraint or assert that starts with it.
 - `--text` sets the `expectation`, `statement` or `description`, whichever the node has. `--text -` reads it from stdin, for text with quotes and backticks. The `constraints` stay as they are, which `show` prints below the text; a note on stderr lists them unless the same call adds or drops some.
-- `--drop-constraint`, `--drop-verification` and `--drop-assert` take the whole entry, or a part of it that no other entry contains.
+- `--drop-constraint`, `--drop-verification` and `--drop-assert` take the whole entry, or a part of it that no other entry contains. When several checks have the assert, the `--verification` before `--drop-assert` names the check: `--verification "pytest tests/test_mail.py" --drop-assert "the mail has no address"`.
 - `--verification` adds a check. If the node already has that command, it only gets the `--assert` entries it does not have. `--assert` belongs to the `--verification` before it. Without one before it, it belongs to the node's only check, and the edit is refused if the node has several, those of the same call included.
 - The last check can only be replaced: `--drop-verification TEXT --verification COMMAND`.
 - Drops come first, then replacements, then what is set or added: a check is replaced by dropping and adding it in one call.
@@ -309,6 +309,7 @@ Advisory minimalism and vetting heuristics. Each finding is printed as `[code] n
 | `redundant_edge` | a `depends_on` is implied by a longer `depends_on` path |
 | `near_duplicate` | two nodes of the same type have a Jaccard similarity of at least 0.8 on title and text tokens |
 | `outside_root` | the graph's `root` is a feature and does not contain this feature or behavior, so [rules for the whole product](constraints.md#rules-for-the-whole-product) miss it. What is inside a reported feature is not reported again |
+| `binds_nothing` | a policy has no `constrains` link. Being in a group (`--parent`) only files it there. `context --titles` marks it too |
 | `stale_pin` | a pin is missing or differs from its source (`pin_missing` or `pin_mismatch`) |
 
 - `--strict`: Exits `1` when there are findings. Without it, `lint` always exits `0`. The components report below never affects the exit status.
