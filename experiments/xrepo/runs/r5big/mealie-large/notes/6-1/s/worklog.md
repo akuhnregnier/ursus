@@ -1,0 +1,8 @@
+- (minor) Ran the code generation (`uv run --frozen python dev/code-generation/main.py`). It reordered many `schema/*/__init__.py` files and then failed at the TypeScript step (`pnpm lint`, frontend packages not installed). Wanted: types generated. Ran ruff to restore the order; trying `pnpm install` next.
+- (major) `pnpm install --frozen-lockfile` in frontend/ failed ("unable to open database file"; the /work volume is at 93% of its inodes, and ruff reported "No space left on device" around then). Wanted: full frontend tooling. Removed what it had created, installed only `json-schema-to-typescript` in a temporary folder and ran `gen_ts_types` with its `pnpm lint --fix` step skipped. So the generated recipe.ts was not linted by ESLint, and no frontend checks ran.
+- (minor) Code generation also changes `meal-plan.ts` (copy types missing in the committed file) and `analytics.ts`, unrelated to this work. Reverted them to keep the commit to this feature.
+- (minor) Code generator `data-paths routes` failed on settings validation until run with `PRODUCTION=false`.
+- (minor) `tests/.../test_recipe_crud.py` fails a varying 1-4 tests with `-n 3`, also without my change (tests depend on each other); all 94 pass in one process.
+- (minor) semgrep is not installed, so the `py:semgrep` rules were not run.
+- (minor) A recipe ingredient saved without `referenceId` reads back with a new random one every time; cost me a round of failing tests. Left as is.
+- (minor) Guessed: the notes' group isolation rule versus "a planned meal keeps its amount" for other households' plans; adjusted all households' entries (see notes).

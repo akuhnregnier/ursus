@@ -1,0 +1,319 @@
+diff --git a/mealie/repos/repository_recipes.py b/mealie/repos/repository_recipes.py
+index 8490284..174cde6 100644
+--- a/mealie/repos/repository_recipes.py
++++ b/mealie/repos/repository_recipes.py
+@@ -1,3 +1,4 @@
++import math
+ import re as re
+ from collections.abc import Iterable, Sequence
+ from datetime import UTC, datetime
+@@ -156,6 +157,40 @@ class RepositoryRecipes(RecipeSuggestionMixin, HouseholdRepositoryGeneric[Recipe
+ 
+         raise RuntimeError(f"Failed to create recipe '{original_name}' after {max_retries} attempts")
+ 
++    def scale(self, slug: str, factor: float) -> RecipeOut:
++        """
++        Multiplies the ingredient amounts, servings, and yield quantity of a recipe.
++
++        The rows change in place. `update` rebuilds every ingredient from a schema, which rounds the amounts.
++
++        Raises:
++            OverflowError: a result is too large to store
++        """
++        recipe = self._query_one(slug, "slug")
++
++        def multiply(value: float | None) -> float | None:
++            if not value:
++                return value
++
++            result = value * factor
++            if not math.isfinite(result):
++                raise OverflowError("The factor makes an amount too large")
++
++            return result
++
++        servings = multiply(recipe.recipe_servings)
++        yield_quantity = multiply(recipe.recipe_yield_quantity)
++        quantities = [multiply(ingredient.quantity) for ingredient in recipe.recipe_ingredient]
++
++        recipe.recipe_servings = servings
++        recipe.recipe_yield_quantity = yield_quantity
++        for ingredient, quantity in zip(recipe.recipe_ingredient, quantities, strict=True):
++            ingredient.quantity = quantity
++        recipe.date_updated = datetime.now(UTC)
++
++        self.session.commit()
++        return self.schema.model_validate(recipe)
++
+     def _delete_recipe(self, recipe: RecipeModel) -> RecipeOut:
+         recipe_as_model = self.schema.model_validate(recipe)
+ 
+diff --git a/mealie/routes/recipe/recipe_crud_routes.py b/mealie/routes/recipe/recipe_crud_routes.py
+index 1c6bd44..37e6f86 100644
+--- a/mealie/routes/recipe/recipe_crud_routes.py
++++ b/mealie/routes/recipe/recipe_crud_routes.py
+@@ -47,6 +47,7 @@ from mealie.schema.recipe.recipe_scraper import ScrapeRecipeAI, ScrapeRecipeTest
+ from mealie.schema.recipe.recipe_suggestion import RecipeSuggestionQuery, RecipeSuggestionResponse
+ from mealie.schema.recipe.request_helpers import (
+     RecipeDuplicate,
++    RecipeScale,
+     UpdateImageResponse,
+ )
+ from mealie.schema.response import PaginationBase, PaginationQuery
+@@ -716,6 +717,36 @@ class RecipeController(BaseRecipeController):
+ 
+         return new_recipe
+ 
++    @router.post("/{slug}/scale", response_model=RecipeOut)
++    def scale_one(self, slug: str, data: RecipeScale):
++        """
++        Permanently multiplies the ingredient amounts, servings, and yield quantity of a recipe by a factor.
++        Texts and ingredients without an amount do not change.
++        """
++        try:
++            recipe = self.service.scale(slug, data.factor)
++        except OverflowError as e:
++            raise HTTPException(
++                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=ErrorResponse.respond(message=str(e))
++            ) from e
++        except Exception as e:
++            self.handle_exceptions(e)
++
++        if recipe:
++            self.publish_event(
++                event_type=EventTypes.recipe_updated,
++                document_data=EventRecipeData(operation=EventOperation.update, recipe_slug=recipe.slug),
++                group_id=recipe.group_id,
++                household_id=recipe.household_id,
++                message=self.t(
++                    "notifications.generic-updated-with-url",
++                    name=recipe.name,
++                    url=urls.recipe_url(self.group.slug, recipe.slug, self.settings.BASE_URL),
++                ),
++            )
++
++        return recipe
++
+     @router.put("/{slug}", response_model=RecipeOut)
+     def update_one(self, slug: str, data: RecipeDraft):
+         """Updates a recipe by existing slug and data."""
+diff --git a/mealie/schema/recipe/__init__.py b/mealie/schema/recipe/__init__.py
+index 7c62bb0..574b514 100644
+--- a/mealie/schema/recipe/__init__.py
++++ b/mealie/schema/recipe/__init__.py
+@@ -107,7 +107,7 @@ from .recipe_timeline_events import (
+     TimelineEventType,
+ )
+ from .recipe_tool import ToolWithRecipes
+-from .request_helpers import RecipeDuplicate, UpdateImageResponse
++from .request_helpers import RecipeDuplicate, RecipeScale, UpdateImageResponse
+ 
+ __all__ = [
+     "ToolWithRecipes",
+@@ -125,6 +125,7 @@ __all__ = [
+     "RecipeShareTokenSave",
+     "RecipeShareTokenSummary",
+     "RecipeDuplicate",
++    "RecipeScale",
+     "UpdateImageResponse",
+     "RecipeNote",
+     "CategoryWithRecipes",
+diff --git a/mealie/schema/recipe/request_helpers.py b/mealie/schema/recipe/request_helpers.py
+index 769a7d8..ba26c0d 100644
+--- a/mealie/schema/recipe/request_helpers.py
++++ b/mealie/schema/recipe/request_helpers.py
+@@ -1,4 +1,6 @@
+-from pydantic import BaseModel
++from pydantic import BaseModel, Field
++
++from mealie.schema._mealie import MealieModel
+ 
+ # TODO: Should these exist?!?!?!?!?
+ 
+@@ -7,5 +9,9 @@ class UpdateImageResponse(BaseModel):
+     image: str
+ 
+ 
++class RecipeScale(MealieModel):
++    factor: float = Field(gt=0, allow_inf_nan=False)
++
++
+ class RecipeDuplicate(BaseModel):
+     name: str | None = None
+diff --git a/mealie/services/recipe/recipe_service.py b/mealie/services/recipe/recipe_service.py
+index 3af610b..cf3b44f 100644
+--- a/mealie/services/recipe/recipe_service.py
++++ b/mealie/services/recipe/recipe_service.py
+@@ -816,6 +816,14 @@ class RecipeService(RecipeServiceBase):
+         self.check_assets(new_data, recipe.slug)
+         return new_data
+ 
++    def scale(self, slug_or_id: str | UUID, factor: float) -> RecipeOut:
++        recipe = self.get_one(slug_or_id)
++
++        if not self.can_update([recipe.slug]):
++            raise exceptions.PermissionDenied("You do not have permission to edit this recipe.")
++
++        return self.group_recipes.scale(recipe.slug, factor)
++
+     def update_last_made(self, slug_or_id: str | UUID, timestamp: datetime | None) -> RecipeOut:
+         # we bypass the pre update check since any user can update a recipe's last made date, even if it's locked,
+         # or if the user belongs to a different household
+diff --git a/tests/integration_tests/user_recipe_tests/test_recipe_scale.py b/tests/integration_tests/user_recipe_tests/test_recipe_scale.py
+new file mode 100644
+index 0000000..517f2ce
+--- /dev/null
++++ b/tests/integration_tests/user_recipe_tests/test_recipe_scale.py
+@@ -0,0 +1,136 @@
++from uuid import uuid4
++
++import pytest
++from fastapi.testclient import TestClient
++
++from tests.utils import api_routes
++from tests.utils.factories import random_string
++from tests.utils.fixture_schemas import TestUser
++
++
++def create_recipe(api_client: TestClient, user: TestUser, **data) -> dict:
++    response = api_client.post(api_routes.recipes, json={"name": random_string()}, headers=user.token)
++    assert response.status_code == 201
++    slug = response.json()
++
++    response = api_client.patch(api_routes.recipes_slug(slug), json=data, headers=user.token)
++    assert response.status_code == 200
++    return response.json()
++
++
++def get_recipe(api_client: TestClient, user: TestUser, slug: str) -> dict:
++    response = api_client.get(api_routes.recipes_slug(slug), headers=user.token)
++    assert response.status_code == 200
++    return response.json()
++
++
++def test_scale_recipe(api_client: TestClient, unique_user: TestUser):
++    recipe = create_recipe(
++        api_client,
++        unique_user,
++        description="Serves 4",
++        recipeServings=4,
++        recipeYieldQuantity=12,
++        recipeYield="12 pancakes",
++        recipeIngredient=[
++            {
++                "referenceId": str(uuid4()),
++                "title": "Batter",
++                "quantity": 200,
++                "note": "flour",
++                "originalText": "200 g flour",
++            },
++            {"referenceId": str(uuid4()), "quantity": 0.5, "note": "milk"},
++            {"referenceId": str(uuid4()), "quantity": 0, "note": "salt"},
++            {"referenceId": str(uuid4()), "quantity": None, "note": "butter for 2 pans"},
++        ],
++        recipeInstructions=[{"text": "Fry 4 pancakes at a time."}],
++    )
++
++    response = api_client.post(
++        api_routes.recipes_slug_scale(recipe["slug"]), json={"factor": 1.5}, headers=unique_user.token
++    )
++    assert response.status_code == 200
++    scaled = response.json()
++
++    assert scaled == get_recipe(api_client, unique_user, recipe["slug"])
++    assert scaled["recipeServings"] == 6
++    assert scaled["recipeYieldQuantity"] == 18
++    assert [i["quantity"] for i in scaled["recipeIngredient"]] == [300, 0.75, 0, None]
++
++    for key in ["name", "slug", "description", "recipeYield", "recipeInstructions"]:
++        assert scaled[key] == recipe[key]
++
++    for before, after in zip(recipe["recipeIngredient"], scaled["recipeIngredient"], strict=True):
++        for key in ["title", "note", "originalText", "referenceId"]:
++            assert after[key] == before[key]
++
++    assert scaled["recipeIngredient"][0]["display"].startswith("300 ")
++
++
++def test_scale_recipe_and_back_restores_amounts(api_client: TestClient, unique_user: TestUser):
++    recipe = create_recipe(api_client, unique_user, recipeServings=3, recipeIngredient=[{"quantity": 0.001}])
++
++    for factor in [1 / 3, 3]:
++        response = api_client.post(
++            api_routes.recipes_slug_scale(recipe["slug"]), json={"factor": factor}, headers=unique_user.token
++        )
++        assert response.status_code == 200
++
++    scaled = response.json()
++    assert scaled["recipeServings"] == pytest.approx(3)
++    assert scaled["recipeIngredient"][0]["quantity"] == 0.001
++
++
++@pytest.mark.parametrize("body", ['{"factor": 0}', '{"factor": -2}', '{"factor": Infinity}', '{"factor": NaN}', "{}"])
++def test_scale_recipe_invalid_factor(api_client: TestClient, unique_user: TestUser, body: str):
++    recipe = create_recipe(api_client, unique_user, recipeServings=4)
++
++    response = api_client.post(
++        api_routes.recipes_slug_scale(recipe["slug"]),
++        content=body,
++        headers=unique_user.token | {"Content-Type": "application/json"},
++    )
++
++    assert response.status_code == 422
++    assert get_recipe(api_client, unique_user, recipe["slug"])["recipeServings"] == 4
++
++
++def test_scale_recipe_overflow(api_client: TestClient, unique_user: TestUser):
++    recipe = create_recipe(api_client, unique_user, recipeServings=1, recipeIngredient=[{"quantity": 10}])
++
++    response = api_client.post(
++        api_routes.recipes_slug_scale(recipe["slug"]), json={"factor": 1e308}, headers=unique_user.token
++    )
++
++    assert response.status_code == 422
++    unchanged = get_recipe(api_client, unique_user, recipe["slug"])
++    assert unchanged["recipeServings"] == 1
++    assert unchanged["recipeIngredient"][0]["quantity"] == 10
++
++
++def test_scale_locked_recipe_by_other_user(api_client: TestClient, user_tuple: list[TestUser]):
++    owner, other = user_tuple
++    recipe = create_recipe(api_client, owner, recipeServings=4, settings={"locked": True})
++
++    response = api_client.post(api_routes.recipes_slug_scale(recipe["slug"]), json={"factor": 2}, headers=other.token)
++
++    assert response.status_code == 403
++    assert get_recipe(api_client, owner, recipe["slug"])["recipeServings"] == 4
++
++
++def test_scale_missing_recipe(api_client: TestClient, unique_user: TestUser):
++    response = api_client.post(
++        api_routes.recipes_slug_scale(random_string()), json={"factor": 2}, headers=unique_user.token
++    )
++
++    assert response.status_code == 404
++
++
++def test_scale_recipe_of_other_group(api_client: TestClient, unique_user: TestUser, g2_user: TestUser):
++    recipe = create_recipe(api_client, unique_user, recipeServings=4)
++
++    response = api_client.post(api_routes.recipes_slug_scale(recipe["slug"]), json={"factor": 2}, headers=g2_user.token)
++
++    assert response.status_code == 404
++    assert get_recipe(api_client, unique_user, recipe["slug"])["recipeServings"] == 4
+diff --git a/tests/utils/api_routes/__init__.py b/tests/utils/api_routes/__init__.py
+index 30f6e98..9cf9da1 100644
+--- a/tests/utils/api_routes/__init__.py
++++ b/tests/utils/api_routes/__init__.py
+@@ -609,6 +609,11 @@ def recipes_slug_last_made(slug):
+     return f"{prefix}/recipes/{slug}/last-made"
+ 
+ 
++def recipes_slug_scale(slug):
++    """`/api/recipes/{slug}/scale`"""
++    return f"{prefix}/recipes/{slug}/scale"
++
++
+ def recipes_timeline_events_item_id(item_id):
+     """`/api/recipes/timeline/events/{item_id}`"""
+     return f"{prefix}/recipes/timeline/events/{item_id}"

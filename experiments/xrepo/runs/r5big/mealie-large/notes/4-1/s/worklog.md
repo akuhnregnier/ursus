@@ -1,0 +1,3 @@
+- (minor) Ran `python dev/code-generation/main.py` for the generated files. The schema export step reordered many unrelated `mealie/schema/*/__init__.py` files; I reverted them and added only the two new exports by hand.
+- (minor) First code generation run: needed PRODUCTION=false and TESTING=true for the route generator (otherwise pydantic "SECRET Field required").
+- (major) TypeScript type generation fails: `json2ts` is not installed (frontend deps incomplete). Wanted the generated types for the two new schemas; left `frontend/app/lib/api/types/` unchanged (no hand edits). Someone has to run `mise run dev:generate`.

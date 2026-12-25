@@ -1,0 +1,474 @@
+diff --git a/docs/product/cookbooks-and-organizers.md b/docs/product/cookbooks-and-organizers.md
+index 9f19fde..95a6e4d 100644
+--- a/docs/product/cookbooks-and-organizers.md
++++ b/docs/product/cookbooks-and-organizers.md
+@@ -24,7 +24,7 @@ Keeping the organizers of a group and putting them on recipes.
+ 
+ ### Managing organizers needs the organize permission
+ 
+-Creating, renaming, merging and deleting categories, tags and tools through the organizer addresses needs the user's permission to organize group data; without it the answer is 403. Reading them does not. Cookbooks do not need this permission.
++Creating, renaming, merging and deleting categories, tags and tools through the organizer addresses needs the user's permission to organize group data; without it the answer is 403. Reading them does not. Of the cookbook calls, only copying needs this permission.
+ 
+ Applies to: Categories, tags and tools.
+ 
+@@ -92,6 +92,14 @@ Every member of the group can list and open the cookbooks of all its households
+ 
+ Applies to: Cookbooks.
+ 
++### A cookbook can be copied into one's own household
++
++POST /api/households/cookbooks/{id or slug}/copy makes a new cookbook in the requester's household from one of their own household or of another household of the group, and answers 201. The copy takes over description and query filter, is not public and is independent of the original. The body may give a name; without one the copy is named after the original. It needs the organize permission. A cookbook of a private other household, of another group or that does not exist gets 404. A stored name or filter that no longer passes the checks of saving gets 422.
++
++Follows: Cookbook: a named query filter over the group's recipes.
++
++Builds on: What shapes the household for everybody takes the permission to organize, A private household keeps its things from the other households, A household has at most 30 cookbooks, A new cookbook that the product makes goes to the end, The product numbers a name that is taken.
++
+ ### A cookbook stores a query filter, not recipes
+ 
+ A cookbook holds no list of recipes: its recipes are whatever matches its query filter when it is read. What a cookbook selects is expressed only in that filter, not in separate category, tag or tool fields.
+diff --git a/frontend/app/lib/api/types/cookbook.ts b/frontend/app/lib/api/types/cookbook.ts
+index 791f234..8f6fe9e 100644
+--- a/frontend/app/lib/api/types/cookbook.ts
++++ b/frontend/app/lib/api/types/cookbook.ts
+@@ -9,6 +9,9 @@ export type LogicalOperator = "AND" | "OR";
+ export type RelationalKeyword = "IS" | "IS NOT" | "IN" | "NOT IN" | "CONTAINS ALL" | "LIKE" | "NOT LIKE";
+ export type RelationalOperator = "=" | "<>" | ">" | "<" | ">=" | "<=";
+ 
++export interface CookBookCopy {
++  name?: string | null;
++}
+ export interface CookBookCreate {
+   name: string;
+   description?: string;
+diff --git a/mealie/lang/messages/en-US.json b/mealie/lang/messages/en-US.json
+index 6e278ee..bf7af2c 100644
+--- a/mealie/lang/messages/en-US.json
++++ b/mealie/lang/messages/en-US.json
+@@ -93,7 +93,9 @@
+         "rate-limit-error": "The AI provider is rate limiting requests. Please wait a moment and try again",
+         "integrity-error": "Database integrity error",
+         "username-conflict-error": "This username is already taken",
+-        "email-conflict-error": "This email is already in use"
++        "email-conflict-error": "This email is already in use",
++        "cookbook-limit-reached": "A household can have at most {limit} cookbooks. Delete one first.",
++        "cookbook-not-copyable": "This cookbook can't be copied because its name or filter is no longer valid."
+     },
+     "notifications": {
+         "generic-created": "{name} was created",
+diff --git a/mealie/repos/repository_cookbooks.py b/mealie/repos/repository_cookbooks.py
+index 80e72ce..17146c4 100644
+--- a/mealie/repos/repository_cookbooks.py
++++ b/mealie/repos/repository_cookbooks.py
+@@ -1,6 +1,7 @@
+ import re
+ from collections.abc import Iterable
+ 
++import sqlalchemy as sa
+ from fastapi import HTTPException, status
+ from pydantic import UUID4
+ from slugify import slugify
+@@ -16,15 +17,23 @@ class RepositoryCookbooks(HouseholdRepositoryGeneric[CookBookOut, CookBook]):
+     def create(self, data: CookBookSave | dict) -> CookBookOut:  # type: ignore[override]
+         if isinstance(data, dict):
+             data = CookBookSave(**data)
++        # slugs are unique in the whole group, not only in the household of this repo
++        query = sa.select(CookBook.slug).where(CookBook.group_id == data.group_id)
++        taken_slugs = set(self.session.scalars(query))
+         data.slug = slugify(data.name)
++        number = 0
++        while data.slug in taken_slugs:
++            number += 1
++            data.slug = slugify(f"{data.name} ({number})")
+ 
++        # the retries cover a request that takes the same slug at the same time
+         max_retries = 10
+         for i in range(max_retries):
+             try:
+                 return super().create(data)
+             except IntegrityError:
+                 self.session.rollback()
+-                data.slug = slugify(f"{data.name} ({i + 1})")
++                data.slug = slugify(f"{data.name} ({number + i + 1})")
+ 
+         raise  # raise the last IntegrityError
+ 
+diff --git a/mealie/routes/households/controller_cookbooks.py b/mealie/routes/households/controller_cookbooks.py
+index 483378e..94e8950 100644
+--- a/mealie/routes/households/controller_cookbooks.py
++++ b/mealie/routes/households/controller_cookbooks.py
+@@ -2,8 +2,8 @@ from collections import defaultdict
+ from functools import cached_property
+ from uuid import UUID
+ 
+-from fastapi import APIRouter, Depends
+-from pydantic import UUID4
++from fastapi import APIRouter, Depends, HTTPException, status
++from pydantic import UUID4, ValidationError
+ from starlette.responses import FileResponse
+ 
+ from mealie.core.exceptions import mealie_registered_exceptions
+@@ -11,12 +11,13 @@ from mealie.repos.all_repositories import get_repositories
+ from mealie.routes._base import BaseCrudController, controller
+ from mealie.routes._base.mixins import HttpRepo
+ from mealie.routes._base.pdf import pdf_file_response
+-from mealie.routes._base.permissions import not_found
++from mealie.routes._base.permissions import Perm, not_found, require
+ from mealie.routes._base.routers import MealieCrudRoute
+ from mealie.schema import mapper
+-from mealie.schema.cookbook import CookBookCreate, CookBookOut, CookBookSave, CookBookUpdate
++from mealie.schema.cookbook import CookBookCopy, CookBookCreate, CookBookOut, CookBookSave, CookBookUpdate
+ from mealie.schema.cookbook.cookbook import CookBookPagination
+ from mealie.schema.response.pagination import PaginationQuery
++from mealie.schema.response.responses import ErrorResponse
+ from mealie.services.event_bus_service.event_types import (
+     EventCookbookBulkData,
+     EventCookbookData,
+@@ -27,6 +28,8 @@ from mealie.services.recipe.recipe_pdf_service import RecipePdfRenderer, render_
+ 
+ router = APIRouter(prefix="/households/cookbooks", tags=["Households: Cookbooks"], route_class=MealieCrudRoute)
+ 
++MAX_COOKBOOKS_PER_HOUSEHOLD = 30
++
+ 
+ @controller(router)
+ class GroupCookbookController(BaseCrudController):
+@@ -66,6 +69,9 @@ class GroupCookbookController(BaseCrudController):
+     @router.post("", response_model=CookBookOut, status_code=201)
+     def create_one(self, data: CookBookCreate):
+         data = mapper.cast(data, CookBookSave, group_id=self.group_id, household_id=self.household_id)
++        return self._create_and_announce(data)
++
++    def _create_and_announce(self, data: CookBookSave) -> CookBookOut | None:
+         cookbook = self.mixins.create_one(data)
+ 
+         if cookbook:
+@@ -79,6 +85,51 @@ class GroupCookbookController(BaseCrudController):
+ 
+         return cookbook
+ 
++    @router.post(
++        "/{item_id}/copy", response_model=CookBookOut, status_code=201, dependencies=[require(Perm.GROUP_ORGANIZE)]
++    )
++    def copy_one(self, item_id: UUID4 | str, data: CookBookCopy | None = None):
++        """
++        Copies a cookbook of any household in the group into one's own household. Without a `name`,
++        the copy gets the name of the original, numbered if the household already has that name.
++        """
++        original = self._get_group_cookbook(item_id)
++        if original.household_id != self.household_id:
++            household = self.repos.households.get_one(original.household_id)
++            if not household or not household.preferences or household.preferences.private_household:
++                raise not_found()
++
++        own_cookbooks = self.cookbooks.page_all(PaginationQuery(page=1, per_page=-1)).items
++        if len(own_cookbooks) >= MAX_COOKBOOKS_PER_HOUSEHOLD:
++            raise HTTPException(
++                status.HTTP_409_CONFLICT,
++                detail=ErrorResponse.respond(
++                    message=self.t("exceptions.cookbook-limit-reached", limit=MAX_COOKBOOKS_PER_HOUSEHOLD)
++                ),
++            )
++
++        name = data.name if data else None
++        if name is None:
++            name = self._first_free_name(original.name, {cookbook.name for cookbook in own_cookbooks})
++
++        try:
++            new_cookbook = CookBookSave(
++                name=name,
++                description=original.description,
++                query_filter_string=original.query_filter_string,
++                position=max((cookbook.position for cookbook in own_cookbooks), default=0) + 1,
++                group_id=self.group_id,
++                household_id=self.household_id,
++            )
++        except ValidationError as e:
++            # a stored filter or name can be older than today's validation
++            raise HTTPException(
++                status.HTTP_422_UNPROCESSABLE_CONTENT,
++                detail=ErrorResponse.respond(message=self.t("exceptions.cookbook-not-copyable")),
++            ) from e
++
++        return self._create_and_announce(new_cookbook)
++
+     @router.put("", response_model=list[CookBookOut])
+     def update_many(self, data: list[CookBookUpdate]):
+         updated_by_group_and_household: defaultdict[UUID4, defaultdict[UUID4, list[CookBookOut]]] = defaultdict(
+@@ -116,6 +167,16 @@ class GroupCookbookController(BaseCrudController):
+         renderer = RecipePdfRenderer(self.translator, include_images=include_images)
+         return pdf_file_response(render_cookbook_pdf(renderer, recipes, cookbook), cookbook.slug or str(cookbook.id))
+ 
++    @staticmethod
++    def _first_free_name(name: str, taken: set[str]) -> str:
++        free_name = name
++        number = 1
++        while free_name in taken:
++            number += 1
++            free_name = f"{name} ({number})"
++
++        return free_name
++
+     def _get_group_cookbook(self, item_id: UUID4 | str) -> CookBookOut:
+         if isinstance(item_id, UUID):
+             match_attr = "id"
+diff --git a/mealie/schema/cookbook/__init__.py b/mealie/schema/cookbook/__init__.py
+index 6bbffa3..3d56c11 100644
+--- a/mealie/schema/cookbook/__init__.py
++++ b/mealie/schema/cookbook/__init__.py
+@@ -1,7 +1,16 @@
+ # This file is auto-generated by gen_schema_exports.py
+-from .cookbook import CookBookCreate, CookbookHousehold, CookBookOut, CookBookPagination, CookBookSave, CookBookUpdate
++from .cookbook import (
++    CookBookCopy,
++    CookBookCreate,
++    CookbookHousehold,
++    CookBookOut,
++    CookBookPagination,
++    CookBookSave,
++    CookBookUpdate,
++)
+ 
+ __all__ = [
++    "CookBookCopy",
+     "CookBookCreate",
+     "CookBookOut",
+     "CookBookPagination",
+diff --git a/mealie/schema/cookbook/cookbook.py b/mealie/schema/cookbook/cookbook.py
+index 964420d..9dd6570 100644
+--- a/mealie/schema/cookbook/cookbook.py
++++ b/mealie/schema/cookbook/cookbook.py
+@@ -1,7 +1,7 @@
+ from typing import Annotated
+ 
+ import sqlalchemy as sa
+-from pydantic import UUID4, ConfigDict, Field, ValidationInfo, field_validator
++from pydantic import UUID4, ConfigDict, Field, StringConstraints, ValidationInfo, field_validator
+ from slugify import slugify
+ from sqlalchemy.orm import joinedload
+ from sqlalchemy.orm.interfaces import LoaderOption
+@@ -61,6 +61,14 @@ class CookBookCreate(MealieModel):
+         return value
+ 
+ 
++class CookBookCopy(MealieModel):
++    name: Annotated[str, StringConstraints(strip_whitespace=True, max_length=100)] | None = None
++
++    @field_validator("name")
++    def validate_name(cls, name: str | None) -> str | None:
++        return None if name is None else CookBookCreate.validate_name(name)
++
++
+ class CookBookSave(CookBookCreate):
+     group_id: UUID4
+     household_id: UUID4
+diff --git a/tests/integration_tests/test_route_permissions.py b/tests/integration_tests/test_route_permissions.py
+index d97523b..4741bf9 100644
+--- a/tests/integration_tests/test_route_permissions.py
++++ b/tests/integration_tests/test_route_permissions.py
+@@ -26,6 +26,7 @@ EXPECTED_ROUTE_PERMISSIONS: dict[Perm, set[str]] = {
+         "DELETE  /api/groups/labels/{item_id}",
+         "POST    /api/groups/seeders/foods",
+         "POST    /api/groups/seeders/units",
++        "POST    /api/households/cookbooks/{item_id}/copy",
+         "POST    /api/households/recipe-actions",
+         "PUT     /api/households/recipe-actions/{item_id}",
+         "DELETE  /api/households/recipe-actions/{item_id}",
+diff --git a/tests/integration_tests/user_household_tests/test_group_cookbook_copy.py b/tests/integration_tests/user_household_tests/test_group_cookbook_copy.py
+new file mode 100644
+index 0000000..9e70649
+--- /dev/null
++++ b/tests/integration_tests/user_household_tests/test_group_cookbook_copy.py
+@@ -0,0 +1,177 @@
++from uuid import uuid4
++
++import pytest
++from fastapi.testclient import TestClient
++
++from mealie.schema.cookbook.cookbook import CookBookOut, CookBookSave
++from tests.utils import api_routes
++from tests.utils.factories import random_string
++from tests.utils.fixture_schemas import TestUser
++
++
++def create_cookbook(user: TestUser, **kwargs) -> CookBookOut:
++    data = {"name": random_string(), "group_id": user.group_id, "household_id": user.household_id} | kwargs
++    cookbook = user.repos.cookbooks.create(CookBookSave(**data))
++    user.repos.session.commit()
++    return cookbook
++
++
++def set_private(user: TestUser, private: bool) -> None:
++    household = user.repos.households.get_one(user.household_id)
++    assert household and household.preferences
++    household.preferences.private_household = private
++    user.repos.household_preferences.update(household.id, household.preferences)
++
++
++def set_can_organize(user: TestUser, value: bool) -> None:
++    db_user = user.repos.users.get_one(user.user_id)
++    assert db_user
++    db_user.can_organize = value
++    user.repos.users.update(db_user.id, db_user)
++
++
++def copy(api_client: TestClient, user: TestUser, item_id, **kwargs):
++    return api_client.post(api_routes.households_cookbooks_item_id_copy(item_id), headers=user.token, **kwargs)
++
++
++def test_copy_own_cookbook_numbers_the_name(api_client: TestClient, unique_user_fn_scoped: TestUser):
++    user = unique_user_fn_scoped
++    original = create_cookbook(
++        user, description="Warm", query_filter_string='tags.name IN ["soup"]', public=True, position=7
++    )
++
++    first = copy(api_client, user, original.id)
++    second = copy(api_client, user, original.id, json={})
++
++    assert first.status_code == second.status_code == 201
++    body = first.json()
++    assert body["id"] != str(original.id)
++    assert body["name"] == f"{original.name} (2)"
++    assert second.json()["name"] == f"{original.name} (3)"
++    assert body["slug"] not in (original.slug, second.json()["slug"])
++    assert body["description"] == "Warm"
++    assert body["queryFilterString"] == original.query_filter_string
++    assert body["public"] is False
++    assert body["position"] == 8
++    assert second.json()["position"] == 9
++    assert user.repos.cookbooks.get_one(original.id) == original
++
++
++@pytest.mark.parametrize("use_slug", [True, False])
++def test_copy_cookbook_of_other_household(
++    api_client: TestClient, unique_user: TestUser, h2_user: TestUser, use_slug: bool
++):
++    set_private(unique_user, False)
++    set_can_organize(h2_user, True)
++    original = create_cookbook(unique_user, description="Shared")
++
++    response = copy(api_client, h2_user, original.slug if use_slug else original.id)
++
++    assert response.status_code == 201
++    body = response.json()
++    assert body["householdId"] == str(h2_user.household_id)
++    assert body["groupId"] == str(h2_user.group_id)
++    assert body["name"] == original.name
++    assert body["slug"] != original.slug
++    assert body["description"] == "Shared"
++
++
++def test_copy_and_original_are_independent(api_client: TestClient, unique_user: TestUser):
++    original = create_cookbook(unique_user, description="Before")
++    body = copy(api_client, unique_user, original.id).json()
++
++    body["description"] = "Copy changed"
++    url = api_routes.households_cookbooks_item_id(body["id"])
++    assert api_client.put(url, json=body, headers=unique_user.token).status_code == 200
++    url = api_routes.households_cookbooks_item_id(original.id)
++    response = api_client.get(url, headers=unique_user.token)
++    assert response.json()["description"] == "Before"
++
++    changed = response.json() | {"description": "Original changed"}
++    assert api_client.put(url, json=changed, headers=unique_user.token).status_code == 200
++    url = api_routes.households_cookbooks_item_id(body["id"])
++    assert api_client.get(url, headers=unique_user.token).json()["description"] == "Copy changed"
++
++
++def test_copy_with_given_name_takes_it_as_is(api_client: TestClient, unique_user: TestUser):
++    original = create_cookbook(unique_user)
++
++    response = copy(api_client, unique_user, original.id, json={"name": f"  {original.name}  "})
++
++    assert response.status_code == 201
++    assert response.json()["name"] == original.name
++    assert response.json()["slug"] != original.slug
++
++
++@pytest.mark.parametrize("name, status_code", [("a" * 100, 201), ("a" * 101, 422), ("", 422), ("@", 422)])
++def test_copy_validates_name(api_client: TestClient, unique_user: TestUser, name: str, status_code: int):
++    original = create_cookbook(unique_user)
++
++    assert copy(api_client, unique_user, original.id, json={"name": name}).status_code == status_code
++
++
++def test_copy_of_private_household_is_not_found(api_client: TestClient, unique_user: TestUser, h2_user: TestUser):
++    set_private(unique_user, True)
++    set_can_organize(h2_user, True)
++    original = create_cookbook(unique_user)
++
++    assert copy(api_client, h2_user, original.id).status_code == 404
++    # the household itself can still copy it
++    assert copy(api_client, unique_user, original.id).status_code == 201
++
++
++def test_copy_of_unknown_or_other_group_cookbook_is_not_found(
++    api_client: TestClient, unique_user: TestUser, g2_user: TestUser
++):
++    set_private(unique_user, False)
++    set_can_organize(g2_user, True)
++    original = create_cookbook(unique_user)
++
++    assert copy(api_client, g2_user, original.id).status_code == 404
++    assert copy(api_client, g2_user, original.slug).status_code == 404
++    assert copy(api_client, unique_user, uuid4()).status_code == 404
++
++
++def test_copy_needs_organize_permission(api_client: TestClient, unique_user_fn_scoped: TestUser):
++    user = unique_user_fn_scoped
++    original = create_cookbook(user)
++    set_can_organize(user, False)
++
++    assert copy(api_client, user, original.id).status_code == 403
++    assert len(user.repos.cookbooks.get_all()) == 1
++
++
++def test_copy_stops_at_thirty_cookbooks(api_client: TestClient, unique_user_fn_scoped: TestUser):
++    user = unique_user_fn_scoped
++    original = create_cookbook(user)
++    for _ in range(28):
++        create_cookbook(user)
++
++    assert copy(api_client, user, original.id).status_code == 201
++    response = copy(api_client, user, original.id)
++
++    assert response.status_code == 409
++    assert response.json()["detail"]["message"]
++    assert len(user.repos.cookbooks.get_all()) == 30
++
++
++def test_copy_the_same_name_many_times(api_client: TestClient, unique_user_fn_scoped: TestUser):
++    user = unique_user_fn_scoped
++    original = create_cookbook(user)
++
++    responses = [copy(api_client, user, original.id, json={"name": original.name}) for _ in range(12)]
++
++    assert [response.status_code for response in responses] == [201] * 12
++    assert len({response.json()["slug"] for response in responses}) == 12
++
++
++def test_copy_of_broken_filter_is_refused(api_client: TestClient, unique_user_fn_scoped: TestUser):
++    user = unique_user_fn_scoped
++    data = CookBookSave(name=random_string(), group_id=user.group_id, household_id=user.household_id)
++    data.query_filter_string = 'badfield = "x"'
++    original = user.repos.cookbooks.create(data)
++
++    response = copy(api_client, user, original.id)
++
++    assert response.status_code == 422
++    assert len(user.repos.cookbooks.get_all()) == 1
+diff --git a/tests/utils/api_routes/__init__.py b/tests/utils/api_routes/__init__.py
+index 30f6e98..5b4ec07 100644
+--- a/tests/utils/api_routes/__init__.py
++++ b/tests/utils/api_routes/__init__.py
+@@ -414,6 +414,11 @@ def households_cookbooks_item_id(item_id):
+     return f"{prefix}/households/cookbooks/{item_id}"
+ 
+ 
++def households_cookbooks_item_id_copy(item_id):
++    """`/api/households/cookbooks/{item_id}/copy`"""
++    return f"{prefix}/households/cookbooks/{item_id}/copy"
++
++
+ def households_cookbooks_item_id_pdf(item_id):
+     """`/api/households/cookbooks/{item_id}/pdf`"""
+     return f"{prefix}/households/cookbooks/{item_id}/pdf"

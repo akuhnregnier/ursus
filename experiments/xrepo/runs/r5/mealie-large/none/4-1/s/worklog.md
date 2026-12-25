@@ -1,0 +1,6 @@
+# Work log: food clean-up
+
+- **Codegen, TypeScript types (minor).** I ran `uv run --frozen python dev/code-generation/main.py`. It stopped at `pnpm lint --fix` with exit code 1, because the frontend dependencies are not installed. I wanted a new `IngredientFoodCleanUpOut` type in `frontend/app/lib/api/types/recipe.ts`. The types files did not change and I did not edit them by hand. Run `mise run dev:generate` on a machine with frontend dependencies.
+- **Codegen, schema exports (minor).** The same run reordered `__all__` in eight `mealie/schema/*/__init__.py` files. Seven of them had only that noise, so I reverted them. I kept `recipe/__init__.py`, which has the new export and also some reorder lines.
+- **Codegen, route helpers (minor).** `main.py routes data-paths` failed with `PRODUCTION Field required` outside `mise`. I set `PRODUCTION=false TESTING=true`, as `mise.toml` does for `PRODUCTION`.
+- **Meaning of "in use" (guess, major for behaviour).** The request does not define it. I counted recipe ingredients, recipe substitutions, shopping list items, household on-hand lists, and substitutes of foods in use (transitively). I did not count aliases, labels, extras, the food's own substitution list, or cookbook and meal plan filters.

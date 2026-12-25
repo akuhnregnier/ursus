@@ -67,6 +67,8 @@ all chains are in `probes/r3/`:
 
 **Round four** repeats the design on a new repository (mealie, server side), with two more changes to ursus and a starting graph written with today's ursus: design in [ROUND4.md](ROUND4.md), results in [REPORT4.md](REPORT4.md), case `cases/mealie-api-chain`, records `runs/r4/`, tables `summary3.py r4`, scripts `probes/r3e/break_time.py` and `other_rules.py`.
 
+**Round five** looks for a case hard enough to tell whether the graph is worth it: single requests on mealie with a record of the whole product (378 and 1956 entries) and agreements that the code does not show. Agents without a record miss most of them, agents with plain notes none, so the graph was not run: design in [ROUND5.md](ROUND5.md), results in [REPORT5.md](REPORT5.md), case `cases/mealie-large`, agreements `rules5.py`, record in both forms `record5.py`, runner `run5.py`, tables `summary5.py`, records `runs/r5/` and `runs/r5big/`.
+
 ## What is recorded (`runs/rN/<case>/`)
 
 - `author/units.json`, `briefs/`, `graph-author/`, `graph-open/`, `graph-open.diff`

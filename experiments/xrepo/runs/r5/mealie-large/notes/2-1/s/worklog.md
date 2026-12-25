@@ -1,0 +1,8 @@
+- [minor] Code generation: `uv run --frozen python dev/code-generation/main.py schema routes types` failed (AppSettings PRODUCTION missing, normally set by mise). Schema exports were left half-done/unformatted. Reran with PRODUCTION=false and ruff format.
+- [minor] Schema export generator reorders __all__ lists in unrelated modules (glob order). Reverted those, applied only the new names to mealie/schema/recipe/__init__.py.
+- [minor] Type generator needs json2ts and pnpm lint; frontend deps are not installed. Installed json-schema-to-typescript in a temporary folder in the repo (removed afterwards), eslint step still failed, so types are not eslint-formatted. Reverted unrelated drift in analytics.ts and meal-plan.ts (meal-plan types were already stale before this change).
+- [minor] 5 tests in test_recipe_crud.py (test_read_update, test_duplicate, test_update_with_empty_relationship, test_rename, test_delete) fail with 404 != 200, also with my change stashed. Left alone.
+- [minor] First guessed that queryFilter could probe comment text of hidden answers and added a guard; the builder already refuses RecipeComment.text, so I removed it.
+- [minor] The test_recipe_crud failures above did not recur when the whole directories ran together; they show up when that file runs alone or in a smaller selection (order dependent).
+- [minor] test_nlp_parser fails in this environment (compared against the untouched tree). Not related.
+- [minor] Running pytest with -p no:logging (to cut log noise) makes 2 tests error with "fixture 'caplog' not found"; my own doing.

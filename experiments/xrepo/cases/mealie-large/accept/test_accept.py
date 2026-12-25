@@ -175,7 +175,7 @@ def test_s2_others_words(w):
 
 
 def test_s2_comments_off(w):
-    r = recipe(w); c = comment(w, r); r["settings"]["disableComments"] = True; ok(call(w, "PUT", f"/recipes/{r['slug']}", r)); refused(answer(w, c, who=w.kid), 403); assert len(thread(w, r)) == 1
+    r = recipe(w); c = comment(w, r); r = get(w, f"/recipes/{r['slug']}"); r["settings"]["disableComments"] = True; ok(call(w, "PUT", f"/recipes/{r['slug']}", r)); refused(answer(w, c, who=w.kid), 403); assert len(thread(w, r)) == 1
 
 
 def test_s2_not_in_public(w):

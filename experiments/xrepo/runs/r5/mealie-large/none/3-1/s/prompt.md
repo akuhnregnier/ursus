@@ -1,0 +1,20 @@
+You are a developer on the project in the current directory. The product owner wrote the request below. Carry it out.
+
+- Follow the repository's own conventions. Write tests.
+- Nobody can answer questions. Where something is open, decide.
+- Work only inside this directory.
+- Run the relevant tests and the repository's own lint and type checks. Commit everything as one commit.
+- Keep a short work log in `/work/handoff/worklog.md`: whenever a tool or the repository gets in your way, or you had to guess, add an entry when it happens: what you tried, what happened, what you wanted instead, what you did, and how much it mattered (minor, major, blocker). Only things that really happened; an empty log is fine.
+
+Workstation: Python dependencies are installed (`uv run --frozen ...`), tests use SQLite. `mise` and Docker are not available: run the commands behind the `mise` tasks directly. Frontend dependencies are not installed. The full test suite is slow; run the parts that matter, at most 3 workers.
+
+End with a short summary: what you built, what you decided for the owner, which checks you ran with their results.
+
+THE REQUEST:
+
+# Copying a cookbook
+
+Households in a group like each other's cookbooks and rebuild them by hand. Backend only.
+
+`POST /api/households/cookbooks/{id}/copy` makes a copy in one's own household, of one's own cookbook or of one that another household in the group has. The body may have a `name` for the copy; without one it is named after the original. Description and filter are taken over. It answers 201 with the new cookbook in the usual shape. The original stays as it is, and later changes to one don't touch the other. A cookbook that doesn't exist or belongs to another group gives 404.
+

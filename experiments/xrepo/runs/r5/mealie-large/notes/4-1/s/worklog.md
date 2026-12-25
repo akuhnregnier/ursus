@@ -1,0 +1,4 @@
+- (major) Ran the code generation (`dev/code-generation/main.py`, the command behind `mise run dev:generate`). The TypeScript step fails: `json2ts` is not installed and eslint needs `frontend/.nuxt`. Wanted regenerated frontend types. Did not hand-edit them; they are stale for the two new schemas and need a generator run elsewhere.
+- (minor) The pytest routes step failed with "PRODUCTION field required" until run with `PRODUCTION=false`.
+- (minor) The schema export step reordered imports/`__all__` in eight `mealie/schema/*/__init__.py` files for no reason. Restored them and added only the two new names to `recipe/__init__.py` by hand.
+- (minor) Guessed: the "in use" rule does not mention cookbook or meal plan rule filters that name a food by id. Treated them as use ("anything in the group points to it") and added that to the rule in the product notes.
