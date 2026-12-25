@@ -20,3 +20,7 @@ Until now all chains ran in two projects (FastAPI template, bulletproof-react). 
 4. **Conflicts between rules (second fix):** did agents see the lines "Other rules on the nodes that these bind", and did anyone change something because of them?
 5. **Handling:** refused `ursus` calls at most 2 % of all; look at new nodes with `context` in at least 13 of 15 sessions.
 6. **Cost:** USD and minutes per chain. The graph has been the dearest way every time.
+
+## Calibration
+
+Both `none` chains ran before the freeze. Two checks asked for more than the requests say and were corrected: the reorder that two tests of step 5 use as preparation may answer 200 instead of 204 (both chains return `mealCount` there, as request 2 asks), and swapping may send no notification at all (the project's rule is at most one per action; reordering sends none). Everything else stayed. In both chains the same three agreements were missed: the sentence in the 404 for an unknown shopping list, the 31 days for the summary, `mealCount` when a template is applied. The code alone already carries most agreements in this project, so there is little room above `none`: a gain can show only in those three.

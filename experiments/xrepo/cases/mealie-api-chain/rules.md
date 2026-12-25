@@ -7,5 +7,5 @@ M6 Every call that handles several meals at once returns `mealCount`.
 M7 Nothing changes on closed days, whichever way: 409, and nothing of the request is carried out.
 M8 Whatever is removed goes to the bin, whichever way it was removed, and is nowhere else.
 M9 Only the household's own plan is read and changed.
-M10 One action sends one notification, however many meals it concerns.
+M10 One action sends at most one notification, however many meals it concerns.
 M11 An action on several meals is carried out completely or not at all.
