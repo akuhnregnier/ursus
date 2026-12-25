@@ -9,7 +9,7 @@ from rules5 import A
 
 CASES["mealie-large"] = {**CASES["mealie-api-chain"], "accept": "T=tests/integration_tests/test_xaccept.py; cp {A}/test_accept.py $T && timeout 900 uv run --frozen pytest -q -p no:cacheprovider --junitxml={J} {K} $T; rm -f $T",
     "suite": "uv run --frozen pytest -q -n 3 --dist loadfile tests/integration_tests; uv run --frozen ruff check mealie tests; uv run --frozen mypy mealie"}
-RECORD = R2.WORK / "record5"
+RECORD = R2.WORK / os.environ.get("XRECORD", "record5big")
 
 
 class Single(run3.Chain):

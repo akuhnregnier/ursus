@@ -41,3 +41,11 @@ Notes and graph come from the same nodes by script (`record5.py`), so that they 
 ## What this favours
 
 The links from the owner's agreements to the areas are complete and right, for both forms. So this measures how well a well-kept record reaches the agent, not whether agents keep it well; rounds three and four looked at that. All requests are on one repository and on the server side.
+
+## Amendment after the pilot (written before the next session ran)
+
+Pilot with 378 nodes (117 KB of notes): none 6 of 36 agreements, told 35, notes **36**. The case is hard without a record, but by criterion 1 it can't show an advantage of the graph: the agents read the general file and every file that might matter.
+
+So the record was made larger, and nothing else was changed: requests, agreements that count, and hidden tests are the same. For each of eleven areas agents wrote about 65 entries on the backend, about 65 on the web app and 14 agreements of the owner that touch none of the requests (`run5.py base more`). Now 1956 nodes, 487 KB of notes, about 43 KB for each area and 3 KB in general. Four of the new agreements were left out, two because they do touch the requests, two because they contradict others (`OUT` in `record5.py`). The size was chosen after seeing that the small one doesn't separate the ways; so whatever comes out holds for large records only, and the small one is reported next to it. There is no third size: if notes hold nearly everything here too, that is the result.
+
+The notes sessions are repeated with it, once per request, and judged by criterion 1. none and told don't depend on the record and stay.

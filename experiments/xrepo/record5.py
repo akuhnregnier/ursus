@@ -6,7 +6,7 @@ from pathlib import Path
 from rules5 import A
 from run3 import AREAS
 
-W = Path(os.environ["XWORK"]) / "runs/base/mealie-api-chain/none"; out = Path(sys.argv[1]); TEXT = ("description", "expectation", "statement", "rationale")
+W = Path(os.environ["XWORK"]) / "runs/base/mealie-api-chain/none"; out = Path(sys.argv[1]); TEXT = ("description", "expectation", "statement")
 def load(g):
     i = json.loads((g / "graph.json").read_text()); return i, {n["id"]: (n["path"], json.loads((g / n["path"]).read_text())) for n in i["nodes"]}
 
@@ -29,15 +29,20 @@ for i, home, binds, title, text, _ in A:
     links(nodes[top[home]][1], {"links": {"contains": [i]}})
 # further entries (run5.py base more), if they are asked for
 F = Path(os.environ["XWORK"]) / "runs/base/mealie-large/none"; DIR = {"policy": "policies", "decision": "decisions", "feature": "features", "behavior": "behaviors"}; bad = []
+# not taken: the first two touch the requests (their hidden tests know nothing of them), the others contradict an agreement of another area
+OUT = {"POL-RCP-O-STALE-SAVE", "POL-HH-O-NEW-EVENT-OFF", "POL-USR-O-LAST-ADMIN-STAYS", "POL-FOOD-O-PARTIAL-FAILURE"}
 for f in sorted(F.glob("1-*/more/entries.jsonl")) if "big" in sys.argv[2:] else []:
-    es = [json.loads(l) for l in f.read_text().splitlines() if l.strip()]; have = set(nodes) | {e["id"] for e in es}
+    es = [json.loads(l) for l in f.read_text().splitlines() if l.strip()]; es = [e for e in es if e["id"] not in OUT]
+    new = {e["id"]: e["id"][:20].rstrip("-") for e in es if e["type"] == "feature" and len(e["id"]) > 20}; assert len(set(new.values())) == len(new)  # the ids of features are short
+    for e in es: e |= {"id": new.get(e["id"], e["id"]), "in": new.get(e["in"], e["in"])} | {k: [new.get(t, t) for t in e[k]] for k in ("applies_to", "builds_on") if e.get(k)}
+    have = set(nodes) | {e["id"] for e in es}
     for e in es:
         i, ty = e["id"], e["type"]
         if i in nodes: bad.append(f"twice: {i}"); continue
         n = {"$schema": "https://ursus.invalid/schemas/node.schema.json", "id": i, "type": ty, "title": e["title"], {"feature": "description", "behavior": "expectation"}.get(ty, "statement"): e["text"]}
-        if ty == "decision": n["rationale"] = e.get("why") or "No reason is recorded."
+        if ty == "decision": n |= {"category": "pattern", "metadata": {"rationale": e.get("why") or "No reason is recorded."}}
         if ty == "policy": n["severity"] = "hard"
-        if ty in ("policy", "behavior"): n["verification"] = [{"kind": "manual", "steps": ["Compare what the product does with the text."], "expected": "They agree."}]
+        if ty != "feature": n["verification"] = [{"kind": "manual", "steps": ["Compare what the product does with the text."], "expected": "They agree."}]
         l = {}; to = [t for t in e.get("applies_to") or [] if t in have]; on = [t for t in e.get("builds_on") or [] if t in have and t != i and t not in to]
         bad += [f"{i} -> {t}" for t in [*(e.get("applies_to") or []), *(e.get("builds_on") or []), e["in"]] if t not in have]
         if ty in ("policy", "decision"): l["constrains"] = to or [e["in"]]
@@ -63,7 +68,8 @@ plain = lambda t: ids.sub(lambda m: f'"{N[m[1]]["title"]}"', t)
 seen = set()
 def write(i, depth, home):
     if i in seen: return []
-    seen.add(i); n = N[i]; l = n.get("links") or {}; t = [f"{'#' * depth} {n['title']}", ""] + [x for k in TEXT if n.get(k) for x in (("Why: " if k == "rationale" else "") + plain(n[k]), "")]
+    seen.add(i); n = N[i]; l = n.get("links") or {}; why = (n.get("metadata") or {}).get("rationale")
+    t = [f"{'#' * depth} {n['title']}", ""] + [x for k in TEXT if n.get(k) for x in (plain(n[k]), "")] + (["Why: " + plain(why), ""] if why else [])
     if n.get("constraints"): t += [f"- {plain(c if isinstance(c, str) else c.get('text', json.dumps(c)))}" for c in n["constraints"]] + [""]
     for e, w in (("constrains", "Applies to"), ("implements", "Follows"), ("depends_on", "Builds on")):
         x = [c for c in l.get(e, []) if not (e == "constrains" and c == home)]
