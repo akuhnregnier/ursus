@@ -27,6 +27,26 @@ for p in AREAS:
 for i, home, binds, title, text, _ in A:
     nodes[i] = (f"nodes/policies/{i}.json", {"$schema": "https://ursus.invalid/schemas/node.schema.json", "id": i, "type": "policy", "title": title, "statement": text, "severity": "hard", "verification": [{"kind": "manual", "steps": ["Go through what a change adds and compare it with the statement."], "expected": "The statement holds for it."}], "links": {"constrains": [top[b] for b in binds]}})
     links(nodes[top[home]][1], {"links": {"contains": [i]}})
+# further entries (run5.py base more), if they are asked for
+F = Path(os.environ["XWORK"]) / "runs/base/mealie-large/none"; DIR = {"policy": "policies", "decision": "decisions", "feature": "features", "behavior": "behaviors"}; bad = []
+for f in sorted(F.glob("1-*/more/entries.jsonl")) if "big" in sys.argv[2:] else []:
+    es = [json.loads(l) for l in f.read_text().splitlines() if l.strip()]; have = set(nodes) | {e["id"] for e in es}
+    for e in es:
+        i, ty = e["id"], e["type"]
+        if i in nodes: bad.append(f"twice: {i}"); continue
+        n = {"$schema": "https://ursus.invalid/schemas/node.schema.json", "id": i, "type": ty, "title": e["title"], {"feature": "description", "behavior": "expectation"}.get(ty, "statement"): e["text"]}
+        if ty == "decision": n["rationale"] = e.get("why") or "No reason is recorded."
+        if ty == "policy": n["severity"] = "hard"
+        if ty in ("policy", "behavior"): n["verification"] = [{"kind": "manual", "steps": ["Compare what the product does with the text."], "expected": "They agree."}]
+        l = {}; to = [t for t in e.get("applies_to") or [] if t in have]; on = [t for t in e.get("builds_on") or [] if t in have and t != i and t not in to]
+        bad += [f"{i} -> {t}" for t in [*(e.get("applies_to") or []), *(e.get("builds_on") or []), e["in"]] if t not in have]
+        if ty in ("policy", "decision"): l["constrains"] = to or [e["in"]]
+        elif on: l["depends_on"] = on
+        if l: n["links"] = l
+        nodes[i] = (f"nodes/{DIR[ty]}/{i}.json", n)
+    for e in es:
+        if e["in"] in nodes: links(nodes[e["in"]][1], {"links": {"contains": [e["id"]]}})
+if bad: print("entries with problems:", len(bad), bad[:12])
 nodes["MEALIE"][1]["description"] = nodes["MEALIE"][1]["description"].replace(" So far only the meal plan is specified.", "")
 shutil.rmtree(out, ignore_errors=True); (out / "product").mkdir(parents=True)
 dump = lambda p, x: (p.parent.mkdir(parents=True, exist_ok=True), p.write_text(json.dumps(x, indent=2, ensure_ascii=False) + "\n"))

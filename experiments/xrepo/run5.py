@@ -51,10 +51,25 @@ class Single(run3.Chain):
         for d in (".pnpm-store", "frontend/node_modules"): shutil.rmtree(s.ws / tree / d, ignore_errors=True)  # a session's own downloads
 
 
+SIDES = {"b": "the backend, in detail: single calls with their parameters, defaults, limits, orders and refusals, what is stored, what happens in the background and at the edges.",
+         "w": "the web app (`frontend/`): what people see and can do on the pages of this area, what is asked, remembered, sorted, hidden or disabled when, what messages appear."}
+
+
+def more(x):
+    """Further entries of one area: AREA-b (backend), AREA-w (web app), AREA-o (agreements of the owner that touch none of the requests)."""
+    p, side = x.split("-"); what = {**run3.AREAS, "MEALPLAN": "the meal plan (`/api/households/mealplans` and what uses the plan elsewhere)."}[p]; s = Single("base", f"mealie-large/none/1-{x.lower()}")
+    if (s.run / "more/result.json").exists(): return
+    s.start(graph=False); w = s.ws / "w"; shutil.copytree(RECORD / "product", w / "docs/product", dirs_exist_ok=True); short = "MPL" if p == "MEALPLAN" else p
+    if side == "o":
+        old = "\n".join(f"- {a[3]}. {a[4]}" for a in A) + "\n\n" + "\n\n".join((s.dir / f"{k}.md").read_text() for k in range(1, 7)); t = s.fill("r5/owner.md", AREA=what, PREFIX=short, TOP=p, EXISTING=old)
+    else: t = s.fill("r5/more.md", AREA=what, SIDE=SIDES[side], PREFIX=f"{short}-{side.upper()}", TOP=p)
+    s.agent("more", "w", t, False, 4); s.slim("w"); f = s.run / "more/entries.jsonl"; print(f"{time.strftime('%H:%M:%S')} {x}: {len(f.read_text().splitlines()) if f.exists() else 'NO'} entries", flush=True)
+
+
 if __name__ == "__main__":
     rnd, stage, a = sys.argv[1], sys.argv[2], sys.argv[3:]
     def go(x):
         for st in stage.split(","):
-            try: getattr(Single(rnd, x), st)()
+            try: more(x) if st == "more" else getattr(Single(rnd, x), st)()
             except (Exception, SystemExit) as e: return print(f"{x} {st}: FAILED {type(e).__name__} {e}", flush=True)
     with cf.ThreadPoolExecutor(int(os.environ.get("XSLOTS", "3"))) as p: list(p.map(go, a))
