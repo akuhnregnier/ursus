@@ -411,9 +411,11 @@ kept both, and showed the entry only to those who may know. Nobody learns anythi
 - **A rule that binds nothing, or not the new part, passes every check.** `ursus new policy X --parent APP` only files the rule under `APP`; until `ursus link X constrains APP` it binds nothing. `check --strict` and `lint` say nothing about it, and `affected --since` says "Nothing else is reached"
   (tried again by hand). One UI session noticed late and asked for a warning. The same cause makes agents repair `POL-BACKEND` in every new feature: it hangs on single features instead of the product. Six work logs name that; in one chain of three the first agent moved the link to the product, which ended it.
 - **`edit --drop-assert` can't say which check** when the same property stands under two; one session changed the file by hand.
-- **`affected --since` lists nearly every node for a rule on the whole product** (2 work logs): true, but no help in finding what may conflict.
-- **`context --outline` is longer than the agents' tool shows at once** (1 work log).
+- **`affected --since` gives no lead for a rule on the whole product** (2 work logs): it says "47 nodes" and not which of them may conflict.
+- **`context --outline` arrived cut** (1 work log). Counted afterwards: 4 of 35 calls, each time because the same command also printed files. By itself it is 10 kB (median; 16 kB at most), and about 30 kB fit.
 - **The list "Rules that bind none of them" also has contracts and domains of other features**, which nobody means to link (1 work log).
+
+*Since then:* `lint` and `context --titles` point out a policy that binds nothing, and the `--verification` before `--drop-assert` names the check.
 
 Known and still open: `check --strict` accepts a command that can't run; rules followed too eagerly; checks read cut.
 
