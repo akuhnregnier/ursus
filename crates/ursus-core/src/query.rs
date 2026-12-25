@@ -410,8 +410,11 @@ impl Brief {
 /// One entry of [`checks`].
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 pub struct Check {
-    /// The command, in its directory if it names one, or the check as compact JSON when it is more than that.
+    /// The command, in its directory if it names one, or what to look at (`by_hand`), or the check as compact JSON
+    /// when it is more than that.
     pub run: String,
+    /// Whether there is nothing to run: somebody has to look.
+    pub by_hand: bool,
     /// Whether a requested node has it, not only a rule or contract that binds them.
     pub own: bool,
     /// Nodes whose `verification` has it.
@@ -445,6 +448,7 @@ fn add_checks(g: &Graph, i: usize, own: bool, out: &mut Vec<Check>) {
         let k = out.iter().position(|c| c.run == run).unwrap_or_else(|| {
             out.push(Check {
                 run,
+                by_hand: crate::edit::by_hand(entry).is_some(),
                 own,
                 nodes: vec![],
                 asserts: vec![],
@@ -1342,6 +1346,33 @@ mod tests {
             json!({"id": "B-3", "type": "behavior", "title": "Three", "expectation": "three"}),
         ]);
         assert!(context(&g, &at(&g, &["B-1"]), false).named.is_empty());
+    }
+
+    #[test]
+    fn checks_say_what_to_look_at_when_there_is_nothing_to_run() {
+        let g = build(&[
+            json!({"id": "B-1", "type": "behavior", "title": "One", "expectation": "one", "verification": [
+                {"kind": "observation", "description": "the logo is blue", "asserts": ["blue"]},
+                {"kind": "manual", "steps": ["open the page", "press Go"], "expected": "it goes", "description": "slow"},
+                {"kind": "manual", "steps": ["just look"]},
+                {"command": "run", "description": "not by hand", "kind": "command"}]}),
+        ]);
+        let c = checks(&g, &at(&g, &["B-1"]));
+        let got: Vec<_> = c.iter().map(|c| (c.by_hand, c.run.as_str())).collect();
+        let json = r#"{"command":"run","description":"not by hand"}"#;
+        assert_eq!(
+            got,
+            [
+                (true, "the logo is blue"),
+                (
+                    true,
+                    "open the page; press Go. Expected: it goes. Note: slow"
+                ),
+                (true, "just look"),
+                (false, json)
+            ]
+        );
+        assert_eq!(c[0].asserts, ["blue"]);
     }
 
     #[test]

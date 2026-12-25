@@ -370,7 +370,7 @@ shows in the activity; the agent kept both and wrote it down as a major guess. T
 
 - **`new` without `--verification`** (above): the skill has to say which types need a check, and a script that goes on after a refused `new` leaves nodes that point at missing ones.
 - **`context --checks` prints a check that is an observation, not a command, as raw JSON** (2 work logs).
-- **`ursus edit` can't change the description of such an observation**, so one session edited the file.
+- **`ursus edit` doesn't say that `--replace` also changes the description of such an observation**; its help names only commands, so one session edited the file. (First written here as "can't", which was wrong.)
 - **`show` doesn't mark where the text ends and the constraints begin**, so `--replace` across both fails (1 session; the same cause as a finding of the fifth run, which was solved for `edit --text` only).
 
 Known and still open: `check --strict` accepts a command that can't run (1 session wrote such commands and found out by running them); rules followed too eagerly.

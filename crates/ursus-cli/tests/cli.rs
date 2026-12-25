@@ -482,22 +482,15 @@ fn search_prefers_nodes_with_every_term_and_marks_replaced_ones() {
 #[cfg(unix)]
 #[test]
 fn a_closed_reader_ends_the_output_without_a_panic() {
-    use std::process::Stdio;
-    let mut child = std::process::Command::new(assert_cmd::cargo::cargo_bin("ursus"))
-        .args(["context", "RECIPES-01", "-g"])
+    // the shell makes the pipe: one made here is inherited for a moment by whatever another test starts just then
+    let script = r#"{ sleep 0.3; "$0" context RECIPES-01 -g "$1"; echo "exit $?" >&2; } | :"#;
+    let o = std::process::Command::new("sh")
+        .args(["-c", script])
+        .arg(assert_cmd::cargo::cargo_bin("ursus"))
         .arg(golden().join("examples/03-layered-webapp"))
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
+        .output()
         .unwrap();
-    drop(child.stdout.take());
-    let o = child.wait_with_output().unwrap();
-    assert_eq!(o.status.code(), Some(141));
-    assert!(
-        o.stderr.is_empty(),
-        "{}",
-        String::from_utf8_lossy(&o.stderr)
-    );
+    assert_eq!(String::from_utf8_lossy(&o.stderr), "exit 141\n");
 }
 
 /// SHOP contains SHOP-01 and SHOP-02 (which depends on and names SHOP-01); LONE is another feature.
@@ -975,6 +968,53 @@ fn show_takes_several_ids() {
     let (code, text) = run(&["show", "SHOP-01", "NOPE"]);
     assert_eq!((code, text.contains("SHOP-01")), (Some(2), false), "{text}");
     assert_eq!(run(&["show"]).0, Some(2));
+}
+
+/// The texts of a node are told apart, and a check without a command is a line that a shell skips.
+#[test]
+fn constraints_and_checks_by_hand_are_marked() {
+    let (tmp, run) = shop();
+    let ok = |a: &[&str]| {
+        let (code, text) = run(a);
+        assert_eq!(code, Some(0), "{text}");
+        text
+    };
+    assert!(!ok(&["show", "SHOP-01"]).contains("Constraints:"));
+    ok(&["edit", "SHOP-01", "--constraint", "cash only"]);
+    for args in [["show", "SHOP-01"], ["context", "SHOP-01"]] {
+        let text = ok(&args);
+        assert!(text.contains("\nConstraints:\n- cash only\n"), "{text}");
+    }
+    let file = walk(tmp.path(), "SHOP-01.json");
+    let mut node: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    node["verification"] =
+        serde_json::json!([{"kind": "observation", "description": "the sign\nis lit"}]);
+    std::fs::write(&file, node.to_string()).unwrap();
+    let text = ok(&["show", "SHOP-01", "--checks"]);
+    assert!(text.ends_with("\n\n# By hand: the sign is lit\n"), "{text}");
+    let text = ok(&["context", "SHOP-01", "--checks"]);
+    assert!(
+        text.contains("\n# By hand: the sign is lit  (SHOP-01)\n"),
+        "{text}"
+    );
+}
+
+fn walk(dir: &Path, name: &str) -> PathBuf {
+    let find = |d: &Path| -> Option<PathBuf> {
+        let mut todo = vec![d.to_path_buf()];
+        while let Some(d) = todo.pop() {
+            for e in std::fs::read_dir(d).unwrap().map(|e| e.unwrap().path()) {
+                match e.is_dir() {
+                    true => todo.push(e),
+                    false if e.ends_with(name) => return Some(e),
+                    false => {}
+                }
+            }
+        }
+        None
+    };
+    find(dir).unwrap()
 }
 
 /// The help is what agents read first: following it for a type gives a valid node, leaving one flag out does not.

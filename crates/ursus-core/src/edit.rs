@@ -754,7 +754,10 @@ impl NodeEdit {
                 *entries[0] = new.strip_prefix("- ").unwrap_or(new).to_owned() + &rest;
                 continue;
             }
-            only_one(found, old, "text")?;
+            only_one(found, old, "text").map_err(|e| match old.contains("\n- ") {
+                true if found == 0 => format!("{e}\n  a passage lies within the text or within one constraint, not across: one --replace for each"),
+                _ => e,
+            })?;
             for s in texts {
                 *s = s.replace(old, new);
             }
@@ -845,13 +848,34 @@ fn add_asserts(check: &mut Value, asserts: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-/// What a check runs: the command, or the check as compact JSON (without `asserts`) when it is more than that.
+/// What to look at for a check that a person or agent does by hand: the description of an observation, or the steps
+/// of a manual check with the result to expect.
+pub(crate) fn by_hand(check: &Value) -> Option<String> {
+    let text = |k: &str| check.get(k).and_then(Value::as_str);
+    match text("kind")? {
+        "observation" => text("description").map(str::to_owned),
+        "manual" => {
+            let steps = check.get("steps")?.as_array()?.iter();
+            let steps: Vec<&str> = steps.filter_map(Value::as_str).collect();
+            let more = [("Expected", "expected"), ("Note", "description")];
+            let more = more.map(|(name, k)| text(k).map(|t| format!(". {name}: {t}")));
+            Some(steps.join("; ") + &more.into_iter().flatten().collect::<String>())
+        }
+        _ => None,
+    }
+}
+
+/// What a check runs: the command, or what to look at by hand, or the check as compact JSON (without `asserts`)
+/// when it is more than that.
 pub(crate) fn run_of(check: &Value) -> String {
     let Value::Object(o) = check else {
         return check
             .as_str()
             .map_or_else(|| check.to_string(), str::to_owned);
     };
+    if let Some(text) = by_hand(check) {
+        return text;
+    }
     let mut rest = o.clone();
     rest.shift_remove("asserts");
     if rest.get("kind") == Some(&json!("command")) {
@@ -1189,6 +1213,37 @@ mod tests {
             n["verification"],
             json!([{"kind": "command", "command": "run a"}, {"command": "run c"}])
         );
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn edit_replaces_text_of_a_check_by_hand_and_nothing_across_texts() {
+        let d = tmp("edit-hand");
+        let mut dir = Dir::open(&d).unwrap();
+        let node = json!({"id": "B-1", "type": "behavior", "title": "One", "expectation": "It simply works.", "constraints": ["fast"],
+            "verification": [{"kind": "observation", "description": "the logo is blue"}, {"kind": "manual", "steps": ["open it", "press Go"]}]});
+        dir.new_node(node.as_object().unwrap().clone(), None)
+            .unwrap();
+        let mut swap = |a: &str, b: &str| {
+            let replace = vec![(a.into(), b.into())];
+            let edit = NodeEdit {
+                replace,
+                ..Default::default()
+            };
+            dir.edit_node("B-1", &edit)
+                .map(|_| dir.read_node("B-1").unwrap())
+        };
+        swap("logo is blue", "logo is red").unwrap();
+        let n = swap("press Go", "press Stop").unwrap();
+        assert_eq!(
+            n["verification"],
+            json!([{"kind": "observation", "description": "the logo is red"}, {"kind": "manual", "steps": ["open it", "press Stop"]}])
+        );
+        let err = swap("It simply works.\n- fast", "Slow.").unwrap_err();
+        assert!(err.contains("one --replace for each"), "{err}");
+        let err = swap("nowhere", "x").unwrap_err();
+        assert!(!err.contains("one --replace for each"), "{err}");
+        assert_eq!(dir.read_node("B-1").unwrap(), n);
         std::fs::remove_dir_all(d).unwrap();
     }
 

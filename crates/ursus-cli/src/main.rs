@@ -234,8 +234,8 @@ enum Cmd {
         /// constraints stay as they are.
         #[arg(long, group = "change", visible_aliases = TEXT_NAMES, allow_hyphen_values = true)]
         text: Option<String>,
-        /// Replace a passage that stands exactly once in the title, text, constraints, commands of checks, asserts and
-        /// rationale (repeatable). `- TEXT` is a constraint or assert that starts with TEXT.
+        /// Replace a passage that stands exactly once in the title, text, constraints, checks (the command, or the
+        /// description or steps of one done by hand, and the asserts) and rationale (repeatable). `- TEXT` is a constraint or assert that starts with TEXT.
         #[arg(long, group = "change", num_args = 2, value_names = ["OLD", "NEW"], allow_hyphen_values = true)]
         replace: Vec<String>,
         /// Add a rule for this node alone (repeatable).
@@ -345,6 +345,10 @@ fn print_text(level: &str, t: &query::Text) {
     println!("{level} {} [{}{severity}]: {}{by}\n", t.id, t.ty, t.title);
     if !t.text.is_empty() {
         println!("{}", t.text);
+    }
+    // marked, so that nobody takes them for the end of the text
+    if !t.constraints.is_empty() {
+        println!("Constraints:");
     }
     t.constraints.iter().for_each(|c| println!("- {c}"));
 }
@@ -575,10 +579,7 @@ fn outline(g: &Graph, nodes: &[usize], as_json: bool) {
 /// Each check with what it must prove. The nodes are left out where they are clear.
 fn print_own_checks(checks: &[query::Check], nodes: bool) {
     for c in checks {
-        match nodes {
-            true => print_run(c),
-            false => println!("{}", c.run),
-        }
+        print_run(c, nodes);
         c.asserts.iter().for_each(|a| println!("  - {a}"));
     }
     if checks.is_empty() {
@@ -586,9 +587,15 @@ fn print_own_checks(checks: &[query::Check], nodes: bool) {
     }
 }
 
-/// What to run, with the nodes as a comment that a shell skips.
-fn print_run(c: &query::Check) {
-    println!("{}  # {}", c.run, c.nodes.join(", "));
+/// What to run, with the nodes as a comment that a shell skips. A check by hand is a comment altogether.
+fn print_run(c: &query::Check, nodes: bool) {
+    let ids = c.nodes.join(", ");
+    match (c.by_hand, nodes) {
+        (true, true) => println!("# By hand: {}  ({ids})", c.run.replace('\n', " ")),
+        (true, false) => println!("# By hand: {}", c.run.replace('\n', " ")),
+        (false, true) => println!("{}  # {ids}", c.run),
+        (false, false) => println!("{}", c.run),
+    }
 }
 
 fn checks(g: &Graph, ids: &[usize], as_json: bool) {
@@ -602,7 +609,7 @@ fn checks(g: &Graph, ids: &[usize], as_json: bool) {
     if !rules.is_empty() {
         println!("\n# Checks of the rules and contracts that bind them\n");
     }
-    rules.iter().for_each(print_run);
+    rules.iter().for_each(|c| print_run(c, true));
 }
 
 /// `context --titles`

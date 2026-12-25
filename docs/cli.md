@@ -63,7 +63,7 @@ Error codes: `duplicate_id`, `invalid_ref`, `missing_path`, `root_missing`, `mis
 ursus show ID... [--checks | --json] [-g PATH]
 ```
 
-Prints what each node says (title, text, `constraints`), then `links out` and `linked from`, each as an edge, id and title. Dangling targets are listed. An unknown id exits `2` and prints nothing else.
+Prints what each node says (title, text and, below `Constraints:`, its own `constraints`), then `links out` and `linked from`, each as an edge, id and title. Dangling targets are listed. An unknown id exits `2` and prints nothing else.
 
 - `--checks`: Prints instead the checks of each node itself, below its id and title: what to run and what it must prove. For those of the rules that bind it: `ursus context ID --checks`.
 - `--json`: Prints `{node, links_out, links_in}` instead, the node with all its fields: also `verification`, `metadata` (rationale) and `pins`. Several ids give a list of these.
@@ -95,7 +95,7 @@ Everything an agent needs to implement or judge one or more nodes, each node's t
 
 Left out are fields that say nothing about what to build: `verification`, `metadata`, `pins` and the links as such. `ursus show ID --json` has them.
 
-`--checks` prints what to run once the work is done, each check once: first the `verification` of the requested nodes with what it must prove (`asserts`), then that of every rule and contract that binds them. The nodes stand behind `#`, so a line can be run as it is. A check with a `cwd` is printed as `(cd DIR && COMMAND)`, one that is more than a command as JSON. For the checks of the nodes alone: `ursus show ID... --checks`.
+`--checks` prints what to run once the work is done, each check once: first the `verification` of the requested nodes with what it must prove (`asserts`), then that of every rule and contract that binds them. The nodes stand behind `#`, so a line can be run as it is. A check with a `cwd` is printed as `(cd DIR && COMMAND)`, one that is done by hand (`observation`, `manual`) as `# By hand: WHAT TO LOOK AT  (NODES)`, and any other that is more than a command as JSON. For the checks of the nodes alone: `ursus show ID... --checks`.
 
 `--rule-titles` names the rules by id and title only. It is for a second look, by someone who has just read their text, for example in the outline. Contracts stay in full. `--checks` prints the same with and without it.
 
@@ -110,7 +110,7 @@ Left out are fields that say nothing about what to build: `verification`, `metad
 
 A node that another one replaces carries `(superseded by ID)`. A replaced rule appears only where its successor does not reach (see [constraints](constraints.md#superseded-guidance-is-dropped)); the successor is then printed too.
 
-With `--json` it returns `nodes` (each with its text, `basis`, `rules`, `implements`, `depends_on`, `within`, `contains`), `shared`, `binding`, `relied`, `groups` and `named`. Each entry of `rules` has an `origin` (`direct`, `inherited`, `layer`, `direct+layer`, `layer-decision`, or `contract` for a rule on something the node implements) and the `path` it took. With `--outline` it returns `nodes` (with `depth`) and `rules` (with `binds`), with `--titles` `nodes`, `rules` (with `binds` and `misses`) and `elsewhere`, with `--checks` a list of `run`, `own` (whether a requested node has it), `nodes` and `asserts`.
+With `--json` it returns `nodes` (each with its text, `basis`, `rules`, `implements`, `depends_on`, `within`, `contains`), `shared`, `binding`, `relied`, `groups` and `named`. Each entry of `rules` has an `origin` (`direct`, `inherited`, `layer`, `direct+layer`, `layer-decision`, or `contract` for a rule on something the node implements) and the `path` it took. With `--outline` it returns `nodes` (with `depth`) and `rules` (with `binds`), with `--titles` `nodes`, `rules` (with `binds` and `misses`) and `elsewhere`, with `--checks` a list of `run`, `by_hand` (nothing to run: `run` says what to look at), `own` (whether a requested node has it), `nodes` and `asserts`.
 
 ### `affected`
 
@@ -167,7 +167,7 @@ ursus new TYPE ID --title T --text TEXT|- [--category C] [--severity hard|soft]
 
 Creates `ID.json` in the folder that already holds most nodes of this type, or in `nodes/<plural of TYPE>/` when there are none, and adds its index entry. With `--parent P` it also adds `P contains ID`; `--link EDGE:TARGET` adds a link of the new node, `--constraint` a rule for it alone. TARGET may be a node that you create later: a note on stderr names it, `check` fails until it exists, and its type is checked against the link when it is created. When the graph has a `root` feature that does not contain the new feature or behavior, a note says so.
 
-The node is validated against the node schema before anything is written. An invalid node writes nothing, exits `2`, and lists the violations and the flags that the type needs.
+The node is validated against the node schema before anything is written. An invalid node writes nothing, exits `2`, and lists the violations and the flags that the type needs: every type except `feature` and `layer` needs a `--verification`.
 
 | type | required fields |
 |---|---|
@@ -195,13 +195,13 @@ ursus edit ID [--title T] [--text TEXT|-] [--replace OLD NEW]... [--constraint R
 
 Changes what a node says without opening its file. Prints `edited` or `no change`. The result is validated before anything is written: if one part cannot be done, none is (exit `2`).
 
-- `--replace OLD NEW` is for small changes. `OLD` has to stand exactly once in the node's title, text, constraints, checks, asserts and metadata. It also changes the command of a check, which keeps its asserts. An `OLD` with `- ` in front, as `show` and `context` print it, also means a constraint or assert that starts with it.
-- `--text` sets the `expectation`, `statement` or `description`, whichever the node has. `--text -` reads it from stdin, for text with quotes and backticks. The `constraints` stay as they are, although `show` prints them right below the text; a note on stderr lists them unless the same call adds or drops some.
+- `--replace OLD NEW` is for small changes. `OLD` has to stand exactly once in the node's title, text, constraints, checks, asserts and metadata. It also changes the command of a check, which keeps its asserts, and the description or steps of a check that is done by hand. A passage lies within the text or within one constraint, not across: one `--replace` for each. An `OLD` with `- ` in front, as `show` and `context` print it, also means a constraint or assert that starts with it.
+- `--text` sets the `expectation`, `statement` or `description`, whichever the node has. `--text -` reads it from stdin, for text with quotes and backticks. The `constraints` stay as they are, which `show` prints below the text; a note on stderr lists them unless the same call adds or drops some.
 - `--drop-constraint`, `--drop-verification` and `--drop-assert` take the whole entry, or a part of it that no other entry contains.
 - `--verification` adds a check. If the node already has that command, it only gets the `--assert` entries it does not have. `--assert` belongs to the `--verification` before it. Without one before it, it belongs to the node's only check, and the edit is refused if the node has several, those of the same call included.
 - The last check can only be replaced: `--drop-verification TEXT --verification COMMAND`.
 - Drops come first, then replacements, then what is set or added: a check is replaced by dropping and adding it in one call.
-- Links are changed with `link` and `unlink`, the id with `rename`. What `edit` does not cover (other kinds of checks, `artifact`, rejected alternatives) is edited in the file, followed by [`fmt`](#fmt).
+- Links are changed with `link` and `unlink`, the id with `rename`. What `edit` does not cover (adding a check of another kind than a command, `artifact`, rejected alternatives) is edited in the file, followed by [`fmt`](#fmt).
 
 !!! example
     ```bash
