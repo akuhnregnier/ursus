@@ -40,3 +40,11 @@ Six flows per way on mealie. Request a is one of round five's (what it leaves ou
 ## Expected
 
 `links` and `plain` hold as many agreements as `lat`, at lower cost. `lat`'s search adds text that isn't used. Without CI some references break and rules are left standing in second places. The remarks of `speccheck.py` lead to a repair in fewer than half of the cases.
+
+## Amendment 1 (after the first four of 24 flows, before any session of the new ways)
+
+Three of the first four sessions missed the rule "What was bought is on hand". It stands in the file on foods and says `Applies to: Shopping lists`. They read the file of their own area whole and searched the others with grep, which shows the line `Applies to` but not the rule above it. The pointer stands at the end of the link where nobody of the target area reads.
+
+So one way is added for the second stage: `here` = `links`, and every file lists under `Also holds here` the rules of other files that apply to it (title and link; the titles state the rule). `speccheck.py` checks that both ends agree. Next to the ways that were planned: `bare` (no links between entries) and `rules` (rules apart from details); `ruleshere` is both together, if both help.
+
+A mistake in `speccheck.py` was corrected (a test counted as found when its name was only the beginning of another one). It was found with the planted faults; sessions of the ladder that had started kept the old version, which could only make the check milder.

@@ -26,8 +26,11 @@ class State:
                 if m:
                     k = (f, m[1])
                     if slug(m[1]) in {slug(t) for g, t in s.entries if g == f}: s.twice.append((f, n, m[1]))
-                    cur = s.entries.setdefault(k, {"line": n, "text": [], "tests": None, "links": []})
+                    cur = s.entries.setdefault(k, {"line": n, "text": [], "tests": None, "links": [], "to": [], "here": []}); here = False
                 elif cur is not None:
+                    here = l.startswith("Also holds here:") or here and (not l.strip() or l.startswith("- "))
+                    if here: cur["here"] += [(n, *x) for x in LINK.findall(l)]; continue
+                    if l.startswith("Applies to:"): cur["to"] = [s.to(f, u)[0] for _, u in LINK.findall(l)] + [D + "general.md"] * ("the whole product" in l)
                     if l.startswith("Tests:"): cur["tests"] = (n, l)
                     elif l.strip(): cur["text"].append(l.strip())
                     cur["links"] += [(n, *x) for x in LINK.findall(l)]
@@ -50,12 +53,18 @@ def check(repo, base, head="HEAD"):
     name = lambda k: f'"{k[1]}" ({k[0]})'
     for f, n, t in b.twice: err.append(f'{f}:{n}: the heading "{t}" stands in this file twice')
     for (f, t), e in b.entries.items():
-        for n, text, url in e["links"]:
+        for n, text, url in e["links"] + e["here"]:
             if re.match(r"\w+:", url): continue
             p, h = b.to(f, url); isdir = any(x.startswith(p + "/") for x in b.files) if p not in b.files else False
             if p not in b.files and not isdir: err.append(f"{f}:{n}: [{text}]({url}): there is no file {p}")
             elif h and p in anchors and h not in anchors[p]: err.append(f"{f}:{n}: [{text}]({url}): {p} has no such heading")
             elif e["tests"] and n == e["tests"][0] and p in b.files and not named(b.read(p), text): err.append(f"{f}:{n}: test {text} isn't in {p}")
+    # both ends of a rule that holds in another file; only where a record has such lists
+    area = lambda p: p.replace("/details/", "/"); listed = {(f, *b.to(f, u)) for (f, _), e in b.entries.items() for _, _, u in e["here"]}
+    if listed:
+        want = {(area(p), f, slug(t)): t for (f, t), e in b.entries.items() for p in e["to"] if area(p) != area(f)}
+        err += [f'{f}: "Also holds here" lacks "{t}" ({g}), which says that it applies here' for (f, g, _), t in want.items() if (f, g, _) not in listed]
+        err += [f'{f}: "Also holds here" lists {g}#{h}, which doesn\'t say that it applies here' for f, g, h in sorted(listed) if (f, g, h) not in want and h in anchors.get(g, ())]
     index = {b.to(D + "README.md", u)[0] for _, u in LINK.findall(b.read(D + "README.md"))}
     err += [f"{D}README.md doesn't list {f}" for f in sorted({f for f, _ in b.entries} - index)] + [f"{D}README.md lists {f}, which doesn't exist" for f in sorted(index - b.files) if f.startswith(D)]
     # what changed

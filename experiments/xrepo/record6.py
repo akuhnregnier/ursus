@@ -72,7 +72,7 @@ def lead(t):
 RULE = ("policy", "decision", "domain")
 def spot(way, i):
     """(file, heading) of an entry"""
-    return (FILE[i] if way != "rules" or N[i]["type"] in RULE or FILE[i] == "general" or i in tops else f"details/{FILE[i]}"), TITLE[i]
+    return (FILE[i] if way not in ("rules", "ruleshere") or N[i]["type"] in RULE or FILE[i] == "general" or i in tops else f"details/{FILE[i]}"), TITLE[i]
 
 
 def rules_files():
@@ -81,6 +81,15 @@ def rules_files():
         if f == "general": out[f] = (t, es); continue
         out[f] = (t, [es[0]] + [(i, 2, h) for i, d, h in es[1:] if N[i]["type"] in RULE]); out[f"details/{f}"] = (f"{t}: how it works today", [(i, max(2, d), h) for i, d, h in es[1:] if N[i]["type"] not in RULE])
     return out
+
+
+def from_elsewhere(way, f, files):
+    """`here`: the rules of other files that say they hold here, listed where whoever works here reads"""
+    g = f.removeprefix("details/")
+    if g != f: return []
+    to = lambda c: "general" if c == "MEALIE" else FILE[c]
+    x = [i for h in files for i, _, _ in files[h][1] if FILE[i] != g and any(to(c) == g for c in links(i, "constrains"))]
+    return list(dict.fromkeys(x))
 
 
 def render(way, f, files=files):
@@ -96,7 +105,9 @@ def render(way, f, files=files):
         for e, w in () if way == "bare" else (("constrains", "Applies to"), ("implements", "Follows"), ("depends_on", "Builds on")):
             x = [c for c in links(i, e) if not (e == "constrains" and c == h)]
             if x: out += [f"{w}: " + ", ".join("the whole product" if c == "MEALIE" else ref(c) for c in x) + ".", ""]
-        if way in ("links", "rules") and T[i]: out += ["Tests: " + ", ".join(f"[{t}]({'../' * (2 + f.count('/'))}{p})" for p, t in T[i]), ""]
+        if way in ("links", "rules", "here", "ruleshere") and T[i]: out += ["Tests: " + ", ".join(f"[{t}]({'../' * (2 + f.count('/'))}{p})" for p, t in T[i]), ""]
+    if way in ("here", "ruleshere") and (x := from_elsewhere(way, f, files)):
+        k = next(n for n, l in enumerate(out) if l.startswith("## ")); out[k:k] = ["Also holds here:", "", *[f"- {ref(i)}" for i in x], ""]
     return "\n".join(out).rstrip() + "\n"
 
 
@@ -104,10 +115,10 @@ ABOUT = plain(N["MEALIE"]["description"]); HOW = (Path(__file__).parent / "promp
 shutil.rmtree(out, ignore_errors=True)
 WAYS = sys.argv[2:] or ("plain", "links", "lat")
 for way in WAYS:
-    d = out / way; d.mkdir(parents=True); fs = rules_files() if way == "rules" else files
-    if way == "rules": (d / "details").mkdir()
+    d = out / way; d.mkdir(parents=True); fs = rules_files() if way in ("rules", "ruleshere") else files
+    if way in ("rules", "ruleshere"): (d / "details").mkdir()
     for f in fs: (d / f"{f}.md").write_text(render(way, f, fs))
     if way == "lat": (d / "lat.md").write_text(f"# Rules and decisions of the product\n\n{ABOUT.split('. ')[0]}.\n\n" + "\n".join(f"- [[{f}]] — {t}" for f, (t, _) in files.items()) + "\n")
-    else: (d / "README.md").write_text(f"# Rules and decisions of the product\n\n{ABOUT}\n\n" + "\n".join(f"- [{t}]({f}.md)" + (f", [details](details/{f}.md)" if way == "rules" and f != "general" else "") for f, (t, _) in files.items()) + "\n\n" + HOW[way])
+    else: (d / "README.md").write_text(f"# Rules and decisions of the product\n\n{ABOUT}\n\n" + "\n".join(f"- [{t}]({f}.md)" + (f", [details](details/{f}.md)" if way in ("rules", "ruleshere") and f != "general" else "") for f, (t, _) in files.items()) + "\n\n" + HOW[way])
 (out / "comments.json").write_text(json.dumps([{"file": T[i][0][0], "test": T[i][0][1], "ref": f"{FILE[i]}#{PATH[i]}"} for i in N if T[i]], indent=1))
 print("left out:", sorted(set(N) - seen), len(N), "entries,", sum(map(bool, T.values())), "with tests;", {w: sum(p.stat().st_size for p in (out / w).rglob("*.md")) // 1000 for w in WAYS}, "KB")

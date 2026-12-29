@@ -41,10 +41,10 @@ if __name__ == "__main__":
     rows = collections.defaultdict(dict)
     for w in W:
         for d in sorted((R / w).glob("*-*")):
-            for x in "ab":
+            for x in "ab":  # the cost of a continued session includes what went before
                 t = J(d / f"accept-{x}/tests.json"); r = J(d / x / "result.json")
                 if t is None or r is None: continue
-                c = J(d / f"{x}ci/result.json"); ci = (d / x / "ci.txt").read_text().split("\n")[0] if (d / x / "ci.txt").exists() else "-"
+                c = J(d / f"{x}ci/result.json"); c = c and {**c, "cost_usd": max(0, c["cost_usd"] - r["cost_usd"])}; ci = (d / x / "ci.txt").read_text().split("\n")[0] if (d / x / "ci.txt").exists() else "-"
                 rows[w][d.name, x] = dict(t={q["name"].removeprefix("test_"): q["ok"] for q in t}, r=r, c=c, ci=ci, read=reading(w, d / x))
     print("| Way | Sessions a, b | Agreements after a | Request a | Request b | Rest after b | USD a, b | of it CI | Minutes a, b | KB of the record read a, b | CI red, remarks |\n|---|---|---|---|---|---|---|---|---|---|---|")
     for w in W:
