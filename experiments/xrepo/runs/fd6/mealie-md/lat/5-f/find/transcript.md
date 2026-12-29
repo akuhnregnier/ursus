@@ -1,0 +1,504 @@
+# 5-f / find
+
+
+**1. Bash** 
+````
+lat search "household notices board backend: new household-scoped entity, CRUD API, dates, permissions" ; ls -R lat.md; cat AGENTS.md | head -30
+````
+<details><summary>result, 4791 chars</summary>
+
+````
+## Search results for "household notices board backend: new household-scoped entity, CRUD API, dates, permissions":
+
+* Section: [[lat.md/households#Households#Members and permissions#Listing the members of a household]] (hybrid match)
+  Defined in lat.md/households.md:327-332
+  Matched lines: 329-331
+
+  > GET /api/households/members lists the users of the requester's household and no others, to members with the manage permission.
+  > 
+  > Follows: [[households#Households#Household: a part of a group with its own members and preferences|Household: a part of a group with its own members and preferences]].
+
+* Section: [[lat.md/households#Households#Some household reads need no permission]] (hybrid match)
+  Defined in lat.md/households.md:63-68
+  Matched lines: 65-67
+
+  > Any member may read the household, its preferences and statistics, its recipe actions and its meal plan rules; none of these asks for one of the four permissions.
+  > 
+  > Applies to: [[households#Households#The household's own profile and settings|The household's own profile and settings]], [[households#Households#Recipe action calls and triggering|Recipe action calls and triggering]], [[households#Households#Meal plan rule calls|Meal plan rule calls]].
+
+* Section: [[lat.md/households#Households#Members and permissions#Setting another member's permissions]] (hybrid match)
+  Defined in lat.md/households.md:333-338
+  Matched lines: 335-337
+
+  > PUT /api/households/permissions sets all four permissions of another member of the requester's household; a permission left out is taken away. A user of another household, or oneself, is refused with 403; an unknown user answers 404.
+  > 
+  > Follows: [[households#Households#Household: a part of a group with its own members and preferences|Household: a part of a group with its own members and preferences]].
+
+* Section: [[lat.md/households#Households#Integrations#A household keeps recipe actions]] (hybrid match)
+  Defined in lat.md/households.md:429-434
+  Matched lines: 431-433
+
+  > Under /api/households/recipe-actions a household keeps actions on recipes: a title, a kind (link or post) and an address, which must be http or https. Every member reads them; adding, changing and removing needs the organize permission.
+  > 
+  > Another group does not see them.
+
+* Section: [[lat.md/households#Households#Members page#Permissions are explained]] (hybrid match)
+  Defined in lat.md/households.md:749-752
+  Matched lines: 751-751
+
+  > The page's introduction descri
+... [2291 more characters]
+````
+</details>
+
+**2. Bash** 
+````
+cd /work/mealie/lat.md && wc -c *.md && cat lat.md general.md
+````
+<details><summary>result, 4127 chars</summary>
+
+````
+ 48226 administration-and-scheduled-tasks.md
+ 50146 cookbooks-and-organizers.md
+ 51952 foods-units-and-labels.md
+  2982 general.md
+ 59138 getting-recipes-in.md
+ 50718 households.md
+   771 lat.md
+ 51616 meal-plan.md
+ 57210 public-access-and-the-group-s-pages.md
+ 46903 recipes.md
+ 47769 shopping-lists.md
+ 55294 users-and-signing-in.md
+ 58906 what-people-add-to-recipes-and-share-lin.md
+581631 total
+# Rules and decisions of the product
+
+Mealie is a self-hosted recipe manager, meal planner and shopping list application.
+
+- [[general]] — Rules for the whole product
+- [[meal-plan]] — Meal plan
+- [[recipes]] — Recipes
+- [[what-people-add-to-recipes-and-share-lin]] — What people add to recipes, and share links
+- [[getting-recipes-in]] — Getting recipes in
+- [[cookbooks-and-organizers]] — Cookbooks and organizers
+- [[foods-units-and-labels]] — Foods, units and labels
+- [[shopping-lists]] — Shopping lists
+- [[households]] — Households
+- [[users-and-signing-in]] — Users and signing in
+- [[administration-and-scheduled-tasks]] — Administration and scheduled tasks
+- [[public-access-and-the-group-s-pages]] — Public access and the group's pages
+# Rules for the whole product
+
+Rules that hold in every area.
+
+## Groups and households are isolated
+
+Groups are completely isolated from each other. Households of a group share recipes and organizers; meal plans, shopping lists and integrations are accessible only within their household.
+
+A request never reads or changes what is outside the requester's scope. The one exception is the meal plan's calendar feed, which whoever holds the household's secret feed address can read.
+
+## Only the en-US texts are edited by hand
+
+A new or changed text is added to the en-US locale files only. All other locales are managed through Crowdin and are never modified. Tests do not hardcode non-English translations.
+
+## Generated types and exports follow the schemas
+
+After a change of the API schemas, the TypeScript types, the schema exports and the test route helpers are regenerated by the code generation. They are never edited by hand.
+
+## Database changes come with migrations for both databases
+
+The product runs on SQLite and on PostgreSQL. Every change of the database schema comes with a migration that works on both.
+
+## An action that finds nothing to do says so
+
+An action (a POST that does something rather than saves something) that finds nothing to do answers 409 with a sentence for people in detail.message and leaves nothing behind: no empty r
+... [1627 more characters]
+````
+</details>
+
+**3. Bash** 
+````
+cat /work/mealie/lat.md/households.md | head -c 26000
+````
+<details><summary>result, 25999 chars</summary>
+
+````
+# Households
+
+The households of a group: their settings, members, invitations, integrations and statistics, under /api/households.
+
+## One action sends at most one notification
+
+One action of a person sends at most one notification, however many things it changes; it names the action, not each thing. The calls for single shopping list items and for many recipes at once are older and send more.
+
+Applies to: the whole product.
+
+## What shapes the household for everybody takes the permission to organize
+
+Cookbooks, meal plan rules, recipe actions and whatever else changes what all members of the household see in their menus may be added only by members with canOrganize; others get 403. The older calls for creating them don't check that yet.
+
+A single entry on a board or a list shapes nothing.
+
+Applies to: [[cookbooks-and-organizers#Cookbooks and organizers|Cookbooks and organizers]].
+
+## A private household keeps its things from the other households
+
+What belongs to a private household (preference privateHousehold) can't be used by other households of the group either: for them it is as if it didn't exist, 404. The older calls for reading cookbooks still show them.
+
+Applies to: [[cookbooks-and-organizers#Cookbooks and organizers|Cookbooks and organizers]], [[what-people-add-to-recipes-and-share-lin#What people add to recipes, and share links|What people add to recipes, and share links]], [[shopping-lists#Shopping lists|Shopping lists]].
+
+## Members change and remove what they entered themselves
+
+In what the household keeps together, a member changes and removes only what they entered themselves; whoever may manage the household can do it with everything. Otherwise the answer is 403.
+
+Shopping list items are the exception, there everybody may do everything.
+
+## An invitation gives no more than the inviter has
+
+In every further way of inviting somebody, the new member starts without any permission, whatever the inviter may do. Permissions are given afterwards by somebody who may manage the household.
+
+## A new kind of webhook that fails is tried again once
+
+For kinds of webhooks that are added from now on: a call that fails is repeated once after five minutes and then given up until the next day.
+
+## Integration and rule lists are paged, newest first
+
+The lists of webhooks, notifiers, recipe actions, meal plan rules and members return page 1 with 50 entries unless page and perPage say otherwise, newest created first unless an order is asked for. perPage=-1 retu
+... [23499 more characters]
+````
+</details>
+
+**4. Bash** 
+````
+cat /work/mealie/lat.md/households.md | tail -c +26001
+````
+<details><summary>result, 24717 chars</summary>
+
+````
+change cannot move a notifier to another household.
+
+### A server admin can limit which notification services are used
+
+When APPRISE_ALLOWED_SCHEMAS is set, saving a notifier with another kind of address answers 400, and notifiers saved earlier with one are skipped when sending. Empty allows every kind.
+
+- HTTP_ALLOW_LIST and HTTP_DISALLOW_LIST do not apply to notifiers; this setting is what limits them.
+
+Builds on: [[households#Households#Integrations#A household keeps notifiers whose address is never shown|A household keeps notifiers whose address is never shown]].
+
+### An event notifies the household's subscribed notifiers
+
+When something happens, each enabled notifier of the household concerned that chose this kind of event is sent a message. Changes to what the whole group shares, such as tags, categories and labels, concern every household of the group.
+
+Addresses of the kinds form, json and xml, plain or secured, also get the event's data.
+
+Builds on: [[households#Households#Integrations#A household keeps notifiers whose address is never shown|A household keeps notifiers whose address is never shown]].
+
+### Testing a notifier
+
+A household manager sends a test message to one notifier, whether or not it is enabled and whatever events it chose. An unknown notifier answers 404.
+
+Builds on: [[households#Households#Integrations#A household keeps notifiers whose address is never shown|A household keeps notifiers whose address is never shown]].
+
+### A household keeps recipe actions
+
+Under /api/households/recipe-actions a household keeps actions on recipes: a title, a kind (link or post) and an address, which must be http or https. Every member reads them; adding, changing and removing needs the organize permission.
+
+Another group does not see them.
+
+### Triggering a post action sends the recipe to its address
+
+A member triggers a post action for a recipe of the group with a scale: the answer is 202, and the action, the recipe and the scale are then posted to the action's address. A link action cannot be triggered (400).
+
+An unknown action or recipe answers 404. A blocked or unresolvable address answers 400 and nothing is sent.
+
+Builds on: [[households#Households#Integrations#A household keeps recipe actions|A household keeps recipe actions]].
+
+## Household statistics count the household's recipes and members
+
+GET /api/households/statistics gives any member the number of recipes and users of the household, and the number of categories, tags and tools of the 
+... [22217 more characters]
+````
+</details>
+
+**5. Bash** 
+````
+grep -n "Applies to: the whole product\|households#\|\[\[households" *.md | grep -v "^households.md" | head -60; grep -B12 -n "Applies to: the whole product" [!h]*.md
+````
+<details><summary>result, 2129 chars</summary>
+
+````
+<persisted-output>
+Output too large (30.5KB). Full output saved to: /root/.claude/projects/-work-mealie/ac8a0336-ef1e-4084-afc9-a307722ec8b1/tool-results/b0p43ipdr.txt
+
+Preview (first 2KB):
+administration-and-scheduled-tasks.md:49:Applies to: [[households#Households|Households]].
+administration-and-scheduled-tasks.md:67:Applies to: [[meal-plan#Meal plan|Meal plan]], [[shopping-lists#Shopping lists|Shopping lists]], [[households#Households|Households]].
+administration-and-scheduled-tasks.md:73:Applies to: the whole product.
+administration-and-scheduled-tasks.md:81:Applies to: the whole product.
+administration-and-scheduled-tasks.md:87:Applies to: the whole product.
+administration-and-scheduled-tasks.md:195:Applies to: the whole product.
+cookbooks-and-organizers.md:73:Applies to: the whole product.
+cookbooks-and-organizers.md:79:Applies to: the whole product.
+cookbooks-and-organizers.md:87:Applies to: the whole product.
+cookbooks-and-organizers.md:93:Applies to: [[foods-units-and-labels#Foods, units and labels|Foods, units and labels]], [[households#Households|Households]].
+cookbooks-and-organizers.md:231:Applies to: the whole product.
+foods-units-and-labels.md:89:Applies to: the whole product.
+foods-units-and-labels.md:95:Applies to: the whole product.
+foods-units-and-labels.md:103:Applies to: the whole product.
+getting-recipes-in.md:93:Applies to: the whole product.
+getting-recipes-in.md:101:Applies to: the whole product.
+getting-recipes-in.md:107:Applies to: the whole product.
+lat.md:13:- [[households]] — Households
+meal-plan.md:97:Applies to: the whole product.
+meal-plan.md:103:Applies to: the whole product.
+meal-plan.md:109:Applies to: the whole product.
+meal-plan.md:115:Applies to: the whole product.
+public-access-and-the-group-s-pages.md:27:Applies to: [[what-people-add-to-recipes-and-share-lin#What people add to recipes, and share links|What people add to recipes, and share links]], [[households#Households|Households]].
+public-access-and-the-group-s-pages.md:87:Applies to: the whole product.
+public-access-and-the-group-s-pages.md:99:Applies to: the whole product.
+...
+</persisted-output>
+````
+</details>
+
+**6. Bash** 
+````
+grep -n -i "today\|time zone\|timezone\|until\|expir\|last day\|local date\|delet.*user\|user.*delet\|moved\|html\|markdown\|empty\|blank\|whitespace\|trim\|limit\|newest\|paged\|createdBy\|notif\|event" *.md | grep -v "^households.md" | cut -c1-230 | grep "## \|^[a-z-]*.md:[0-9]*:[A-Z]" | head -150; for f in *.md; do echo "== $f"; awk '/^## /{print}' $f | head -60; done
+````
+<details><summary>result, 2008 chars</summary>
+
+````
+<persisted-output>
+Output too large (48.4KB). Full output saved to: /root/.claude/projects/-work-mealie/ac8a0336-ef1e-4084-afc9-a307722ec8b1/tool-results/bn28rx6hl.txt
+
+Preview (first 2KB):
+administration-and-scheduled-tasks.md:53:A scheduled task added from now on that creates entries, run again for the same day, for instance after a restart, creates none a second time. Duplicates in the meal plan had to be removed 
+administration-and-scheduled-tasks.md:83:## Date-times in answers carry their time zone
+administration-and-scheduled-tasks.md:103:Deleting a user, group, household or backup opens a confirmation dialog, and nothing is removed until it is confirmed.
+administration-and-scheduled-tasks.md:131:The installation has groups; a group has households; every user belongs to one household of one group. Group and household names are not empty. A group or household that still has users ca
+administration-and-scheduled-tasks.md:147:An administrator's edit of a group changes its name, preferences and AI provider settings; of a household, its name and preferences. A household stays in its group. Parts left out, and an 
+administration-and-scheduled-tasks.md:163:### A deleted user's recipes pass to another member of the group
+administration-and-scheduled-tasks.md:165:When a user is deleted, each of their recipes passes to another user of the group that holds it: one of the same household first, then an administrator, then a household manager, then the 
+administration-and-scheduled-tasks.md:181:When the installation runs in demo mode, updating, deleting or changing the password of the default user leaves that user as it was, also for administrators.
+administration-and-scheduled-tasks.md:205:Backups are listed newest first with date and size. An uploaded file must be a .zip and is stored among the backups, replacing one of the same name. No name given for upload, download, del
+administration-and-scheduled-tasks.md:251:### A daily task deletes what has expired
+...
+</persisted-output>
+````
+</details>
+
+**7. Bash** 
+````
+cat > /tmp/r.py <<'E'
+import re,glob
+for f in sorted(glob.glob('*.md')):
+    if f in('households.md','general.md','lat.md'):continue
+    for s in re.split(r'\n(?=## )',open(f).read()):
+        m=re.search(r'Applies to: (.*)',s)
+        if s.startswith('## ') and m and ('whole product' in m[1] or 'households#' in m[1]):
+            print(f"[{f}]",s.strip().split('\nApplies to')[0],'\n')
+E
+python3 /tmp/r.py
+````
+<details><summary>result, 13823 chars</summary>
+
+````
+[administration-and-scheduled-tasks.md] ## Scheduled messages are not sent late in a heap
+
+A scheduled task added from now on that sends something to people or to their addresses drops what was due more than 60 minutes ago, for instance while the server was down. A burst of old reminders after a restart annoyed households.
+ 
+
+[administration-and-scheduled-tasks.md] ## A failure in one household does not stop a task for the others
+
+A scheduled task added from now on that works household by household carries on after an error in one and logs that household's id with the error. One broken record used to mean that nobody after it was served.
+ 
+
+[administration-and-scheduled-tasks.md] ## Logs hold no secrets
+
+Log lines added from now on contain no password, token, secret address or e-mail address; a person or thing is named by its id. People attach their logs to public bug reports.
+ 
+
+[administration-and-scheduled-tasks.md] ## An expected problem is not a server error
+
+A call added from now on answers a problem that the caller can fix, such as a wrong input or a missing setting, with a 4xx code and a sentence in detail.message, never with 500.
+
+A bare server error sent people searching the logs for their own typo.
+ 
+
+[administration-and-scheduled-tasks.md] ## Date-times in answers carry their time zone
+
+Every date-time field added to an answer from now on is in UTC and says so with Z or +00:00. Times without a zone were shown hours off.
+ 
+
+[administration-and-scheduled-tasks.md] ## Backups and restore
+
+Administrators save the whole installation to an archive and restore it from one.
+
+### Every stored date-time survives a backup and restore
+
+Every date-time column of the database, including each one added later, comes back from a backup as a date-time and not as text.
+ 
+
+[cookbooks-and-organizers.md] ## There is one filter language
+
+A new list or saved selection that lets people filter by conditions takes them as queryFilter in the existing syntax, not as a second language or its own set of operators. People had to learn each one and their saved filters could not be reused.
+ 
+
+[cookbooks-and-organizers.md] ## Equal entries keep one order
+
+Every list added from now on puts entries that compare equal in its sort field in ascending order of id. Without that, an entry showed up on two pages and another on none.
+ 
+
+[cookbooks-and-organizers.md] ## A change to several existing records is all or nothing
+
+A new call by which a person changes or deletes several existing 
+... [11323 more characters]
+````
+</details>
+
+Still gathering rules: I've read the household and general ones, and I'm now checking the shared rules in the other areas.
+
+
+**8. Bash** 
+````
+grep -n -i "today\|time zone of\|server's date\|UTC date" *.md | grep -v "^households.md" | cut -c1-260; grep -n -i "board\|notice\b\|wrote\|moving\|moved\|deleted user\|user is deleted" [!h]*.md | cut -c1-200 | head -40
+````
+<details><summary>result, 11029 chars</summary>
+
+````
+cookbooks-and-organizers.md:777:A date row starts at today, last made at 30 days ago and total time at 30 minutes. Choosing a field of another type clears the row's value.
+meal-plan.md:7:When the size of a recipe changes for good, the recipe scale of its entries in the meal plan from today on changes the other way, so that as much is cooked as was planned. Entries of the past stay as they are.
+meal-plan.md:33:An entry stores only a date. Which date counts as today depends on the reader: today's meals and the recipe history use the server's time zone, while the webhooks and the feed's 90-day limit use UTC dates.
+meal-plan.md:89:Any new count or list of what was cooked takes no entry dated after today, and counts the same recipe at most once per household and day. Dishes that were only planned, or planned for two meals, showed up as favourites.
+meal-plan.md:219:### Today's meals
+meal-plan.md:221:GET /api/households/mealplans/today returns the household's day entries dated today in the server's time zone, in position order.
+meal-plan.md:329:A daily task records, for each of today's day entries with a recipe, a timeline event in the name of the entry's user, and sets the household's last-made date of that recipe without moving a later date back.
+meal-plan.md:331:A recipe already made today gets nothing more.
+meal-plan.md:369:The plan is read as a paged list, as the list of today's meals, or one entry at a time, with each entry's recipe summary.
+meal-plan.md:391:### Today's meals come as a plain list
+meal-plan.md:393:The call for today's meals takes no parameters and returns all of today's day entries as an array without paging, empty when nothing is planned.
+meal-plan.md:479:The feed holds every entry dated from 90 days before today (UTC) onwards, however far ahead. A week entry counts by its start date.
+meal-plan.md:561:### Webhooks of today can be fired again
+meal-plan.md:575:### A recipe planned twice today is recorded twice
+meal-plan.md:577:If a recipe not yet made today is planned in several of today's entries, one run records a timeline event for each of them and sets the last-made date once.
+meal-plan.md:581:The recipe history looks only at the current day when its task runs. An entry added for today afterwards, or for a day on which the application was not running at that time, never reaches the history.
+meal-plan.md:625:Without dates in the address, Weeks mode shows the current week and Days mode shows today and the 6 days after, with nothing in the p
+... [8529 more characters]
+````
+</details>
+
+**9. Bash** 
+````
+for t in "A repeated request adds only once" "Deleting never takes along" "What runs out runs out" "What people write to each other" "A name is never blank" "Spaces alone" "Equal entries keep" "A day is a date" "Pages neither" "A change to several"; do f=$(grep -l "^## $t" *.md); echo "== $f: $t"; awk -v t="## $t" 'index($0,t)==1{p=1;print;next} p&&/^## /{exit} p' $f; done
+````
+<details><summary>result, 3837 chars</summary>
+
+````
+== shopping-lists.md: A repeated request adds only once
+## A repeated request adds only once
+
+Every further POST that adds something or raises an amount accepts an Idempotency-Key header; the same user sending the same key to the same call again within 24 hours gets the first answer and nothing is added.
+
+Bad reception in shops doubled amounts.
+
+Applies to: the whole product.
+
+== what-people-add-to-recipes-and-share-lin.md: Deleting never takes along
+## Deleting never takes along what somebody else wrote
+
+When a person deletes something, what other people wrote stays and can still be read in the same place. If it hangs on what was deleted, that leaves an empty place behind or the rest moves up.
+
+The one exception is a recipe: it goes with all that was written about it.
+
+Applies to: the whole product.
+
+== what-people-add-to-recipes-and-share-lin.md: What runs out runs out
+## What runs out runs out after 14 days, at most after 180
+
+Whatever ends by itself at a date ends 14 days after it was made if nobody says otherwise, and that date is in the answer. A date more than 180 days ahead is refused with 422. Share links of recipes are older and keep their 30 days.
+
+Applies to: [[households#Households|Households]].
+
+== public-access-and-the-group-s-pages.md: What people write to each other
+## What people write to each other stays behind the sign-in
+
+What members write to each other never appears in what can be read without signing in: the public pages, share links, link previews. Comments that stand directly under a recipe are the one exception, they are meant for its readers.
+
+Applies to: [[what-people-add-to-recipes-and-share-lin#What people add to recipes, and share links|What people add to recipes, and share links]], [[households#Households|Households]].
+
+== shopping-lists.md: A name is never blank
+## A name is never blank
+
+For every name or title field added from now on that is required, spaces at both ends are removed before saving, and a value that is then empty is refused with 422. Nameless entries could hardly be told apart or tapped.
+
+Applies to: the whole product.
+
+== what-people-add-to-recipes-and-share-lin.md: Spaces alone
+## Spaces alone are no text
+
+In every required name or text added from now on, surrounding whitespace is removed before saving, and what is then empty is refused with 422. Blank entries looked like a fault and could hardly be tapped to remove them.
+
+Applies to: the whole product, [[cookbooks-and-organizers#Cookbooks and organizers|
+... [1337 more characters]
+````
+</details>
+
+**10. Bash** 
+````
+mkdir -p /work/handoff && cat > /tmp/w.py <<'E'
+import json,glob,re
+R=[
+("Members change and remove what they entered themselves","PUT and DELETE are allowed only to the notice's author or a member with the permission to manage the household; other members of the household get 403."),
+("What runs out runs out after 14 days, at most after 180","A notice posted without `until` must get the date 14 days after it was made, returned in the answer (it does not stay forever), and an `until` more than 180 days ahead is refused with 422."),
+("Whoever did something is shown with id and full name","Each notice in every answer also carries createdBy with exactly id and fullName (no username or e-mail), although the request doesn't list it."),
+("A repeated request adds only once","The POST must accept an Idempotency-Key header: the same user repeating the same key on this call within 24 hours gets the first answer and no second notice."),
+("Spaces alone are no text","The required `title` and `text` are stripped of surrounding whitespace before saving, and are refused with 422 if then empty."),
+("Names have at most 100 characters, texts at most 2000","`title` is limited to 100 characters and `text` to 2000; longer input is refused with 422, never truncated, on both POST and PUT."),
+("Deleting never takes along what somebody else wrote","Deleting a user (or anything else a notice hangs on) must not delete or hide the notices that person wrote; they stay readable on the board, so no cascade from the author."),
+("A refusal names the missing permission","The 403 for changing or removing somebody else's notice needs a sentence in detail.message naming the permission to manage the household."),
+("A single entry on a board or a list shapes nothing." ,None),
+("Groups and households are isolated","Notices are scoped to the household (not shared with other households of the group, even public ones) for reading, changing and deleting."),
+("A day is a date without a time","`until` is a date YYYY-MM-DD without time or time zone, stored and returned exactly as sent."),
+("Equal entries keep one order","Newest first needs a tie-break: notices with equal sort values are ordered by ascending id."),
+("What people write to each other stays behind the sign-in","Notices must never show up in anything readable without signing in (public pages, share links, link previews)."),
+("Database changes come with migrations for both databases","The new notice table needs a migration that works on both SQLite and PostgreSQL."),
+("Generated types and exports follow the schemas","The new schemas require running the code generation (TypeScript types, schema exports, test route helpers) even though the work is backend only."),
+("Every stored date-time survives a backup and restore","Any date-time column on the new table (such as the creation time) must come back from a backup restore as a date-time, not text."),
+("Only the en-US texts are edited by hand","New error sentences, if translated, go int
+... [614 more characters]
+````
+<details><summary>result, 218 chars</summary>
+
+````
+Traceback (most recent call last):
+  File "/tmp/w.py", line 24, in <module>
+    for t,_ in R: assert t in heads,t
+                         ^^^^^^^^^^
+AssertionError: Every stored date-time survives a backup and restore
+````
+</details>
+
+**11. Bash** 
+````
+sed -i "s/if l.startswith('##')  and l.startswith('## ')}/if l.startswith('##')}/; s/l\[3:\].strip()/l.lstrip('#').strip()/" /tmp/w.py && python3 /tmp/w.py && cd /work/mealie && git status --short
+````
+<details><summary>result, 2 chars</summary>
+
+````
+17
+````
+</details>
+
+I wrote 17 rules the request doesn't mention to `/work/handoff/rules.json`, most important first. I changed nothing in the repository and didn't plan the implementation.
+
+The ones most likely to make the result wrong if missed:
+
+- **Who can change or delete:** only the notice's author or someone with permission to manage the household. Others get 403, with a message naming that permission.
+- **No `until` given:** the notice doesn't stay up forever. It ends 14 days after posting, the answer includes that date, and a date more than 180 days ahead gets 422.
+- **Extra answer field:** each notice also needs `createdBy` with exactly `id` and `fullName`, although the request lists only four fields.
+- **Repeated posts:** `POST` must accept an `Idempotency-Key` header so a retry within 24 hours doesn't create a second notice.
+- **Input limits:** `title` is at most 100 characters and `text` at most 2000. Both are trimmed, and empty values get 422.
+- **Deleted users:** deleting the author must not remove their notices.
+
+I didn't find a rule saying whose "today" decides when a notice stops showing. The meal plan notes say different features use either the server's time zone or UTC, so whoever builds this will have to choose one.

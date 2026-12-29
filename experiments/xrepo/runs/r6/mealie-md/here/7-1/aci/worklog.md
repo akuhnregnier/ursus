@@ -1,0 +1,1 @@
+- **minor**: CI rejected the commit as having no changed entry in docs/product, although its Tests line changed. The check script is not in the repository, so I guessed that a Tests-only change does not count, and amended the message with a `Spec: none` line.

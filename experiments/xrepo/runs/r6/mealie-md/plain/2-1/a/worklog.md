@@ -1,0 +1,8 @@
+# Work log
+
+- **Code generator, TypeScript step (major).** `dev/code-generation/main.py` failed: it needs `PRODUCTION=false` (else the `user` schema module fails to import for lack of SECRET, and only logs it), `json2ts` (not installed, not a project dependency) and `pnpm lint` with `.nuxt` prepared. Wanted: one command that works on this workstation. Did: installed json-schema-to-typescript into a temporary folder in the repo (removed afterwards), ran `nuxt prepare`, then the generators.
+- **Generator noise (minor).** It also reorders `__all__` in other `schema/*/__init__.py` files and adds unrelated types to `meal-plan.ts` (the committed file is stale). Did: kept only the changes belonging to this work, restoring the other files with git.
+- **Disk filled up by my own install (major).** Running the generator made pnpm install the frontend, with a `.pnpm-store` inside the repo; the 1.2M inodes ran out and tests failed with "No space left on device" / "disk is full". Did: removed `.pnpm-store`, `frontend/node_modules`, `frontend/.nuxt`, `.mypy_cache` and generator output, all created during this session.
+- **Order-dependent tests (minor).** Five tests in `test_recipe_crud.py` fail with `-n 3` or `-k` but pass when the file runs whole.
+- **NLP parser tests (minor).** 20 tests fail because the NLTK resource `averaged_perceptron_tagger_eng` is missing. Unrelated to this change; left as is.
+- **Random household default in tests (minor).** New recipes in test households sometimes have comments switched off, so the new tests set the recipe setting explicitly. Guessed cause: random "advanced" registration.

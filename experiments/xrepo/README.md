@@ -83,6 +83,8 @@ all chains are in `probes/r3/`:
 
     XWORK=<scratch dir> python3 run.py r1 all [CASE...]      # or one stage: prep author briefs impl check eval
 
+**Round six** takes a markdown record of 1956 entries in the manner of lat.md and removes one thing after the other: program, comments in the code, links, checks. It also looks at AI reviewers, drift, finding rules, and what CI can check: design in [ROUND6.md](ROUND6.md), results in [REPORT6.md](REPORT6.md), cases `cases/mealie-md`, record in all forms `record6.py`, runner `run6.py`, reviews and drift `review6.py`, finding rules `find6.py`, the check for CI `speccheck.py`, planted faults `probes/r6/faults.py`, tables `summary6.py`, records `runs/r6/`, `runs/rv6/`, `runs/fd6/`.
+
 `XWORK` needs `src/` (clones at the pinned commits) and `c/`, a mounted filesystem image of its own (a mount table names the
 source folder, which would give the setup away) with `opt/ursus/` (`bin/ursus` = compiled `bin/wrapper.rs`, `lib/ursus` = the real binary, `skills/`, `docs/`) and
 `opt/pnpm/` (pnpm 11.28.12). PostgreSQL must run on 5432 for `api-medium`; mealie needs `libldap2-dev libsasl2-dev`. A stage that already

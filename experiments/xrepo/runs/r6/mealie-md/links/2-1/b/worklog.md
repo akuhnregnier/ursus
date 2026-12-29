@@ -1,0 +1,1 @@
+- (minor) Ran pytest to read the result: the output ended in application log lines with no pass/fail summary. Wanted the counts. Reran with --junitxml and read the totals there.

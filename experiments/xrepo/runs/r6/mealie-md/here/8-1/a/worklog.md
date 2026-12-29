@@ -1,0 +1,8 @@
+# Work log
+
+- **Code generation without `mise`** (minor): `dev/code-generation/main.py` failed with "PRODUCTION Field required". `mise.toml` sets this variable. I set `PRODUCTION=false`.
+- **TypeScript generator missing** (major): `json2ts` was not installed. The generator logged "Module Error" for each module and then failed in ESLint because `frontend/.nuxt` did not exist. I installed `json-schema-to-typescript@16.0.0` (the `mise.toml` pin) in a temporary folder in the repository, ran `nuxt prepare`, then removed the folder.
+- **Generated files drift** (minor): the generator also changed `meal-plan.ts` (`PlanEntryCopy*` types that were not committed before). I did not include this unrelated change. The first failed run also reordered many `schema/*/__init__.py` files; I restored them and kept only the new export.
+- **Request against a product rule** (major, guess): the request says "without asking back". `general.md` says a removal that the product picks needs `confirm`. I followed the request and wrote the exception into the rule. The request does not mention the 14-day rule, so I kept that rule although the request says "all lists".
+- **List creation time erased on change** (major): a list change without `createdAt` set the stored time to null. The 14-day rule needs this time. The repository now keeps it. Lists that already have no time are never tidied.
+- **NLP parser tests fail on this workstation** (minor): 20 tests in `test_nlp_parser.py` fail because the NLTK resource `averaged_perceptron_tagger_eng` is not installed. They fail in the same number without my change.

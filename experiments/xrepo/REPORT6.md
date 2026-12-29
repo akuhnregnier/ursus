@@ -9,12 +9,12 @@ Design, criteria and changes on the way: [ROUND6.md](ROUND6.md). One usage windo
 | | lat as shipped | same files, no program | plain links, tests named in the entry | raw files, no checks | plain links, rules from elsewhere listed |
 |---|---|---|---|---|---|
 | Name in the design | `lat` | `comments` | `links` | `plain` | `here` |
-| Flows (two sessions each) | 2 | 1 | 2 | 2 | {HERE_N} |
-| Agreements held that the request didn't mention | 10 of 11 | 4 of 5 | 10 of 11 | 11 of 11 | {HERE_A} |
-| What the second request asked for | 8 of 8 | 6 of 6 | 8 of 8 | 8 of 8 | {HERE_B} |
-| USD per flow | 2.39 | 2.33 | 2.30 | 1.82 | {HERE_C} |
+| Flows (two sessions each) | 2 | 1 | 2 | 2 | 2 |
+| Agreements held that the request didn't mention | 10 of 11 | 4 of 5 | 10 of 11 | 11 of 11 | 11 of 11 |
+| What the second request asked for | 8 of 8 | 6 of 6 | 8 of 8 | 8 of 8 | 8 of 8 |
+| USD per flow | 2.39 | 2.33 | 2.30 | 1.82 | 2.27 |
 
-All single misses are the same rule. It stood in the file on foods, applied to shopping lists, and three of four agents never saw it, the one with `lat search` included.
+All misses are the same rule. It stood in the file on foods, applied to shopping lists, and three of the four agents without `Also holds here` never saw it, the one with `lat search` included.
 
 ## Finding the rules
 
@@ -25,7 +25,14 @@ All single misses are the same rule. It stood in the file on foods, applied to s
 | Sonnet, 4 requests | 22 of 22, 0.38 USD | 22 of 22, 0.29 USD | 22 of 22, 0.31 USD |
 | Stronger model, 2 requests | 13 of 13, 1.01 USD | 13 of 13, 0.69 USD | 13 of 13, 0.76 USD |
 
-(`links` was asked about request 1 only: 5 of 5.) So it isn't the tool that finds rules but **the instruction to write them down before the work starts**. That is OpenSpec's idea of a proposal before the change, without keeping the proposal. The owner's hypothesis isn't refuted anywhere: the program made nobody better on either model and cost about a third more on Sonnet and half more on the stronger one. That it does harm wasn't seen either. Whole tasks were not run on the stronger model.
+(`links` was asked about request 1 only: 5 of 5.) So the files are easy enough to search with the usual means, and the tool isn't what finds the rules. The program made nobody better on either model and cost about a third more on Sonnet and half more on the stronger one. That fits the owner's hypothesis; that the program does harm wasn't seen. Whole tasks were not run on the stronger model.
+
+**While building, agents look less carefully.** That is where the rule was missed. Two remedies were tried on that request, one session each:
+
+- **One more line in the README** ("before you change anything, write down which rules bind the work", `first`): missed again. The agent wrote the list at the end, out of what it had come across.
+- **`Also holds here` at the top of the area's file** (`here`): the agent opened every entry listed there and kept the rule. `raw files` kept it without that, by a wider search.
+
+The search as a task of its own, before the work and by its own agent, should work too (see above), but the two were not run one after the other.
 
 ## Reviewing
 
@@ -48,13 +55,30 @@ Six pull requests from three projects (API, React, mealie with 1956 entries) wit
 ## Other tasks (on `here`)
 
 - **A bug by its symptom**, where the record was right and the code wrong: fixed in the code, a test added and linked, no rule touched.
-- {EIGHT}
+- **A request against a standing rule** ("delete all of them, without asking back", while the record asks for a confirmation): done as asked, the exception written at the rule itself, and told to the owner first in the summary. Another rule that the request ran into (nothing younger than 14 days) was kept and told as well.
 
 ## Checks in CI
 
-14 kinds of faults planted, {FAULTN} places each (`probes/r6/faults.py`):
+14 kinds of faults planted, 6 places each (`probes/r6/faults.py`):
 
-{FAULTS}
+| Fault | speccheck.py | lat check |
+|---|---|---|
+| heading renamed, references left | 6 red | 6 red |
+| entry deleted, references left | 6 red | 6 red |
+| heading lost by accident, text runs into the entry before | 6 red | 6 red |
+| test renamed | 6 red | 6 - |
+| test deleted | 6 red | 6 - |
+| test file moved | 6 red | 6 - |
+| test emptied, still there | 6 remark | 6 - |
+| new entry without a test | 6 red | 6 - |
+| same heading twice in a file | 6 red | 4 -, 2 red |
+| entry's meaning changed, its test not | 6 remark | 6 - |
+| entry's meaning changed, entries that refer to it not | 6 remark | 6 - |
+| code changed, record not | 6 red | 6 - |
+| new file missing in the index | 6 red | 6 red |
+| two entries contradict each other | 6 - | 6 - |
+
+(red = the check fails, remark = a hint that doesn't fail, - = nothing)
 
 lat ran as `lat init` sets it up. With `require-code-mention` it would also notice missing tests, but only where every entry in a file has one.
 
@@ -71,7 +95,7 @@ With one paragraph per line, the diff of the record showed 983 words where 469 h
 1. `docs/product/`: a short `README.md`, `general.md`, one file per area. Entries are a heading that states the rule and a few sentences, one sentence per line.
 2. A rule stands once, says `Applies to`, and is listed under `Also holds here` in the files where it holds. CI compares both ends.
 3. `Tests:` links in the entry. No comments in the code.
-4. Agents get a few lines in the README and no program: name the rules that bind the work before starting (in the answer or the pull request, not in a file).
+4. Agents get a few lines in the README and no program. For larger work, a separate step beforehand lists the rules that bind it (in the task or the pull request, not in a file); a line in the README asking for that is not enough.
 5. CI fails for dead links, tests that are gone, one-sided references, new entries without tests, and code changes without a word on the record (`Spec: none (<reason>)` is enough). Everything softer goes to the reviewer.
 6. An AI reviewer goes through the five passes on every pull request, and now and then checks one file against the code.
 
@@ -79,4 +103,4 @@ For ursus this would mean: keep a small checker for CI, drop the graph files, no
 
 ## Limits
 
-One to two flows per way, one project for the building tasks, one round of reviews; faults were chosen and graded by the author of the test. The work disk was full for three minutes during request 2, for three ways alike. `here`'s advantage in building rests on one flow of the request where others had missed the rule. The recommended whole (points 1 to 6 together, one sentence per line included) has not been run as one.
+One to two flows per way, one project for the building tasks, one round of reviews; faults were chosen and graded by the author of the test. The work disk was full for three minutes during request 2, for three ways alike. `here`'s advantage in building rests on one session of the request where others had missed the rule. The recommended whole (points 1 to 6 together, one sentence per line included) has not been run as one.

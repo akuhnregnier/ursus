@@ -1,0 +1,7 @@
+# Work log
+
+- **Type generation needs a tool that is not installed** (major). Ran `dev/code-generation/main.py`; `json2ts` is missing (mise tool) and the run stops before the route helpers. Installed json-schema-to-typescript 16.0.0 into a temporary folder in the repo, removed it afterwards. Route helpers also need `PRODUCTION=false`, which mise normally sets.
+- **Generator's `pnpm lint` filled the disk** (major). The type generator calls `pnpm lint --fix`; pnpm 11 installed frontend packages on its own (`.pnpm-store` 758 MB, `frontend/node_modules`), and later commands failed with "No space left on device". Removed both after checking their creation time. The lint itself failed (no `.nuxt`), so the generated TypeScript is not ESLint-formatted.
+- **Generators change unrelated files** (minor). Schema export reordered `__all__` in 8 `__init__.py` files; type generation also changed `analytics.ts` and `meal-plan.ts` (the latter looks like earlier schema changes that were never regenerated). Reverted those; added the two new names to `mealie/schema/recipe/__init__.py` by hand.
+- **`test_recipe_crud.py` fails under `-n 3`** (minor). 3 tests failed on the untouched code, 3 to 5 with my change; all 94 pass serially both with and without it.
+- **Not run** (minor). semgrep is not installed; after freeing disk space I fetched 1.189.0 with uvx and it reported 0 findings. no PostgreSQL, so the migration was only run on SQLite; no frontend type check (dependencies not installed).

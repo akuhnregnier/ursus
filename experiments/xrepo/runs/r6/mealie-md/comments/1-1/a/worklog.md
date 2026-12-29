@@ -1,0 +1,8 @@
+# Work log
+
+- [minor] Ran the code generators with `uv run --frozen python dev/code-generation/main.py`: it failed part-way with "PRODUCTION Field required", leaving schema exports half written. `mise` normally sets PRODUCTION=false. Wanted: a hint in CLAUDE.md or a default. Did: re-ran with PRODUCTION=false.
+- [minor] Schema export generator reordered `__all__` in 8 unrelated `__init__.py` files (order depends on the file system's directory listing). Wanted: sorted, stable output. Did: reverted them and kept only the three new names in household/__init__.py, in the existing order.
+- [minor] TypeScript type generation needs `json2ts`, which is not installed (and the task says frontend deps are absent). Did: temporary npm install in a throwaway folder inside the repo, removed afterwards.
+- [minor] Type generation: the eslint --fix step fails (`frontend/.nuxt/eslint.config.mjs` missing), the npm json2ts version differs in one detail (`MealieOutModel`), and `meal-plan.ts` was already stale against the Python schemas. Did: kept only the household.ts changes of this feature (matching existing formatting), reverted the rest. The stale meal-plan.ts is left for the owner.
+- [minor] `mise run py:check` parts: `ruff check .` reports 137 line-length errors in tests both with and without this change (ran on a stash to compare); changed files are clean. `semgrep` is not installed, so the `py:semgrep` rules were not run. PostgreSQL is not available, so the migration and the finish locking ran on SQLite only.
+- [minor] Guess: "whoever made the list" (lat.md) is taken to mean its current owner; no separate creator is stored.

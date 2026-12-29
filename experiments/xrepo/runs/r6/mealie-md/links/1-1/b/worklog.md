@@ -1,0 +1,1 @@
+- (minor) Ran pytest with `-q`; the project's `addopts` already has `-q`, and no pass/fail summary line showed up among the migration logs, only exit code 0. Wanted the test count. Re-ran with `--junitxml` to read it (704 tests, 0 failures).
