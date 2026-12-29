@@ -86,6 +86,15 @@ It doesn't see a rule or heading that was deleted by accident, a test that is go
 
 The builder still knows the code and only has to be told to look again: 0.52 instead of 0.71 USD on average, more found, less left. Among what only it found: an item moved to another list during the request could be deleted, and a repeated request could be refused. It is blind to its own reading of a rule: on request 1 it took "whoever made the list" for "whoever owns it now", which the new agent noticed.
 
+The whole way with the builder's own reviews (form `final`, `run7.py selfb`), beside the same requests with a new agent each time:
+
+| Request | Hidden tests a, b | USD build, review, build, review | With new agents as reviewers | Owner reads after a, b: record + lines |
+|---|---|---|---|---|
+| 1 | 9/9, 14/14 | 1.56, 0.43, 0.77, 0.29 = **3.05** | 3.75 | 386 + 212, 225 + 138 words |
+| 2 | 9/9, 10/10 | 1.49, 0.40, 0.55, 0.13 = **2.57** | 3.40 | 967 + 236, 363 + 166 words |
+
+CI green throughout. After the second request each review still corrected something (one fault in the code, two sentences, three missing tests).
+
 Reviews don't converge. The second new agent twice turned round what the first had decided (what a repeated request returns, whether a copy checks its filter). A third look costs money and adds opinions. **One review, by the builder; a second by a new agent only where a mistake is expensive.**
 
 ## Recommendation

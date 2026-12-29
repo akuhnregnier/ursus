@@ -68,6 +68,15 @@ class Flow(run6.Flow):
         req = (t.dir / f"{t.k}a.md").read_text(); t.agent("ar", t.ask("self", h["start"], req), 4, resume="a"); (t.run / "heads.json").write_text(json.dumps({"start": h["start"], "a": h["a"], "ar": t.commit(t.run / "ar")}))
         t.git(f"diff {h['a']} HEAD -- . ':!*lock*' > {t.run}/ar/change.patch"); t.git(f"diff {h['start']} HEAD -- docs/product > {t.run}/ar/owner.patch"); t.score("a", "ar"); t.slim("w")
 
+    def selfb(s):
+        """The second request after `self`, again with the builder's own review"""
+        t = Flow("r7self", s.flow); f = t.run / "heads.json"; h = json.loads(f.read_text()); req = (t.dir / f"{t.k}b.md").read_text()
+        if "br" in h: return
+        t.git(f"reset -q --hard {h.get('b', h['ar'])}"); t.setup("w")
+        if "b" not in h: t.agent("b", t.fill("r6/work.md", WHERE=WH, REQUEST=req), 4); h["b"] = t.commit(t.run / "b"); f.write_text(json.dumps(h))
+        t.score("b", "b"); t.agent("br", t.ask("self", h["ar"], req), 4, resume="b"); h["br"] = t.commit(t.run / "br"); f.write_text(json.dumps(h)); red, log = t.ci(h["ar"]); (t.run / "br/ci.txt").write_text(log)
+        t.git(f"diff {h['ar']} {h['b']} -- . ':!*lock*' > {t.run}/b/change.patch"); t.git(f"diff {h['b']} HEAD -- . ':!*lock*' > {t.run}/br/change.patch"); t.git(f"diff {h['ar']} HEAD -- docs/product > {t.run}/br/owner.patch"); t.score("b", "br"); t.slim("w")
+
     def again(s, src="r7"):
         """A second last reader after the first one (r7) or after the builder's own review (r7self): what was left?"""
         q = Flow(src, s.flow); t = Flow(src + "-again", s.flow); h = json.loads((q.run / "heads.json").read_text())

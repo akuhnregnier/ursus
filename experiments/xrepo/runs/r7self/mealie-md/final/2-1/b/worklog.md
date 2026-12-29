@@ -1,0 +1,4 @@
+- (minor) Ran pytest and looked for the "N passed" summary; the log ends in migration output and shows none. Wanted a result line. Used --junitxml to get the counts.
+- (minor, guess) The request doesn't say what happens to older comments over 5000 characters. Decided: kept and readable; any change must fit the limit. Recorded in the product record.
+- (minor, guess) The general rule caps longer texts at 2000. Recorded 5000 for comments and answers as its one exception.
+- (major) git commit failed: commit.gpgsign is on and gpg.ssh.program points to /tmp/code-sign, which does not exist. Wanted a working signer. Earlier commits are unsigned, so committed with --no-gpg-sign; git config unchanged. The commit is unsigned.

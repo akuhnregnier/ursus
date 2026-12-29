@@ -60,3 +60,7 @@ Also added: `readme/*` reviews (planted faults, passes only in the README).
 - Is a second agent worth it, or can the builder review itself? `run7.py self`: the builder's session goes on with the same review instead of a new agent, from the same commit (`final` 1 and 2, `lean` 3 and 6). `run7.py again`, `again_self`: another new agent reviews both results and corrects what was left (`final` 1 and 2, `lean` 3).
 - Not run for lack of budget: `rich` on request 3, the repeat of `final` on request 1.
 - `s6b_ok_servings` counts for nobody: the test resizes a recipe of one serving without ingredients, nothing changes, and by the standing rule "an action that finds nothing to do says so" 409 is a right answer. Both ways did that. The test expects 200 and stays as it is.
+
+## Amendment 3 (21:04, after the report was written)
+
+The combination that the report recommends hadn't run as a whole: `run7.py selfb` adds the second request with the builder's own review to `final` 1 and 2.
