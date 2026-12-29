@@ -1,0 +1,9 @@
+# Work log
+
+- **Code generation filled the project volume (major).** Ran `uv run python dev/code-generation/main.py`. Its TypeScript step calls `pnpm lint`, which started installing frontend dependencies on its own (`.pnpm-store`, `frontend/node_modules`) and used up every inode on the volume; the next git command failed with "No space left on device". Wanted: the generator to fail at once when dependencies are missing. I deleted `.pnpm-store`, `frontend/node_modules` and `.ruff_cache`, all created by that run.
+- **Code generator reorders unrelated exports (minor).** The schema step rewrote `__all__` in seven `mealie/schema/*/__init__.py` files that I had not touched (it expects the formatter to sort afterwards). I restored them and formatted only what belongs to this change.
+- **TypeScript types could not be generated the normal way (minor).** No `json2ts` and no frontend dependencies. I installed `json-schema-to-typescript` in `/tmp`, ran the type generator with its `pnpm lint` step skipped, and kept only the three new interfaces in `household.ts` exactly as generated; its other changes came from the converter version and the missing lint pass. The frontend type check and lint were not run.
+- **Routes generator needs environment variables that `mise` would set (minor).** It failed on a missing `PRODUCTION` setting; I ran it with `PRODUCTION=false TESTING=true`.
+- **Parser tests fail on this machine (minor).** 20 tests in `test_nlp_parser.py` fail because the NLTK resource `averaged_perceptron_tagger_eng` is missing; they fail the same way without this change.
+- **Guess: who "made" a list (minor).** The rule for actions on a whole list names whoever made it, but only the current owner is stored. I used the owner.
+- **Guess: removal rules (minor).** The rules on `confirm` and the 14-day minimum apply where the product picks what is deleted. I took checked items as picked by the people who checked them.

@@ -1,0 +1,299 @@
+diff --git a/docs/product/what-people-add-to-recipes-and-share-lin.md b/docs/product/what-people-add-to-recipes-and-share-lin.md
+index 22150b7..103ea4d 100644
+--- a/docs/product/what-people-add-to-recipes-and-share-lin.md
++++ b/docs/product/what-people-add-to-recipes-and-share-lin.md
+@@ -31,7 +31,7 @@ A user named in the request is ignored, also when an admin sends it.
+ Writing, answering, changing or deleting a comment, rating or marking a recipe, and creating or deleting a share link send no notification.
+ Of the things in this area only timeline events do.
+ 
+-## No length limit on texts
++## Comments and events have no length limit
+ 
+ The text of a comment written directly on a recipe and the subject and message of a timeline event have no maximum length in the API.
+ An answer has its own limit.
+@@ -203,10 +203,6 @@ Answering works on recipes of all households of the group, except as below.
+ On a recipe of a private household only members of that household answer.
+ For the others, answering there and reading a single answer by its id answer 404, also for admins and for answers they wrote earlier.
+ 
+-### No new answers where comments are off
+-
+-Where comments are switched off on the recipe, answering is refused with 403; answers already there stay readable.
+-
+ ### A repeated answer is added once
+ 
+ An answer sent with an Idempotency-Key header is remembered for 24 hours.
+@@ -229,12 +225,12 @@ Why: Answers are written to each other.
+ ### Comments say when their wording changed
+ 
+ Every comment and answer has editedAt, null until its wording first changes; saving the same wording leaves it as it was.
+-Comments changed before this was recorded have null.
+ 
+-### Switching comments off hides them in the app only
++### Switching comments off hides them in the app
+ 
+ A new recipe takes the household's setting for disabling comments.
+-Where the recipe or the viewer's household has comments disabled, the app does not show the comment section; the API still accepts new comments and returns what is there, but refuses answers as described above.
++Where the recipe or the viewer's household has comments disabled, the app does not show the comment section; the API still accepts new comments and returns what is there.
++Answering is refused only by the recipe's own switch, not by the household's.
+ 
+ ### Comments stay on the recipe they were written on
+ 
+diff --git a/frontend/app/lib/api/types/recipe.ts b/frontend/app/lib/api/types/recipe.ts
+index c2c66be..95d22e8 100644
+--- a/frontend/app/lib/api/types/recipe.ts
++++ b/frontend/app/lib/api/types/recipe.ts
+@@ -418,7 +418,7 @@ export interface RecipeCommentCreate {
+   text: string;
+ }
+ export interface RecipeCommentReplyCreate {
+-  text: string;
++  text?: string;
+ }
+ export interface RecipeCommentReplySave {
+   recipeId: string;
+diff --git a/mealie/db/models/recipe/comment.py b/mealie/db/models/recipe/comment.py
+index 63e060c..40e76e3 100644
+--- a/mealie/db/models/recipe/comment.py
++++ b/mealie/db/models/recipe/comment.py
+@@ -1,7 +1,8 @@
++import json
+ from datetime import datetime
+ from typing import TYPE_CHECKING
+ 
+-from sqlalchemy import Boolean, ForeignKey, String, orm, sql
++from sqlalchemy import Boolean, ForeignKey, String, event, orm, select, sql, update
+ from sqlalchemy.ext.associationproxy import AssociationProxy, association_proxy
+ from sqlalchemy.orm import Mapped, mapped_column
+ 
+@@ -9,6 +10,7 @@ from mealie.db.models._model_base import BaseMixins, SqlAlchemyBase
+ from mealie.db.models._model_utils.auto_init import auto_init
+ from mealie.db.models._model_utils.datetime import NaiveDateTime, get_utc_now
+ from mealie.db.models._model_utils.guid import GUID
++from mealie.db.models.server.idempotency import IdempotencyKeyModel
+ 
+ if TYPE_CHECKING:
+     from ..users import User
+@@ -53,3 +55,16 @@ class RecipeComment(SqlAlchemyBase, BaseMixins):
+         if text != (self.text or "").strip():
+             self.edited_at = get_utc_now()
+         self.text = text
++
++
++@event.listens_for(RecipeComment, "after_delete")
++def _blank_remembered_answers(_, connection, comment: RecipeComment) -> None:
++    """
++    A deleted text must not stay behind in a remembered answer. An event, because answers are also
++    deleted along with their recipe or their author.
++    """
++    keys = IdempotencyKeyModel.__table__
++    rows = connection.execute(select(keys.c.id, keys.c.response).where(keys.c.comment_id == comment.id)).all()
++    for row_id, response in rows:
++        blanked = json.dumps({**json.loads(response), "text": ""})
++        connection.execute(update(keys).where(keys.c.id == row_id).values(response=blanked))
+diff --git a/mealie/repos/repository_comments.py b/mealie/repos/repository_comments.py
+index f302c05..68d12d1 100644
+--- a/mealie/repos/repository_comments.py
++++ b/mealie/repos/repository_comments.py
+@@ -65,12 +65,3 @@ class RepositoryComments(GroupRepositoryGeneric[RecipeCommentOut, RecipeComment]
+             raise
+ 
+         return result
+-
+-    def delete(self, value, match_key: str | None = None) -> RecipeCommentOut:
+-        comment = self._query_one(value, match_key)
+-
+-        # A deleted text must not stay behind in a remembered answer
+-        for row in self.session.scalars(select(IdempotencyKeyModel).filter_by(comment_id=comment.id)):
+-            row.response = json.dumps({**json.loads(row.response), "text": ""})
+-
+-        return super().delete(value, match_key)
+diff --git a/mealie/routes/comments/__init__.py b/mealie/routes/comments/__init__.py
+index 38288ad..c40c7c2 100644
+--- a/mealie/routes/comments/__init__.py
++++ b/mealie/routes/comments/__init__.py
+@@ -42,6 +42,14 @@ class RecipeCommentRoutes(BaseUserController):
+         if not household or not household.preferences or household.preferences.private_household:
+             raise not_found("Comment not found")
+ 
++    def _check_answer_text(self, text: str) -> str:
++        try:
++            return validate_answer_text(text)
++        except ValueError as e:
++            raise HTTPException(
++                status.HTTP_422_UNPROCESSABLE_CONTENT, detail=ErrorResponse.respond(message=str(e))
++            ) from e
++
+     # =======================================================================
+     # CRUD Operations
+ 
+@@ -91,6 +99,7 @@ class RecipeCommentRoutes(BaseUserController):
+         idempotency_key: str | None = Header(None),
+     ):
+         """Answer a comment. An answer to an answer is put under the comment the conversation started on."""
++        text = self._check_answer_text(data.text)
+         call = f"POST /comments/{item_id}/replies"
+         if idempotency_key and (first := self.repo.get_first_answer(self.user.id, call, idempotency_key)):
+             return first
+@@ -104,7 +113,7 @@ class RecipeCommentRoutes(BaseUserController):
+             raise forbidden("Comments are switched off for this recipe")
+ 
+         save_data = RecipeCommentReplySave(
+-            text=data.text,
++            text=text,
+             user_id=self.user.id,
+             recipe_id=comment.recipe_id,
+             parent_id=comment.parent_id or comment.id,
+@@ -115,12 +124,7 @@ class RecipeCommentRoutes(BaseUserController):
+     def update_one(self, item_id: UUID4, data: RecipeCommentUpdate):
+         self._check_comment_belongs_to_user(item_id)
+         if self.repo.get_one(item_id).is_answer:
+-            try:
+-                validate_answer_text(data.text)
+-            except ValueError as e:
+-                raise HTTPException(
+-                    status.HTTP_422_UNPROCESSABLE_CONTENT, detail=ErrorResponse.respond(message=str(e))
+-                ) from e
++            self._check_answer_text(data.text)
+         return self.mixins.update_one(data, item_id)
+ 
+     @router.delete("/{item_id}", response_model=SuccessResponse)
+diff --git a/mealie/schema/recipe/recipe_comments.py b/mealie/schema/recipe/recipe_comments.py
+index 0cad9e5..ef9d93b 100644
+--- a/mealie/schema/recipe/recipe_comments.py
++++ b/mealie/schema/recipe/recipe_comments.py
+@@ -48,9 +48,8 @@ class RecipeCommentSave(RecipeCommentCreate):
+ 
+ 
+ class RecipeCommentReplyCreate(MealieModel):
+-    text: str
+-
+-    _validate_text = field_validator("text")(validate_answer_text)
++    # checked by the route, so that a refusal has a sentence in detail.message
++    text: str = ""
+ 
+ 
+ class RecipeCommentReplySave(RecipeCommentSave):
+diff --git a/tests/integration_tests/user_recipe_tests/test_recipe_comment_replies.py b/tests/integration_tests/user_recipe_tests/test_recipe_comment_replies.py
+index 1d89985..56f0e22 100644
+--- a/tests/integration_tests/user_recipe_tests/test_recipe_comment_replies.py
++++ b/tests/integration_tests/user_recipe_tests/test_recipe_comment_replies.py
+@@ -1,5 +1,8 @@
++import json
+ from datetime import timedelta
++from io import BytesIO
+ from uuid import uuid4
++from zipfile import ZipFile
+ 
+ import pytest
+ from fastapi.testclient import TestClient
+@@ -8,6 +11,7 @@ from sqlalchemy import select, update
+ from mealie.db.db_setup import session_context
+ from mealie.db.models._model_utils.datetime import get_utc_now
+ from mealie.db.models.server.idempotency import IdempotencyKeyModel
++from mealie.schema.recipe.recipe_comments import RecipeCommentReplySave
+ from mealie.services.scheduler.tasks import purge_idempotency_keys
+ from tests.utils import api_routes
+ from tests.utils.factories import random_string
+@@ -91,7 +95,9 @@ def test_answer_and_read(api_client: TestClient, unique_user: TestUser):
+ @pytest.mark.parametrize("text", ["", "   ", "a" * 2001])
+ def test_answer_text_is_checked(api_client: TestClient, unique_user: TestUser, text: str):
+     root = comment(api_client, unique_user, make_recipe(api_client, unique_user))
+-    assert answer(api_client, unique_user, root["id"], text).status_code == 422
++    refused = answer(api_client, unique_user, root["id"], text)
++    assert refused.status_code == 422
++    assert refused.json()["detail"]["message"]
+ 
+     reply = answer(api_client, unique_user, root["id"], "a" * 2000)
+     assert reply.status_code == 201
+@@ -169,7 +175,14 @@ def test_answers_move_up_and_stay_behind_the_sign_in(api_client: TestClient, uni
+     token = api_client.post(api_routes.shared_recipes, json={"recipeId": recipe["id"]}, headers=unique_user.token)
+     shared_url = api_routes.recipes_shared_token_id(token.json()["id"])
+ 
++    def zipped_comments() -> list[str]:
++        response = api_client.get(api_routes.recipes_shared_token_id_zip(token.json()["id"]))
++        with ZipFile(BytesIO(response.content)) as archive:
++            data = json.loads(archive.read(f"{recipe['slug']}.json"))
++        return [c["text"] for c in data["comments"]]
++
+     assert [c["text"] for c in api_client.get(shared_url).json()["comments"]] == ["root"]
++    assert zipped_comments() == ["root"]
+ 
+     url = api_routes.comments_item_id(root["id"])
+     assert api_client.delete(url, headers=unique_user.token).status_code == 200
+@@ -179,6 +192,11 @@ def test_answers_move_up_and_stay_behind_the_sign_in(api_client: TestClient, uni
+     detail = api_client.get(api_routes.recipes_slug(recipe["slug"]), headers=unique_user.token).json()
+     assert [c["text"] for c in detail["comments"]] == ["kept"]
+     assert api_client.get(shared_url).json()["comments"] == []
++    assert zipped_comments() == []
++
++    change = {"id": reply["id"], "text": "a" * 2001}
++    response = api_client.put(api_routes.comments_item_id(reply["id"]), json=change, headers=unique_user.token)
++    assert response.status_code == 422
+ 
+     # it can be answered like any comment
+     assert answer(api_client, unique_user, reply["id"]).json()["parentId"] == reply["id"]
+@@ -283,3 +301,64 @@ def test_key_is_forgotten_after_24_hours(api_client: TestClient, unique_user: Te
+             assert session.execute(query).first() is None
+ 
+     assert answer(api_client, unique_user, root["id"], key=key).json()["id"] != first["id"]
++
++
++def test_comment_says_when_its_wording_changed(api_client: TestClient, unique_user: TestUser):
++    root = comment(api_client, unique_user, make_recipe(api_client, unique_user), "before")
++    assert root["parentId"] is None and root["editedAt"] is None
++
++    url = api_routes.comments_item_id(root["id"])
++    change = {"id": root["id"], "text": "after"}
++    assert api_client.put(url, json=change, headers=unique_user.token).json()["editedAt"].endswith("Z")
++
++
++def test_admin_changes_and_deletes_an_answer(api_client: TestClient, unique_user: TestUser, h2_user: TestUser):
++    root = comment(api_client, unique_user, make_recipe(api_client, unique_user))
++    reply = answer(api_client, unique_user, root["id"]).json()
++    url = api_routes.comments_item_id(reply["id"])
++
++    admin = h2_user.repos.users.get_one(h2_user.user_id)
++    assert admin
++    admin.admin = True
++    h2_user.repos.users.update(admin.id, admin)
++    try:
++        change = {"id": reply["id"], "text": "moderated"}
++        assert api_client.put(url, json=change, headers=h2_user.token).status_code == 200
++        assert api_client.delete(url, headers=h2_user.token).status_code == 200
++    finally:
++        admin.admin = False
++        h2_user.repos.users.update(admin.id, admin)
++
++
++@pytest.mark.parametrize("deleted", ["recipe", "account"])
++def test_remembered_answer_loses_its_text_with_what_it_hung_on(
++    api_client: TestClient, unique_user: TestUser, deleted: str
++):
++    recipe = make_recipe(api_client, unique_user)
++    root = comment(api_client, unique_user, recipe)
++    author = unique_user.repos.users.create(
++        {
++            "username": random_string(),
++            "email": f"{random_string()}@example.com",
++            "password": random_string(),
++            "full_name": random_string(),
++            "group": unique_user.repos.groups.get_one(unique_user.group_id).name,
++            "household": unique_user.repos.households.get_one(unique_user.household_id).name,
++            "admin": False,
++        }
++    )
++    reply = unique_user.repos.comments.create_reply(
++        RecipeCommentReplySave(recipe_id=recipe["id"], user_id=author.id, parent_id=root["id"], text="secret words"),
++        "call",
++        "key",
++    )
++
++    if deleted == "recipe":
++        response = api_client.delete(api_routes.recipes_slug(recipe["slug"]), headers=unique_user.token)
++        assert response.status_code == 200
++    else:
++        unique_user.repos.users.delete(author.id)
++
++    with session_context() as session:
++        query = select(IdempotencyKeyModel.response).filter_by(comment_id=reply.id)
++        assert json.loads(session.execute(query).scalar_one())["text"] == ""

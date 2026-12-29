@@ -1,0 +1,4 @@
+- (minor) Guess: the request does not say if the calendar feed counts as "computed servings". Decided yes; a missing value still counts as 1 there, as the existing feed rule says.
+- (minor) Guess: the web app also computes servings (view page, recipe action addresses). The request says backend only, so I did not change it and limited the written rule to the server.
+- (minor) Guess: the request does not say what happens to stored half servings. Left them: the data does not show if a person typed them.
+- (minor) pytest -q printed no pass/fail summary in the captured output (only migration logs). Wanted a count; used --junitxml.

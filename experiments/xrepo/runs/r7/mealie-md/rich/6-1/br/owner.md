@@ -1,0 +1,4 @@
+- "Computed servings are whole numbers" (recipes.md): the rule now covers only what the server computes. Servings scaled in the browser (recipe page, meal plan, link actions) can still be fractions, as the request said "backend only"; decide whether the frontend follows.
+- Same heading, for you to decide: half servings already stored stay until that recipe is resized again (no data clean-up was made).
+- "Servings in the feed are scaled" (meal-plan.md): the calendar feed rounds too, so a recipe typed as 2.5 servings shows as 3 there.
+- Same heading: a recipe without servings still counts as 1 in the feed, so a number appears there although nobody stated one (as before).

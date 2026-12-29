@@ -1,0 +1,4 @@
+1. "After submitting": the app has no 5000 limit of its own, so a longer new comment (unlimited until now) is refused, the box empties without an error and the text is lost. Decide whether an app change should follow this backend-only one.
+2. "Where comments are switched off, nobody writes": timeline events, such as the 'Made this' comment, are still accepted there. Decide whether that is meant; refusing them would also need an app change ("Made this stays where comments are off").
+3. "The household's comment switch only hides them in the app": new comments are refused only for the recipe's own setting, so a household that switched comments off still gets them through the API. Decide whether that is enough.
+4. "Comment: a text a user wrote on a recipe": longer comments from before stay and can be read and deleted, but any change must bring them within 5000. Decide whether that is right.

@@ -1,0 +1,6 @@
+- (minor) Alembic autogenerate failed on a settings validation error without extra env; used PRODUCTION=false TESTING=true.
+- (major) `dev/code-generation/main.py types`: the `pnpm lint --fix` step began installing frontend dependencies, then failed; the next generator hit "No space left on device". The disk had run out of inodes. Removed the `frontend/node_modules` and `.pnpm-store` that this run had created. Wanted: codegen that stops early when frontend deps are missing.
+- (minor) The schema export generator reorders `__all__` in many unrelated `__init__.py` files; reverted all but the cookbook one.
+- (minor) TS type generation needs json2ts (pinned in mise.toml) and ESLint, neither installed. Installed json2ts 16.0.0 temporarily inside the repo, stubbed the lint step, kept only the cookbook.ts change (others were formatting noise), removed the folder.
+- (minor) The existing route permission test expected the generic 403 sentence for every route, against the product rule that new refusals name the permission; added a per-route message key to the test.
+- (minor) Guesses: a copy from a private household answers 404 (product rule; households default to private, so this limits the request's use case); Idempotency-Key had no existing implementation, so a table and service were added for this call.

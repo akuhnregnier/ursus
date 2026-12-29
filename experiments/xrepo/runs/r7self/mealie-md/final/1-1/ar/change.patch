@@ -1,0 +1,233 @@
+diff --git a/mealie/lang/messages/en-US.json b/mealie/lang/messages/en-US.json
+index 53e0d32..75fb4df 100644
+--- a/mealie/lang/messages/en-US.json
++++ b/mealie/lang/messages/en-US.json
+@@ -96,7 +96,8 @@
+         "email-conflict-error": "This email is already in use",
+         "shopping-trip-nothing-checked": "Nothing is checked off on this list, so there is no trip to finish",
+         "shopping-trip-permission-denied": "Only the list's owner or a member with the canManageHousehold permission can finish a shopping trip on it",
+-        "shopping-trip-list-changed": "The list changed while the trip was being finished. Please try again"
++        "shopping-trip-list-changed": "The list changed while the trip was being finished. Please try again",
++        "shopping-trip-item-changed": "\"{item}\" changed while the trip was being finished. Please try again"
+     },
+     "notifications": {
+         "generic-created": "{name} was created",
+diff --git a/mealie/services/household_services/shopping_lists.py b/mealie/services/household_services/shopping_lists.py
+index d619ca6..8f11435 100644
+--- a/mealie/services/household_services/shopping_lists.py
++++ b/mealie/services/household_services/shopping_lists.py
+@@ -794,6 +794,9 @@ class ShoppingListService:
+ 
+         bought = self._order_as_on_list(shopping_list, [item for item in shopping_list.list_items if item.checked])
+         if not bought:
++            # a repeat of the same request may have finished the trip since it was looked up above
++            if idempotency_key and (trip := self.find_finished_trip(list_id, user, idempotency_key)):
++                return trip, unchanged
+             raise conflict(self.translator.t("exceptions.shopping-trip-nothing-checked"))
+ 
+         session = self.repos.session
+@@ -807,15 +810,17 @@ class ShoppingListService:
+             session.execute(
+                 delete(ShoppingListItemExtras).where(ShoppingListItemExtras.shopping_list_item_id.in_(item_ids))
+             )
+-            deleted = session.execute(
+-                delete(ShoppingListItem).where(ShoppingListItem.id.in_(item_ids), ShoppingListItem.checked.is_(True))
+-            )
+-            # somebody else finished, unchecked or deleted in the meantime
++            still_bought = (ShoppingListItem.shopping_list_id == list_id, ShoppingListItem.checked.is_(True))
++            deleted = session.execute(delete(ShoppingListItem).where(ShoppingListItem.id.in_(item_ids), *still_bought))
++            # somebody else finished, unchecked, moved or deleted in the meantime
+             if deleted.rowcount != len(item_ids):  # type: ignore[attr-defined]
+                 session.rollback()
+                 if idempotency_key and (trip := self.find_finished_trip(list_id, user, idempotency_key)):
+                     return trip, unchanged
+-                raise conflict(self.translator.t("exceptions.shopping-trip-list-changed"))
++                stmt = select(ShoppingListItem.id).where(ShoppingListItem.id.in_(item_ids), *still_bought)
++                remaining = set(session.execute(stmt).scalars().all())
++                failed = next((item for item in bought if item.id not in remaining), bought[0])
++                raise conflict(self.translator.t("exceptions.shopping-trip-item-changed", item=failed.display))
+ 
+             # a recipe stays on the list only while unchecked items draw on it
+             unchecked = [item for item in shopping_list.list_items if not item.checked]
+diff --git a/tests/integration_tests/user_household_tests/test_shopping_trips.py b/tests/integration_tests/user_household_tests/test_shopping_trips.py
+index f9c5507..2d41585 100644
+--- a/tests/integration_tests/user_household_tests/test_shopping_trips.py
++++ b/tests/integration_tests/user_household_tests/test_shopping_trips.py
+@@ -12,6 +12,7 @@ from mealie.schema.recipe.recipe import RecipeDraft
+ from mealie.schema.recipe.recipe_ingredient import IngredientFoodSave, RecipeIngredient
+ from mealie.services.event_bus_service.event_bus_service import EventBusService
+ from mealie.services.household_services.shopping_lists import ShoppingListService
++from tests import utils
+ from tests.utils import api_routes
+ from tests.utils.factories import random_string
+ from tests.utils.fixture_schemas import TestUser
+@@ -67,7 +68,8 @@ def test_finish_moves_checked_items_into_a_trip(
+ ):
+     add_item(api_client, unique_user, empty_list.id, "milk", quantity=2, checked=True, extras={"a": "b"})
+     stays = add_item(api_client, unique_user, empty_list.id, "eggs", quantity=6)
+-    items_before = get_list(api_client, unique_user, empty_list.id)["listItems"]
++    list_before = get_list(api_client, unique_user, empty_list.id)
++    items_before = list_before["listItems"]
+ 
+     response = finish(api_client, unique_user, empty_list.id)
+     assert response.status_code == 200
+@@ -79,7 +81,9 @@ def test_finish_moves_checked_items_into_a_trip(
+     assert trip["finishedAt"].endswith("Z")
+     assert trip["items"] == [{"text": "2 milk"}]
+ 
+-    items_after = get_list(api_client, unique_user, empty_list.id)["listItems"]
++    list_after = get_list(api_client, unique_user, empty_list.id)
++    assert list_after["updatedAt"] > list_before["updatedAt"]
++    items_after = list_after["listItems"]
+     assert items_after == [item for item in items_before if item["id"] == stays["id"]]
+     assert get_trips(api_client, unique_user)[0] == trip
+ 
+@@ -159,6 +163,15 @@ def test_a_trip_keeps_its_wording(api_client: TestClient, unique_user: TestUser,
+     trip = finish(api_client, unique_user, empty_list.id).json()
+     assert trip["items"] == [{"text": f"1 {food.name}"}]
+ 
++    payload = {**get_list(api_client, unique_user, empty_list.id), "name": random_string()}
++    response = api_client.put(
++        api_routes.households_shopping_lists_item_id(empty_list.id), json=payload, headers=unique_user.token
++    )
++    assert response.status_code == 200
++    renamed = IngredientFoodSave(name=random_string(), group_id=unique_user.group_id)
++    database.ingredient_foods.update(food.id, renamed)
++    assert next(t for t in get_trips(api_client, unique_user) if t["id"] == trip["id"]) == trip
++
+     database.ingredient_foods.delete(food.id)
+     response = api_client.delete(api_routes.households_shopping_lists_item_id(empty_list.id), headers=unique_user.token)
+     assert response.status_code == 200
+@@ -166,6 +179,37 @@ def test_a_trip_keeps_its_wording(api_client: TestClient, unique_user: TestUser,
+     assert next(t for t in get_trips(api_client, unique_user) if t["id"] == trip["id"]) == trip
+ 
+ 
++def test_a_trip_stays_when_its_person_is_deleted(api_client: TestClient, unique_user: TestUser, admin_token):
++    me = api_client.get(api_routes.users_self, headers=unique_user.token).json()
++    password = random_string(12)
++    payload = {
++        "fullName": random_string(),
++        "username": random_string(),
++        "email": f"{random_string()}@example.com",
++        "password": password,
++        "group": me["group"],
++        "household": me["household"],
++        "admin": False,
++        "tokens": [],
++    }
++    response = api_client.post(api_routes.admin_users, json=payload, headers=admin_token)
++    assert response.status_code == 201
++    user_id = response.json()["id"]
++    token = utils.login({"username": payload["username"], "password": password}, api_client)
++    response = api_client.post(api_routes.households_shopping_lists, json={}, headers=token)
++    list_id = response.json()["id"]
++    response = api_client.post(
++        api_routes.households_shopping_items, json={"shoppingListId": list_id, "checked": True}, headers=token
++    )
++    assert response.status_code == 201
++    trip = api_client.post(api_routes.households_shopping_lists_item_id_finish(list_id), headers=token).json()
++
++    response = api_client.delete(api_routes.admin_users_item_id(user_id), headers=admin_token)
++    assert response.status_code == 200
++
++    assert next(t for t in get_trips(api_client, unique_user) if t["id"] == trip["id"]) == trip
++
++
+ def test_finish_marks_bought_foods_on_hand(
+     api_client: TestClient, unique_user: TestUser, h2_user: TestUser, empty_list: ShoppingListOut
+ ):
+@@ -339,30 +383,66 @@ def test_trips_are_paged_latest_first(api_client: TestClient, unique_user: TestU
+     assert page["next"]
+ 
+ 
+-def test_finish_changes_nothing_if_an_item_was_unchecked_meanwhile(
+-    api_client: TestClient, unique_user: TestUser, empty_list: ShoppingListOut, monkeypatch: pytest.MonkeyPatch
++@pytest.mark.parametrize("change", ["unchecked", "moved"])
++def test_finish_changes_nothing_if_an_item_changed_meanwhile(
++    api_client: TestClient,
++    unique_user: TestUser,
++    empty_list: ShoppingListOut,
++    monkeypatch: pytest.MonkeyPatch,
++    change: str,
+ ):
+-    add_item(api_client, unique_user, empty_list.id, "milk", checked=True)
+-    add_item(api_client, unique_user, empty_list.id, "eggs", checked=True)
++    add_item(api_client, unique_user, empty_list.id, "milk", checked=True, position=0)
++    add_item(api_client, unique_user, empty_list.id, "eggs", checked=True, position=1)
++    other = api_client.post(api_routes.households_shopping_lists, json={}, headers=unique_user.token).json()
++    values = {"checked": False} if change == "unchecked" else {"shopping_list_id": UUID(other["id"])}
+     count = len(get_trips(api_client, unique_user))
+     order = ShoppingListService._order_as_on_list
+ 
+-    def uncheck_one_then_order(shopping_list, items):
++    def change_eggs_then_order(shopping_list, items):
+         session = unique_user.repos.session
+-        session.execute(update(ShoppingListItem).where(ShoppingListItem.id == items[0].id).values(checked=False))
++        eggs = next(item for item in items if item.note == "eggs")
++        session.execute(update(ShoppingListItem).where(ShoppingListItem.id == eggs.id).values(**values))
+         session.commit()
+         return order(shopping_list, items)
+ 
+-    monkeypatch.setattr(ShoppingListService, "_order_as_on_list", staticmethod(uncheck_one_then_order))
++    monkeypatch.setattr(ShoppingListService, "_order_as_on_list", staticmethod(change_eggs_then_order))
+ 
+     response = finish(api_client, unique_user, empty_list.id)
+ 
+     assert response.status_code == 409
+-    assert error_message(response) == translation("exceptions.shopping-trip-list-changed")
+-    assert len(get_list(api_client, unique_user, empty_list.id)["listItems"]) == 2
++    expected = translation("exceptions.shopping-trip-item-changed").replace("{item}", "1 eggs")
++    assert error_message(response) == expected
++    remaining = [
++        item
++        for list_id in [empty_list.id, other["id"]]
++        for item in get_list(api_client, unique_user, list_id)["listItems"]
++    ]
++    assert sorted(item["note"] for item in remaining) == ["eggs", "milk"]
+     assert len(get_trips(api_client, unique_user)) == count
+ 
+ 
++def test_overlapping_repeat_gets_the_first_answer(
++    api_client: TestClient, unique_user: TestUser, empty_list: ShoppingListOut, monkeypatch: pytest.MonkeyPatch
++):
++    add_item(api_client, unique_user, empty_list.id, "milk", checked=True)
++    key = random_string()
++    first = finish(api_client, unique_user, empty_list.id, key)
++    lookup = ShoppingListService.find_finished_trip
++    calls: list[str] = []
++
++    # the first request had not committed yet when the repeat looked for it
++    def miss_once(self, *args):
++        calls.append("")
++        return None if len(calls) == 1 else lookup(self, *args)
++
++    monkeypatch.setattr(ShoppingListService, "find_finished_trip", miss_once)
++
++    second = finish(api_client, unique_user, empty_list.id, key)
++
++    assert second.status_code == 200
++    assert second.json() == first.json()
++
++
+ def test_finish_is_all_or_nothing(
+     api_client: TestClient, unique_user: TestUser, empty_list: ShoppingListOut, monkeypatch: pytest.MonkeyPatch
+ ):
+@@ -380,3 +460,18 @@ def test_finish_is_all_or_nothing(
+     items = get_list(api_client, unique_user, empty_list.id)["listItems"]
+     assert [item["extras"] for item in items] == [{"a": "b"}]
+     assert len(get_trips(api_client, unique_user)) == count
++
++
++def test_every_member_reads_trips_in_one_fixed_order(
++    api_client: TestClient, unique_user: TestUser, unprivileged_user: TestUser, empty_list: ShoppingListOut
++):
++    for note in ["first", "second"]:
++        add_item(api_client, unique_user, empty_list.id, note, checked=True)
++        assert finish(api_client, unique_user, empty_list.id).status_code == 200
++
++    params = {"orderBy": "finished_at", "orderDirection": "asc", "queryFilter": 'listName = "nothing"'}
++    response = api_client.get(api_routes.households_shopping_trips, params=params, headers=unprivileged_user.token)
++
++    assert response.status_code == 200
++    assert response.json()["per_page"] == 50
++    assert [trip["items"][0]["text"] for trip in response.json()["items"][:2]] == ["1 second", "1 first"]

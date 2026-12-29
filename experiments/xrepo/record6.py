@@ -92,6 +92,30 @@ def from_elsewhere(way, f, files):
     return list(dict.fromkeys(x))
 
 
+# -- round seven: `lean`: a rule that binds more than one area stands in general.md, nothing refers to anything, one sentence per line
+SENT = re.compile(r"(?<=[.!?])\s+(?=[A-Z`/\"“'(])")
+def lean(link=False):
+    far = {i for f in files for i in from_elsewhere("here", f, files)}; name = {f: f"[{t}]({f}.md)" if link else t for f, (t, _) in files.items()}; new = {}
+    def entry(i, d, to=None):
+        text, why, cs = prose(N[i]); out = [f"{'#' * d} {TITLE[i]}", ""]
+        for t in text + (["Why: " + why] if why else []): out += [*SENT.split(t), ""]
+        if cs: out += [f"- {c}" for c in cs] + [""]
+        return out + ([f"Holds in: {to}.", ""] if to else [])
+    out = [f"# {files['general'][0]}", "", "## In every area", ""]
+    for i, d, h in files["general"][1]: out += entry(i, min(d + 1, 6))
+    for f in files:
+        for i, d, h in files[f][1]:
+            if i in far and "MEALIE" in links(i, "constrains"): out += entry(i, 3)
+    out += ["## In several areas", ""]
+    for f in files:
+        for i, d, h in files[f][1]:
+            if i in far and "MEALIE" not in links(i, "constrains"): out += entry(i, 3, (", " if link else "; ").join(dict.fromkeys(name[g] for g in [f] + [FILE[c] for c in links(i, "constrains") if FILE[c] != "general"])))
+    new["general"] = out
+    for f in files:
+        if f != "general": new[f] = [x for i, d, h in files[f][1] if i not in far for x in entry(i, d)]
+    return {f: "\n".join(o).rstrip() + "\n" for f, o in new.items()}
+
+
 def render(way, f, files=files):
     out = [f"# {files[f][0]}", ""] + (["Rules that hold in every area.", ""] if way == "lat" else []) if f == "general" or f.startswith("details/") else []
     def ref(c):
@@ -99,14 +123,15 @@ def render(way, f, files=files):
         to = spot(way, c)[0]; return f"[{TITLE[c]}](" + ("" if to == f else os.path.relpath(to, os.path.dirname(f) or ".") + ".md") + ("" if c in tops else "#" + slug(TITLE[c])) + ")"
     for i, d, h in files[f][1]:
         text, why, cs = prose(N[i]); out += [f"{'#' * d} {TITLE[i]}", ""]
+        if way == "rich": text = ["\n".join(SENT.split(t)) for t in text]; why = "\n".join(SENT.split(why))
         for t in text: out += [y for x in (lead(t) if way == "lat" else [t]) for y in (x, "")]
         if why: out += ["Why: " + why, ""]
         if cs: out += [f"- {c}" for c in cs] + [""]
         for e, w in () if way == "bare" else (("constrains", "Applies to"), ("implements", "Follows"), ("depends_on", "Builds on")):
             x = [c for c in links(i, e) if not (e == "constrains" and c == h)]
             if x: out += [f"{w}: " + ", ".join("the whole product" if c == "MEALIE" else ref(c) for c in x) + ".", ""]
-        if way in ("links", "rules", "here", "ruleshere") and T[i]: out += ["Tests: " + ", ".join(f"[{t}]({'../' * (2 + f.count('/'))}{p})" for p, t in T[i]), ""]
-    if way in ("here", "ruleshere") and (x := from_elsewhere(way, f, files)):
+        if way in ("links", "rules", "here", "ruleshere", "rich") and T[i]: out += ["Tests: " + ", ".join(f"[{t}]({'../' * (2 + f.count('/'))}{p})" for p, t in T[i]), ""]
+    if way in ("here", "ruleshere", "rich") and (x := from_elsewhere(way, f, files)):
         k = next(n for n, l in enumerate(out) if l.startswith("## ")); out[k:k] = ["Also holds here:", "", *[f"- {ref(i)}" for i in x], ""]
     return "\n".join(out).rstrip() + "\n"
 
@@ -117,8 +142,12 @@ WAYS = sys.argv[2:] or ("plain", "links", "lat")
 for way in WAYS:
     d = out / way; d.mkdir(parents=True); fs = rules_files() if way in ("rules", "ruleshere") else files
     if way in ("rules", "ruleshere"): (d / "details").mkdir()
-    for f in fs: (d / f"{f}.md").write_text(render(way, f, fs))
+    if way in ("lean", "final"):
+        for f, t in lean(way == "final").items(): (d / f"{f}.md").write_text(t)
+    else:
+        for f in fs: (d / f"{f}.md").write_text(render(way, f, fs))
     if way == "lat": (d / "lat.md").write_text(f"# Rules and decisions of the product\n\n{ABOUT.split('. ')[0]}.\n\n" + "\n".join(f"- [[{f}]] — {t}" for f, (t, _) in files.items()) + "\n")
+    elif way == "final": (d / "README.md").write_text(f"# Rules and decisions of the product\n\n{ABOUT}\n\n{HOW[way]}")
     else: (d / "README.md").write_text(f"# Rules and decisions of the product\n\n{ABOUT}\n\n" + "\n".join(f"- [{t}]({f}.md)" + (f", [details](details/{f}.md)" if way in ("rules", "ruleshere") and f != "general" else "") for f, (t, _) in files.items()) + "\n\n" + HOW[way])
 (out / "comments.json").write_text(json.dumps([{"file": T[i][0][0], "test": T[i][0][1], "ref": f"{FILE[i]}#{PATH[i]}"} for i in N if T[i]], indent=1))
 print("left out:", sorted(set(N) - seen), len(N), "entries,", sum(map(bool, T.values())), "with tests;", {w: sum(p.stat().st_size for p in (out / w).rglob("*.md")) // 1000 for w in WAYS}, "KB")

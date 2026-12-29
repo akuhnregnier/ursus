@@ -1,0 +1,2 @@
+- **NLP parser tests need NLTK data** (minor). 20 tests in `test_nlp_parser.py` fail with `LookupError: averaged_perceptron_tagger_eng` while running unit tests; not installed here and unrelated to this change.
+- **Commit of the review fixes failed** (blocker for the commit). `git commit` stops with `cannot exec '/tmp/code-sign'`: `/root/.gitconfig` has `commit.gpgsign=true` and that program does not exist; checked twice. Wanted: a signed commit or permission to skip signing. Did: did not bypass signing; left the changes staged on top of `3922441`, which is unsigned.

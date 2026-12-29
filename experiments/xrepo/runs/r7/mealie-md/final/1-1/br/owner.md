@@ -1,0 +1,5 @@
+1. "Checked items stay as they are and remember their recipes": after a check and uncheck (also by Undo), removing the recipe leaves that item's amount while the food is still on hand. Decide: keep, or lower it anyway and change "Removing a recipe takes its share off the items".
+2. "A shopping list as a whole belongs to whoever made it": finishing was the only call that checked who made the list, so no call enforces this now; renaming, deleting and label order are open to every member. Decide whether to close them.
+3. "Finishing a trip takes the checked items off the list": finishing puts foods on hand again even if somebody removed the mark after the check. Keep, or leave removed marks alone?
+4. "Checking an item puts its food on hand": giving a checked item another food puts that food on hand too. Keep, or only the act of checking?
+5. "Checking an item puts its food on hand": items already checked at the update are not marked until their trip is finished or they are checked again. Accept, or mark them at the update?

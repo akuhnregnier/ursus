@@ -1,0 +1,5 @@
+- (major) Code generation: `pnpm lint` and `json2ts` are not available, so the TypeScript step of `dev/code-generation/main.py` fails. I wanted regenerated frontend types. I ran the other generators one by one.
+- (minor) The code generation reordered `__all__` in schema packages that I did not touch. I reverted those files and added only the new exports by hand.
+- (major) The disk returned "No space left on device" during git, ruff, codegen and mkdir. `df` showed about 850 MB free; a few seconds later writes worked again. I cannot see what used the space. I ran the failed steps again.
+- (minor) To get the TypeScript types, I installed `json-schema-to-typescript@16.0.0` in a temporary folder in the repository and replaced `pnpm` with a no-op for one run. Only `household.ts` is kept. Without ESLint, two other type files changed, so I reverted them. CI lint must confirm the format.
+- (minor) The route generator needs `PRODUCTION=false`, which `mise` normally sets.

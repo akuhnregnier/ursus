@@ -89,3 +89,5 @@ all chains are in `probes/r3/`:
 source folder, which would give the setup away) with `opt/ursus/` (`bin/ursus` = compiled `bin/wrapper.rs`, `lib/ursus` = the real binary, `skills/`, `docs/`) and
 `opt/pnpm/` (pnpm 11.28.12). PostgreSQL must run on 5432 for `api-medium`; mealie needs `libldap2-dev libsasl2-dev`. A stage that already
 has a `result.json` is skipped. Results land in `XWORK/runs/`, away from the hidden tests, and `export.py rN` copies them here without private data.
+
+**Round seven** runs the whole way, from the request to the lines the owner reads, with less and less tooling: rules for several areas in one `general.md`, no references between entries, the review as a page of markdown, and a CI job of ordinary tools: design in [ROUND7.md](ROUND7.md), results in [REPORT7.md](REPORT7.md), runner `run7.py`, planted faults `review7.py` and `score7.py`, tables `summary7.py`, the CI job `ci7/`, prompts `prompts/r7/`, the forms' READMEs `prompts/r6/how/{lean,rich,final}.md`, records `runs/r7*/`, `runs/rv7/`.
