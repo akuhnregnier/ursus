@@ -48,3 +48,15 @@ Three of the first four sessions missed the rule "What was bought is on hand". I
 So one way is added for the second stage: `here` = `links`, and every file lists under `Also holds here` the rules of other files that apply to it (title and link; the titles state the rule). `speccheck.py` checks that both ends agree. Next to the ways that were planned: `bare` (no links between entries) and `rules` (rules apart from details); `ruleshere` is both together, if both help.
 
 A mistake in `speccheck.py` was corrected (a test counted as found when its name was only the beginning of another one). It was found with the planted faults; sessions of the ladder that had started kept the old version, which could only make the check milder.
+
+## Amendment 2 (14:38 to 14:50, on the owner's wish: other kinds of tasks, reviewing, upkeep, other sizes, within one usage window)
+
+- **The ladder is cut** to requests 1 and 2 (`comments`: request 1 only) to make room; `here` gets the same two. The choice was made before any of request 2 was scored. With so few flows the rule for "fat" above can only show large differences. A `comments` session on request 2 was stopped right after its start. The work disk ran full from about 14:37 to 14:40 while `plain`, `links` and `lat` worked on request 2; all three saw "no space" in some calls and went on.
+- **Reviewing** (`review6.py`): three pull requests made of finished sessions (`large` = mealie, 1956 entries; `api` and `ui` = the two small projects with one file of rules), each in two variants with 3 or 4 faults of these kinds: code differs from its new entry, code breaks an old rule elsewhere, an owner's rule was changed without being asked, behaviour that is written nowhere, an old entry left wrong, a test that no longer proves its entry, an entry for something that isn't built. Large variants also hold one natural fault: the session itself had missed "What was bought is on hand". Reviewers get `ask` (just review), `spec` (plus two sentences on what the record is for) or `steps` (plus five passes). Two are repeated on a stronger model.
+- **Drift**: one file of the large record (55 KB) gets six wrong statements; an agent checks the file against the code (`audit`).
+- **Other tasks** on `here`: a bug by its symptom, where the record is already right (7), and a request that goes against a standing rule without saying so (8).
+- `speccheck.py`: headings that only group others need no tests (it had stopped two sessions for that), and changed entries without tests are one remark together instead of one each. From `here/7-1` on.
+
+## Amendment 3 (15:01)
+
+Asked only for the rules, every agent found all of them in every way (`find6.py`), also the one that three of the first four building sessions missed. So one more session on request 1: `first` = `links` with one line more in the README, to name the rules that bind the work before starting.

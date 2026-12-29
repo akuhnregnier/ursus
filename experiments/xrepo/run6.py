@@ -33,6 +33,7 @@ class Flow(run3.Chain):
         else: shutil.copytree(next(r / s.way for r in (REC, WORK / "record6b") if (r / s.way).exists()), w / "docs/product")
         if s.way == "lat": sh(f"cp -a {REC}/lat-init/. .", w, os.environ)
         if s.way == "comments": shutil.copy(REC / "comments-index.md", w / "lat.md/lat.md")
+        if (s.dir / f"{s.k}.patch").exists(): c, o = sh(f"git apply {s.dir}/{s.k}.patch", w, os.environ); assert not c, o
         sh("git add -A && git commit -q --amend --no-edit", w, os.environ)
 
     def binds(s): return [(TOOLS / "lat", LAT)] if s.way == "lat" else []
@@ -79,7 +80,7 @@ class Flow(run3.Chain):
     def work(s):
         if (s.run / "done").exists(): return
         s.begin(); f = s.run / "heads.json"; heads = json.loads(f.read_text()) if f.exists() else {"start": s.git("rev-parse HEAD")}; base = heads["start"]
-        for x in "ab":
+        for x in os.environ.get("XSTEPS", "ab"):
             if x in heads: base = heads[x]; continue
             if not (s.run / x / "result.json").exists(): s.git(f"reset -q --hard {base}"); s.git("clean -fdq")
             s.setup("w"); s.agent(x, s.fill("r6/work.md", WHERE=WHERE.get(s.way, "`docs/product/` (`README.md` there says how they work)"), REQUEST=(s.dir / f"{s.k}{x}.md").read_text()), 8 if s.model == "sonnet" else 25)
@@ -99,7 +100,7 @@ class Flow(run3.Chain):
 
     def tests(s, x):
         o = s.run / f"accept-{x}"; o.mkdir(exist_ok=True); (o / "out.xml").unlink(missing_ok=True); a = s.opaque("accept"); shutil.rmtree(a, ignore_errors=True); shutil.copytree(s.dir / "accept", a); shutil.copy(X / "cases/mealie-large/accept/test_accept.py", a)
-        k = f"test_s{s.k}_" + ("".join(f" and not {d}" for d in DROP[s.k]) + f" or test_s{s.k}b_" if x == "b" else "")
+        k = f"test_s{s.k}_" + ("".join(f" and not {d}" for d in DROP.get(s.k, [])) + f" or test_s{s.k}b_" if x == "b" else "")
         s.setup("w"); s.inside("w", s.c["accept"].format(J="/work/out/out.xml", A="/work/accept", K=f"-k '{k}'"), 1000, o / "out.log", [(a, "/work/accept"), (o, "/work/out")], ursus=False)
         t = junit(o / "out.xml") if (o / "out.xml").exists() else []; (o / "tests.json").write_text(json.dumps(t, indent=1, ensure_ascii=False)); s.git("checkout -q -- ."); s.git("clean -fdq")
         print(f"{time.strftime('%H:%M:%S')} {s.flow} {x}: {sum(q['ok'] for q in t)}/{len(t)}; failing: {[q['name'].removeprefix('test_') for q in t if not q['ok']]}", flush=True)

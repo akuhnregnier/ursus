@@ -18,7 +18,8 @@ def calls(f):
     for l in (gzip.open(p, "rt", errors="replace") if p.suffix == ".gz" else p.open(errors="replace")):
         try: d = json.loads(l)
         except ValueError: continue
-        for b in (d.get("message") or {}).get("content") or [] if isinstance((d.get("message") or {}).get("content"), list) else []:
+        m = d.get("message") if isinstance(d.get("message"), dict) else {}
+        for b in [b for b in m["content"] if isinstance(b, dict)] if isinstance(m.get("content"), list) else []:
             if b.get("type") == "tool_use": use[b["id"]] = (b["name"], b["input"])
             if b.get("type") == "tool_result" and b["tool_use_id"] in use:
                 c = b.get("content"); t = c if isinstance(c, str) else "".join(x.get("text", "") for x in c or []); out.append((*use[b["tool_use_id"]], t))

@@ -22,11 +22,12 @@ class State:
             cur, fence = None, False
             for n, l in enumerate(s.read(f).splitlines(), 1):
                 if l.startswith("```"): fence = not fence
-                m = None if fence else re.match(r"#{1,6}\s+(.*?)\s*$", l)
+                m = None if fence else re.match(r"#{1,6}\s+(.*?)\s*$", l); deep = len(l) - len(l.lstrip("#"))
                 if m:
                     k = (f, m[1])
                     if slug(m[1]) in {slug(t) for g, t in s.entries if g == f}: s.twice.append((f, n, m[1]))
-                    cur = s.entries.setdefault(k, {"line": n, "text": [], "tests": None, "links": [], "to": [], "here": []}); here = False
+                    if cur is not None and deep > cur["deep"]: cur["group"] = True
+                    cur = s.entries.setdefault(k, {"line": n, "text": [], "tests": None, "links": [], "to": [], "here": [], "deep": deep, "group": deep == 1}); here = False
                 elif cur is not None:
                     here = l.startswith("Also holds here:") or here and (not l.strip() or l.startswith("- "))
                     if here: cur["here"] += [(n, *x) for x in LINK.findall(l)]; continue
@@ -74,10 +75,10 @@ def check(repo, base, head="HEAD"):
         if c and difflib.SequenceMatcher(None, words(a.entries[k]), words(b.entries[c])).ratio() > .6: moved[c] = k; new.remove(c)
     changed = [k for k in b.entries if (o := moved.get(k, k)) in a.entries and words(a.entries[o]) != words(b.entries[k])]
     for k in new:
-        if not b.entries[k]["tests"]: err.append(f"{k[0]}:{b.entries[k]['line']}: the new entry \"{k[1]}\" has no line `Tests:` (or `Tests: none, because ...`)")
+        if not b.entries[k]["tests"] and not b.entries[k]["group"]: err.append(f"{k[0]}:{b.entries[k]['line']}: the new entry \"{k[1]}\" has no line `Tests:` (or `Tests: none, because ...`)")
     diff = b.git("diff", "--name-only", base, head).splitlines(); istest = lambda f: re.search(r"(^|/)(tests?|__tests__|e2e|spec)/|(^|[/._-])(test|spec)[._]|[._](test|spec)\.", f)
     code = [f for f in diff if not istest(f) and not f.startswith(D) and not re.search(r"\.(md|lock|txt)$|(^|/)\.|lock\.", f)]
-    if code and not (new or changed or gone) and not re.search(r"^Spec: none", b.git("log", "--format=%B", f"{base}..{head}"), re.M):
+    if code and not any(f.startswith(D) for f in diff) and not re.search(r"^Spec: none", b.git("log", "--format=%B", f"{base}..{head}"), re.M):
         err.append(f"code changed ({', '.join(code[:3])}{', ...' if len(code) > 3 else ''}) but no entry in {D} did. Update the entries, or add a line `Spec: none (<reason>)` to the commit message")
     def proof(st, k): return [(b.to(k[0], u)[0], t.strip("`")) for n, t, u in st.entries[k]["links"] if st.entries[k]["tests"] and n == st.entries[k]["tests"][0]]
     def body(st, p, t):
@@ -87,10 +88,13 @@ def check(repo, base, head="HEAD"):
         if i is None: return None
         ind = len(ls[i]) - len(ls[i].lstrip()); j = next((j for j in range(i + 1, len(ls)) if ls[j].strip() and len(ls[j]) - len(ls[j].lstrip()) <= ind and ls[j].strip()[0] not in ")}]"), len(ls))
         return "\n".join(l for l in ls[i:j] if l.strip())
+    bare = []
     for k in changed:
+        if b.entries[k]["group"]: continue
         ts = proof(b, k); same = ts and all(body(a, p, t) == body(b, p, t) for p, t in ts)
-        if not ts: note.append(f"{name(k)} changed and names no test")
+        if not ts: bare.append(k[1])
         elif same: note.append(f"{name(k)} changed, but none of its tests did: {', '.join(t for _, t in ts)}")
+    if bare: note.append(f"{len(bare)} changed entries name no test: " + "; ".join(bare))
     hit = {k: k for k in changed} | {k: k for k in gone if k not in moved.values()}
     for k in hit:
         back = [x for x, e in b.entries.items() if x != k and x not in changed and x not in new and any(b.to(x[0], u) == (k[0], slug(k[1])) for _, _, u in e["links"])]
