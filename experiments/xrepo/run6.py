@@ -13,7 +13,7 @@ WHERE = {"lat": "`lat.md/` (`AGENTS.md` says how to work with it)", "comments": 
 DROP = {1: ["s1_list_owner"], 2: ["s2_text_length"], 3: ["s3_numbered", "s3_limit"], 4: ["s4_fresh"], 5: ["s5_change_others", "s5_default_until", "s5_until_limit"], 6: ["s6_half_servings", "s6_planned_amount"]}  # what the follow-up takes back
 
 
-def ways(w): return {"dir": "lat.md" if w in ("lat", "comments") else "docs/product", "ci": {"lat": "lat", "comments": "lat", "plain": None}.get(w, "links")}
+def ways(w): return {"dir": "lat.md" if w in ("lat", "comments") else "docs/product", "ci": {"lat": "lat", "comments": "lat", "plain": None, "bare": None}.get(w, "links")}
 
 
 class Flow(run3.Chain):
@@ -30,7 +30,7 @@ class Flow(run3.Chain):
         s.start(graph=False); w = s.ws / "w"
         if s.way in ("lat", "comments"):
             sh(f"git apply {REC}/tests.patch", w, os.environ); shutil.copytree(REC / "lat", w / "lat.md")
-        else: shutil.copytree(REC / s.way, w / "docs/product")
+        else: shutil.copytree(next(r / s.way for r in (REC, WORK / "record6b") if (r / s.way).exists()), w / "docs/product")
         if s.way == "lat": sh(f"cp -a {REC}/lat-init/. .", w, os.environ)
         if s.way == "comments": shutil.copy(REC / "comments-index.md", w / "lat.md/lat.md")
         sh("git add -A && git commit -q --amend --no-edit", w, os.environ)
@@ -90,8 +90,12 @@ class Flow(run3.Chain):
             heads[x] = s.git("rev-parse HEAD"); s.git(f"diff {base} {first} -- . ':!*lock*' > {s.run}/{x}/change.patch")
             if heads[x] != first: s.git(f"diff {first} {heads[x]} -- . ':!*lock*' > {s.run}/{x}ci/change.patch")
             shutil.copytree(s.ws / "w" / s.w["dir"], s.run / x / "record", dirs_exist_ok=True, ignore=shutil.ignore_patterns(".cache", ".gitignore"))
-            s.tests(x); base = heads[x]; f.write_text(json.dumps(heads))
+            s.slim("w"); s.tests(x); base = heads[x]; f.write_text(json.dumps(heads))
         s.slim("w"); (s.run / "done").write_text("")
+
+    def slim(s, tree):
+        super().slim(tree)
+        for d in (".pnpm-store", "frontend/node_modules"): shutil.rmtree(s.ws / tree / d, ignore_errors=True)  # a session's own downloads
 
     def tests(s, x):
         o = s.run / f"accept-{x}"; o.mkdir(exist_ok=True); (o / "out.xml").unlink(missing_ok=True); a = s.opaque("accept"); shutil.rmtree(a, ignore_errors=True); shutil.copytree(s.dir / "accept", a); shutil.copy(X / "cases/mealie-large/accept/test_accept.py", a)

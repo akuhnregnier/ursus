@@ -9,6 +9,9 @@ LINK = re.compile(r"(?<!!)\[([^\]]+)\]\(([^)\s]+)\)")
 slug = lambda t: re.sub(r"[^\w\- ]", "", t.lower()).replace(" ", "-")
 
 
+named = lambda text, name: re.search(r"(?<!\w)" + re.escape(name.strip("`")) + r"(?!\w)", text)  # as a word of its own
+
+
 class State:
     def __init__(s, repo, rev):
         s.git = lambda *a: subprocess.run(["git", "-C", repo, *a], capture_output=True, text=True, errors="replace").stdout
@@ -52,7 +55,7 @@ def check(repo, base, head="HEAD"):
             p, h = b.to(f, url); isdir = any(x.startswith(p + "/") for x in b.files) if p not in b.files else False
             if p not in b.files and not isdir: err.append(f"{f}:{n}: [{text}]({url}): there is no file {p}")
             elif h and p in anchors and h not in anchors[p]: err.append(f"{f}:{n}: [{text}]({url}): {p} has no such heading")
-            elif e["tests"] and n == e["tests"][0] and p in b.files and text.strip("`") not in b.read(p): err.append(f"{f}:{n}: test {text} isn't in {p}")
+            elif e["tests"] and n == e["tests"][0] and p in b.files and not named(b.read(p), text): err.append(f"{f}:{n}: test {text} isn't in {p}")
     index = {b.to(D + "README.md", u)[0] for _, u in LINK.findall(b.read(D + "README.md"))}
     err += [f"{D}README.md doesn't list {f}" for f in sorted({f for f, _ in b.entries} - index)] + [f"{D}README.md lists {f}, which doesn't exist" for f in sorted(index - b.files) if f.startswith(D)]
     # what changed
@@ -71,7 +74,7 @@ def check(repo, base, head="HEAD"):
     def body(st, p, t):
         """The lines of a test: from its name to the next line that is indented no deeper."""
         if p not in st.files: return None
-        ls = st.read(p).splitlines(); i = next((i for i, l in enumerate(ls) if t in l), None)
+        ls = st.read(p).splitlines(); i = next((i for i, l in enumerate(ls) if named(l, t)), None)
         if i is None: return None
         ind = len(ls[i]) - len(ls[i].lstrip()); j = next((j for j in range(i + 1, len(ls)) if ls[j].strip() and len(ls[j]) - len(ls[j].lstrip()) <= ind and ls[j].strip()[0] not in ")}]"), len(ls))
         return "\n".join(l for l in ls[i:j] if l.strip())
