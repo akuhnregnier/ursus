@@ -21,6 +21,8 @@ description: Write the first spec (docs/spec/) for a project that has code but n
 
 ## Check it
 
-Take twenty sentences from different files, the most specific ones, and look for each in the code as if somebody else had written it. If one is wrong, correct it and look at its whole file again. Then run `ci/check-spec.sh`: only the open questions may be left.
+Now read the spec as if somebody else had written it, and try to prove it wrong. Take twenty sentences from different files, the most specific ones and those that say "always", "never" or "only". For each, open the code again, down to the small helpers that show, store or send the value; what you remember from writing doesn't count. Look for a case in which the sentence doesn't hold: a setting that is missing, a reload, another way in.
 
-Change no code. Commit the spec by itself and say `Code: none (first spec)`, and what you set up around it in another commit with `Spec: none (setup)`. Tell the owner in at most eight lines what is described, what isn't yet, and what you weren't sure of.
+Where the code does something else, either the sentence is wrong or the code is: correct the sentence, or ask about the fault. After a wrong sentence, check the rest of its file too. Then run `ci/check-spec.sh`: only the open questions may be left.
+
+Change no code. Commit the spec by itself and say `Code: none (first spec)`, and what you set up around it in another commit with `Spec: none (setup)`. Tell the owner in at most eight lines what is described, what isn't yet, how many of the twenty sentences were wrong, and what you weren't sure of.
