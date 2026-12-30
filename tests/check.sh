@@ -3,12 +3,13 @@
 set -u
 check=$(cd "$(dirname "$0")/../template/ci" && pwd)/check-spec.sh; T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
 export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@localhost GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@localhost GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null
-S=docs/product
+S=docs/spec; P=$S/product
 commit() { git add -A; git commit -qm "$1" ${2:+-m "$2"}; }
-entry() { printf '\n## %s\n\n%s\n' "$2" "$3" >> "$S/$1.md"; }
+entry() { printf '\n### %s\n\n%s\n' "$2" "$3" >> "$P/$1.md"; }
 start() { # a project with a spec, on a branch `work`
-    git init -q -b main; mkdir -p $S src
-    printf '# Spec\n\nHow it works.\n' > $S/README.md; printf '# Rules for everything\n' > $S/general.md; printf '# Orders\n' > $S/orders.md; echo 1 > src/app; echo hello > README.md
+    git init -q -b main; mkdir -p $P $S/technical src
+    printf '# Spec\n\nHow it works.\n' > $S/README.md; printf '# The whole product\n\n## Rules\n' > $P/general.md; printf '# Orders\n\n## Goals\n\nAs a buyer I want to change my mind.\n\n## Rules\n' > $P/orders.md
+    printf '# Everything technical\n\n## Constraints\n\n### It runs offline\n\nAlways.\n\n## Decisions\n\n### Whole cents\n\nReason: sums.\n' > $S/technical/general.md; echo 1 > src/app; echo hello > README.md
     entry general "Prices are in euros" "No other currency."; entry orders "An order has an item" "An empty one is refused."; entry orders "Orders can be cancelled" "Until they are sent."
     commit start; git switch -qc work
 }
@@ -23,12 +24,12 @@ code='echo 2 > src/app;'; spec='entry orders "Orders have a number" "It never ch
 try both            green "" "$code $spec commit both"
 try one-after-other green "" "$code commit code; $spec commit spec"
 try code-only       red "The code changed" "$code commit code"
-try spec-only       red "docs/product changed and" "$spec commit spec"
+try spec-only       red "docs/spec changed and" "$spec commit spec"
 try code-excused    green "" "$code commit typo 'Spec: none (typo)'"
 try spec-excused    green "" "$spec commit words 'Code: none (wording)'"
 try no-reason       red "The code changed" "$code commit typo 'Spec: none ()'"
 try one-of-two      red "The code changed" "$code commit typo 'Spec: none (typo)'; echo 3 > src/app; commit more"
-try excused-code    red "docs/product changed and" "$code commit typo 'Spec: none (typo)'; $spec commit spec"
+try excused-code    red "docs/spec changed and" "$code commit typo 'Spec: none (typo)'; $spec commit spec"
 try taken-back      green "" "$code commit code; echo 1 > src/app; commit back"
 try no-code         green "" "echo bye > README.md; commit readme"
 try instructions    green "" "echo More. >> $S/README.md; commit instructions"
@@ -44,27 +45,33 @@ try own-settings-link  red "nowhere.md" "$ignore $code entry orders See '[x](now
 try own-settings-twice red "MD024" "$ignore $code entry orders 'An order has an item' Again.; commit both"
 try good-link       green "" "$code entry orders See '[x](general.md#prices-are-in-euros)'; commit both"
 try twice           red "MD024" "$code entry orders 'An order has an item' Again.; commit both"
-try table           green "" "$code printf '\n| a | b |\n|---|---|\n| 1 | 2 |\n' >> $S/orders.md; commit both"
-try too-large       red "Larger than 20 KB" "$code i=0; while [ \$i -lt 700 ]; do echo 'A sentence of thirty letters..'; i=\$((i+1)); done >> $S/orders.md; commit both"
+try table           green "" "$code printf '\n| a | b |\n|---|---|\n| 1 | 2 |\n' >> $P/orders.md; commit both"
+try too-large       red "Larger than 20 KB" "$code i=0; while [ \$i -lt 700 ]; do echo 'A sentence of thirty letters..'; i=\$((i+1)); done >> $P/orders.md; commit both"
+try own-level       red "The only" "$code printf '\n## Ideas\n\nMore.\n' >> $P/orders.md; commit both"
+try decision-in-product red "The only" "$code printf '\n## Decisions\n\nRed.\n' >> $P/orders.md; commit both"
+try rule-in-technical   red "The only" "$code printf '\n## Rules\n\nRed.\n' >> $S/technical/general.md; commit both"
+try no-side         red "Neither in product/" "$code printf '# Notes\n' > $S/notes.md; commit both"
+try no-technical    green "" "$code rm -r $S/technical; commit both"
 try open-question   red "questions that the owner" "$code $spec printf '# Questions\n\nWhich?\n' > $S/open.md; commit both"
 
-move="mkdir $S/sales; { printf '# Orders in the shop\n\n'; sed -n '3,\$p' $S/orders.md; } > $S/sales/shop.md; rm $S/orders.md;"
+move="mkdir $P/sales; { printf '# Orders in the shop\n\n'; sed -n '3,\$p' $P/orders.md; } > $P/sales/shop.md; rm $P/orders.md;"
 moved="'Spec: moved
 Code: none (moved)'"
 try move            green "" "$move commit split $moved"
-try move-sentence   red "only moves" "$move sed 's/Until they/Before they/' $S/sales/shop.md > x; mv x $S/sales/shop.md; commit split $moved"
-try move-drops      red "only moves" "$move sed '/^Until they/d' $S/sales/shop.md > x; mv x $S/sales/shop.md; commit split $moved"
-try move-rule       red "only moves" "$move sed 's/can be cancelled/are final/' $S/sales/shop.md > x; mv x $S/sales/shop.md; commit split $moved"
-try move-no-excuse  red "docs/product changed and" "$move commit split 'Spec: moved'"
+try move-sentence   red "only moves" "$move sed 's/Until they/Before they/' $P/sales/shop.md > x; mv x $P/sales/shop.md; commit split $moved"
+try move-drops      red "only moves" "$move sed '/^Until they/d' $P/sales/shop.md > x; mv x $P/sales/shop.md; commit split $moved"
+try move-rule       red "only moves" "$move sed 's/can be cancelled/are final/' $P/sales/shop.md > x; mv x $P/sales/shop.md; commit split $moved"
+try move-level      red "only moves" "sed '/It runs offline/,/Always/d' $S/technical/general.md > x; printf '\n### It runs offline\n\nAlways.\n' >> x; mv x $S/technical/general.md; commit split $moved"
+try move-no-excuse  red "docs/spec changed and" "$move commit split 'Spec: moved'"
 try move-is-no-spec red "The code changed" "$move commit split $moved; $code commit code"
 
 try unknown-base    stop "is unknown" "$code commit code; BASE=1111111111111111111111111111111111111111"
 try empty-base      stop "is unknown" "$code commit code; BASE="
 try no-common       stop "is unknown" "git switch -q --orphan other; mkdir -p $S src; echo '# S' > $S/README.md; echo 1 > src/app; commit other"
 try shallow         stop "history is incomplete" "$code commit code; git clone -q --depth 1 file://\$PWD clone; cd clone; BASE=HEAD"
-try no-spec         stop "there is no docs/product/README.md" "rm -r $S; commit gone"
+try no-spec         stop "there is no docs/spec/README.md" "rm -r $S; commit gone"
 try misspelled      stop "no file counts as code" "$code commit code; ENV=CODE=scr"
-try elsewhere       red "spec changed and" "git mv $S spec; commit move 'Code: none (moved)'; git branch -f main; printf '\n## More\n' >> spec/orders.md; commit spec; ENV=SPEC=spec"
+try elsewhere       red "spec changed and" "git mv $S spec; commit move 'Code: none (moved)'; git branch -f main; printf '\n### More\n' >> spec/product/orders.md; commit spec; ENV=SPEC=spec"
 for tool in lychee markdownlint-cli2; do mkdir "$T/no-$tool"; for p in sh git dirname node lychee markdownlint-cli2; do [ $p = $tool ] || ln -s "$(command -v $p)" "$T/no-$tool/$p"; done; done
 try lychee-missing       stop "lychee is not installed" "ENV=PATH=$T/no-lychee"
 try markdownlint-missing stop "markdownlint-cli2 is not installed" "ENV=PATH=$T/no-markdownlint-cli2"

@@ -3,8 +3,8 @@
 Validate, inspect and edit spec graphs (`graph.json` + `nodes/`); Plan: `~/wiki/ursus-plan.md`; CLI reference: `~/wiki/ursus-cli-reference.md`; docs in `docs/` (MkDocs, separate owner).
 
 ## The markdown form (replaces the graph; both stand side by side for now)
-- The product is `template/`. Before you change it, read `docs/product/README.md`: it says what ursus has to do and how code and spec are kept together. The rest of this file is about the graph.
-- `docs/product/README.md` is a copy of `template/docs/product/README.md`; CI compares them.
+- The product is `template/`. Before you change it, read `docs/spec/README.md`: it says what ursus has to do and how code and spec are kept together. The rest of this file is about the graph.
+- `docs/spec/README.md` is a copy of `template/docs/spec/README.md`; CI compares them.
 - `sh tests/check.sh` tests every rule of the check (needs `lychee` and `markdownlint-cli2`). A new rule gets a case that is red with the fault and one that is green without it.
 
 ## Hard rules
