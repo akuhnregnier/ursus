@@ -35,6 +35,8 @@ try no-code         green "" "echo bye > README.md; commit readme"
 try instructions    green "" "echo More. >> $S/README.md; commit instructions"
 try instructions-no-spec red "The code changed" "$code echo More. >> $S/README.md; commit both"
 try own-code        red "The code changed" "echo bye > README.md; commit readme; ENV=CODE=README.md"
+try one-folder      red "The code changed" "mkdir -p apps/web; echo 1 > apps/web/page; commit page; export CODE='apps/web :!*.md'"
+try outside-folder  green "" "mkdir -p apps/web; echo 1 > apps/web/page; commit page; git branch -f main; echo x > other; echo x > apps/web/README.md; commit other; export CODE='apps/web :!*.md'"
 try main-moved-on   green "" "$code $spec commit both; git switch -q main; echo x > src/other; commit other; git switch -q work; git merge -q --no-edit main"
 try main-ahead      green "" "$code $spec commit both; git switch -q main; echo x > src/other; commit other; git switch -q work"
 

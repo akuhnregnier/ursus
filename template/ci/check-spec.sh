@@ -3,7 +3,7 @@
 #   check-spec.sh BASE      BASE is what the change is compared with, such as origin/main
 # Settings, as environment variables:
 #   SPEC  the folder of the spec                                        (docs/spec)
-#   CODE  what counts as code, as git pathspecs separated by spaces     (everything but markdown: ". :!*.md")
+#   CODE  what counts as code, as git pathspecs separated by spaces     (everything but markdown: ". :!*.md"; for one folder "app :!*.md")
 #   KB    the largest size of a file                                    (20)
 set -uf
 SPEC=${SPEC:-docs/spec}; CODE=${CODE:-. :!*.md}; KB=${KB:-20}; here=$(cd "$(dirname "$0")" && pwd); bad=0
@@ -14,7 +14,7 @@ stop() { echo "The check can't run: $1"; exit 2; }
 for tool in git lychee markdownlint-cli2; do command -v "$tool" >/dev/null || stop "$tool is not installed"; done
 cd "$(git rev-parse --show-toplevel)" || stop "this is no git repository"
 [ -f "$SPEC/README.md" ] || stop "there is no $SPEC/README.md"
-[ -n "$(git ls-files -- $CODE ":!$SPEC")" ] || stop "no file counts as code (CODE is \"$CODE\")"
+[ -n "$(git diff --name-only "$(git hash-object -t tree /dev/null)" HEAD -- $CODE ":!$SPEC")" ] || stop "no file counts as code (CODE is \"$CODE\")"
 [ "$(git rev-parse --is-shallow-repository)" = false ] || stop "the history is incomplete, fetch all of it (actions/checkout: fetch-depth: 0)"
 base=$(git merge-base "${1:-}" HEAD 2>/dev/null) || stop "the commit to compare with, \"${1:-}\", is unknown or has no history in common with this one"
 
