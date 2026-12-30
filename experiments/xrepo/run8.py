@@ -13,7 +13,7 @@ INTRO = "# Rules and decisions of the product\n\nMealie is a self-hosted recipe 
 
 def ci(d, base, kb=20):
     r = sp.run(["sh", str(X / "ci8/record.sh"), base], cwd=d, capture_output=True, text=True, env={**os.environ, "PATH": BIN, "KB": str(kb)}); assert "not found" not in r.stderr, r.stderr
-    return bool(r.returncode), "\n".join(l for l in (r.stdout + r.stderr).splitlines() if re.search(r"\[ERROR\]| error MD|^The code changed|^docs/product changed|^Larger", l))
+    return bool(r.returncode), "\n".join(l for l in (r.stdout + r.stderr).splitlines() if re.search(r"\[ERROR\]| error MD|^The code changed|^docs/product changed|^Larger|open.md has|only moves, but", l))
 
 
 def lines(d):
@@ -101,13 +101,13 @@ class Sync(run7.Flow):
 
 def sync1(name):
     """The starting point is the state after the first request of a flow of round seven, with this round's README; the commits of the case follow."""
-    src, moves = SYNC[name]; q = run7.Flow("r7", f"mealie-md/{src}"); s = Sync("r8", f"mealie-md/sync-{name}/{src.split('/')[1]}"); f = s.run / "heads.json"
+    src, moves = SYNC[name]; q = run7.Flow("r7", f"mealie-md/{src}"); s = Sync("r8" + os.environ.get("XOPEN", ""), f"mealie-md/sync-{name}/{src.split('/')[1]}"); f = s.run / "heads.json"
     if (s.run / "done").exists(): return
     qh = json.loads((q.run / "heads.json").read_text()); g = (q.ws / "w").resolve()
     if not f.exists():
         o = s.opaque("w"); shutil.rmtree(o, ignore_errors=True); o.mkdir(parents=True); s.run.mkdir(parents=True, exist_ok=True); s.ws.mkdir(parents=True, exist_ok=True); l = s.ws / "w"; l.unlink(missing_ok=True); l.symlink_to(o)
         r = sh(f"git -C {g} archive {qh['ar']} | tar x && git init -q -b main", o); assert not r.returncode, r.stderr
-        (o / "docs/product/README.md").write_text(INTRO + readme(45)); r = sh(f"git add -A -f && {G} commit -qm 'Mealie'", o); assert not r.returncode, r.stderr; h = {"base": s.git("rev-parse HEAD")}
+        (o / "docs/product/README.md").write_text(INTRO + (P("README-open.md").replace("{KB}", "45") if os.environ.get("XOPEN") else readme(45))); r = sh(f"git add -A -f && {G} commit -qm 'Mealie'", o); assert not r.returncode, r.stderr; h = {"base": s.git("rev-parse HEAD")}
         for side, what, msg in moves:
             sel = "-- docs/product ':!docs/product/README.md'" if side == "record" else "-- . ':!docs/product'"
             r = sh((f"git -C {g} diff --binary {qh['ar']} {qh['br']} {sel}" if what == "br" else f"cat {X}/cases/mealie-sync/{what}") + f" | git apply --index && {G} commit -qm '{msg}'", o); assert not r.returncode, name + r.stderr
@@ -119,6 +119,20 @@ def sync1(name):
         s.git(f"reset -q --hard {h['moved']}"); s.git("clean -fdq"); s.agent("sync", s.fill("r8/sync.md", BASE=h["base"][:10]), 6); h["end"] = s.commit(s.run / "sync"); red, log = s.ci(h["base"]); (s.run / "sync/ci.txt").write_text(log); f.write_text(json.dumps(h))
         s.git(f"diff {h['moved']} {h['end']} -- docs/product > {s.run}/sync/record.patch"); s.git(f"diff {h['moved']} {h['end']} -- . ':!docs' > {s.run}/sync/code.patch")
     s.score("a" if name[0] in "v" else "b", "end"); s.slim("w"); (s.run / "done").write_text("")
+
+
+ANSWERS = {"v1": "The rule stays: full names. Trips from before stay as they are.", "h2": "5000 for both.", "h3": "50.", "v3": "The rule stays, copies start not public."}
+
+
+def answered(*a):
+    """The owner answers in open.md; a new agent carries it out"""
+    def one(name):
+        s = Sync("r8open", f"mealie-md/sync-{name}/{SYNC[name][0].split('/')[1]}"); f = s.run / "heads.json"; h = json.loads(f.read_text()); q = s.ws / "w/docs/product/open.md"
+        if "answered" in h: return
+        s.git(f"reset -q --hard {h['end']}"); s.setup("w"); shutil.copy(q, s.run / "open.md"); q.write_text(q.read_text().rstrip() + f"\n\n**Owner:** {ANSWERS[name]}\n"); s.git("commit -qam Answer")
+        s.agent("ans", s.fill("r8/answered.md"), 3); h["answered"] = s.commit(s.run / "ans"); f.write_text(json.dumps(h)); red, log = s.ci(h["base"]); print(name, "CI:", log or "green", flush=True)
+        s.git(f"diff {h['end']} HEAD > {s.run}/ans/change.patch"); s.score("a" if name[0] == "v" else "b", "answered"); s.slim("w")
+    many(one, a)
 
 
 def many(fn, a):
@@ -142,6 +156,34 @@ def find(*a):
             s.git("add -A"); s.git("commit -q --amend --no-edit")
         s.agent("find", s.fill("r6/find.md", WHERE=run7.WH, REQUEST=(s.dir / f"{k}a.md").read_text()), 2); o = (s.ws / "w").resolve(); (s.ws / "w").unlink(); shutil.rmtree(o)
     many(one, a)
+
+
+SCOPE = {"recent": "Go through what changed since the last look, commit by commit: `git log -p --reverse {BASE}..HEAD`. What a commit message says about itself, such as `Spec: none (refactoring)`, is exactly what you check. For every commit, find out what it changes for a user, and compare that with the files that speak of it.",
+         "folder": "Go through the files in `docs/product/accounts/`, sentence by sentence, and compare them with the code.",
+         "blind": "Go through all files, sentence by sentence, and compare them with the code.",
+         "whole": "Go through all files, sentence by sentence, and compare them with the code."}
+
+
+def audit(*a):
+    """recent-1, folder-1, whole-1: on 12 commits that call themselves refactoring (cases/mealie-audit), 8 of them aren't"""
+    def one(x):
+        s = run7.Flow("r8", f"mealie-md/audit-{x.split('-')[0]}/0-{x.split('-')[1]}"); s.setup = lambda *_: None
+        if (s.run / "audit/result.json").exists(): return
+        o = s.opaque("w"); shutil.rmtree(o, ignore_errors=True); s.run.mkdir(parents=True, exist_ok=True); s.ws.mkdir(parents=True, exist_ok=True); l = s.ws / "w"; l.unlink(missing_ok=True); l.symlink_to(o)
+        r = sh(f"git clone -q --no-hardlinks {WORK}/c/audit-src {o} && cd {o} && git remote remove origin && git tag -d base", "/tmp"); assert not r.returncode, r.stderr; base = s.git("rev-list --max-parents=0 HEAD")[:10]
+        if x.startswith("blind"): shutil.rmtree(o / ".git"); r = sh(f"git init -q -b main && git add -A -f && {G} commit -qm Mealie", o); assert not r.returncode, r.stderr  # everything in one commit: no history to go by
+        s.agent("audit", P("audit.md").replace("{SCOPE}", SCOPE[x.split("-")[0]].replace("{BASE}", base)), 6); s.git(f"diff > {s.run}/audit/left.patch"); s.git(f"log -p {base}..HEAD -- docs > {s.run}/audit/record.patch")
+        for f in json.loads((s.run / "audit/audit.json").read_text())["findings"]: print(x, "|", f["rule"][:70], "|", f["does"][:140], "|", f["moved"], f["commit"], f["done"], flush=True)
+    many(one, a)
+
+
+def pairs(n="1", src=None):
+    """Does the record contradict itself? Read without the code."""
+    s = run7.Flow("r8", f"mealie-md/pairs/0-{n}"); s.setup = lambda *_: None
+    if (s.run / "pairs/result.json").exists(): return
+    o = s.opaque("w"); shutil.rmtree(o, ignore_errors=True); s.run.mkdir(parents=True, exist_ok=True); s.ws.mkdir(parents=True, exist_ok=True); shutil.copytree(Path(src) if src else WORK / "record8/tree", o / "docs/product"); l = s.ws / "w"; l.unlink(missing_ok=True); l.symlink_to(o); sh(f"git init -q -b main; git add -A; {G} commit -qm Record", o)
+    s.agent("pairs", P("contradictions.md"), 3)
+    for q in json.loads((s.run / "pairs/pairs.json").read_text())["pairs"]: print("-", q["a"][:200], "\n  ", q["b"][:200], "\n  ", q["a_at"][-80:], "|", q["b_at"][-80:], "|", q["why"][:200], flush=True)
 
 
 if __name__ == "__main__":
