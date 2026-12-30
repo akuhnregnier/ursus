@@ -46,7 +46,7 @@ class Flow(run3.Chain):
             (d / "prompt.md").write_text(prompt)
             for x in (log, *([] if resume else [mem])): shutil.rmtree(x, ignore_errors=True); x.mkdir(parents=True)
             if resume: shutil.rmtree(str(mem) + "k", ignore_errors=True); shutil.copytree(mem, str(mem) + "k")
-            cmd = ["claude", "-p", "--model", s.model, "--setting-sources", "project", "--strict-mcp-config", "--output-format", "stream-json", "--verbose", "--max-budget-usd", str(budget), "--allowedTools", "Bash", "Read", "Write", "Edit", "Grep", "Glob",
+            cmd = ["claude", "-p", "--model", s.model, "--setting-sources", "project", "--strict-mcp-config", "--output-format", "stream-json", "--verbose", "--max-budget-usd", str(budget), "--allowedTools", "Bash", "Read", "Write", "Edit", "Grep", "Glob", *getattr(s, "more", []),
                    "--disallowedTools", "Task", "Agent", "WebSearch", "WebFetch", "Workflow", "SendMessage", "Monitor"] + (["--continue"] if resume else [])
             cmd = ns("exec " + shlex.join(cmd), w, s.project, [(log, "/work/handoff"), (mem, "/root/.claude/projects"), *s.binds()], False)
             print(f"{time.strftime('%H:%M:%S')} {s.flow} {stage}: start", flush=True)
