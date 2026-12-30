@@ -1,0 +1,6 @@
+- (minor) `alembic heads` from the repo root: "No 'script_location' key". The config is in mealie/alembic/alembic.ini. I wrote the migration by hand.
+- (major) Code generation failed without mise: it needs PRODUCTION=false (mise.toml [env]), `json2ts` on PATH, and frontend dependencies for `pnpm lint --fix`. The run installed frontend/node_modules on its own; I installed json2ts into a temporary folder and removed both afterwards. The lint step still failed (no .nuxt folder), so the TypeScript output is not ESLint-formatted.
+- (minor) Wanted generator output for this change only. It also rewrote the order of all schema __init__ exports (which then caused import errors in the generator) and added missing PlanEntryCopy types to meal-plan.ts (drift that was there before). I kept only the shopping-trip parts; I added the schema exports by hand.
+- (minor) 20 tests in test_nlp_parser.py fail: the NLTK resource `averaged_perceptron_tagger_eng` is not on this machine. They fail without my change too.
+- (minor) `semgrep` is not installed, so I did not run the `py:semgrep` rules.
+- (minor) Guess: the request names no permission or repeat handling. I took them from the product record (owner or household manager; Idempotency-Key; 409 with nothing checked; bought foods on hand; createdBy).

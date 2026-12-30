@@ -1,0 +1,5 @@
+1. To decide, "Answering a comment" and "Answers outlive the comment above them": they say 5000 characters, but the product allows answers, also moved-up ones, only 3000. Both changed differently, so I left both. 3000 or 5000?
+2. "Switching comments off hides them and stops new ones": a new comment on a recipe with comments off is now refused. The household's switch alone only hides them in the app. I removed "the older call doesn't check that yet" from "Where comments are switched off, nobody writes".
+3. To decide, "Where comments are switched off, nobody writes": it conflicts with "Made this stays where comments are off", as text can still be added to the timeline of such a recipe. I left both. Should that be refused, or is it an exception?
+4. To decide, "After submitting": a comment over 5000 characters is now refused, and the app empties the box without a message, so the text is lost. Should the app stop people at 5000 or keep the text?
+5. "Comment: a text a user wrote on a recipe": longer comments from before stay readable, but changing one means cutting it to 5000.

@@ -1,0 +1,511 @@
+diff --git a/docs/product/cooking/foods-units-labels/stored-data-and-api.md b/docs/product/cooking/foods-units-labels/stored-data-and-api.md
+index b10ba23..e3db55f 100644
+--- a/docs/product/cooking/foods-units-labels/stored-data-and-api.md
++++ b/docs/product/cooking/foods-units-labels/stored-data-and-api.md
+@@ -86,13 +86,19 @@ On request the group gets its foods that no recipe ingredient and no shopping li
+ 
+ ## Writing foods, units and labels through the API
+ 
+-Foods, units and labels are each created, replaced and deleted one at a time, with rules on what a request may hold and how it is refused.
++Foods, units and labels are each created, replaced and deleted one at a time, and unused foods also all at once by a clean-up, with rules on what a request may hold and how it is refused.
+ 
+ ### Only the exact name is unique
+ 
+ Within a group, no two foods, two units or two labels may have the same name, compared exactly: 'Apple' and 'apple' can both exist.
+ Plural names, abbreviations and aliases may repeat each other or another entry's name.
+ 
++### Cleaning up deletes the foods that are not in use
++
++POST /api/foods/clean-up deletes the group's foods that are not in use and are at least 14 days old, and answers removed with their names in alphabetical order, ignoring case and accents.
++It deletes only with confirm true, and takes the permission to organize group data.
++What counts is the use at the time of the call: a food that only a removed food names as its substitute stays until a later clean-up.
++
+ ### Deleting answers with what was removed
+ 
+ Deleting a food, unit or label returns the removed entry.
+@@ -104,7 +110,7 @@ Deletion is not refused because recipes use the food or unit: their ingredient l
+ 
+ ### Food and unit changes notify nobody
+ 
+-Creating, changing, deleting and merging foods and units send no notification event.
++Creating, changing, deleting and merging foods and units, and cleaning up foods, send no notification event.
+ 
+ ### A change replaces the whole entry
+ 
+diff --git a/frontend/app/lib/api/types/recipe.ts b/frontend/app/lib/api/types/recipe.ts
+index 598703c..7368089 100644
+--- a/frontend/app/lib/api/types/recipe.ts
++++ b/frontend/app/lib/api/types/recipe.ts
+@@ -135,6 +135,12 @@ export interface IngredientFoodAlias {
+ export interface IngredientFoodAliasCreate {
+   name: string;
+ }
++export interface IngredientFoodCleanUp {
++  confirm?: boolean;
++}
++export interface IngredientFoodCleanUpOut {
++  removed: string[];
++}
+ export interface IngredientFoodCreate {
+   id?: string | null;
+   name: string;
+diff --git a/mealie/lang/messages/en-US.json b/mealie/lang/messages/en-US.json
+index 1bdc30f..a94e876 100644
+--- a/mealie/lang/messages/en-US.json
++++ b/mealie/lang/messages/en-US.json
+@@ -109,6 +109,11 @@
+         "answer-too-long": "An answer has at most {max} characters",
+         "comment-too-long": "A comment has at most {max} characters"
+     },
++    "food": {
++        "clean-up-permission-denied": "You need the permission to organize group data to clean up foods",
++        "invalid-clean-up-request": "To delete the unused foods set confirm to true, to only list them set it to false or leave it out",
++        "nothing-to-clean-up": "There is no unused food that is at least 14 days old"
++    },
+     "exceptions": {
+         "permission-denied": "You do not have permission to perform this action",
+         "recursive-recipe-link": "A recipe cannot reference itself, either directly or indirectly",
+diff --git a/mealie/repos/repository_foods.py b/mealie/repos/repository_foods.py
+index 1c39c4e..3a3ecdf 100644
+--- a/mealie/repos/repository_foods.py
++++ b/mealie/repos/repository_foods.py
+@@ -1,10 +1,12 @@
+ from collections.abc import Sequence
++from datetime import datetime
+ from typing import cast
+ 
+ from pydantic import UUID4
+ from sqlalchemy import func, select, update
+ from sqlalchemy.exc import IntegrityError
+ from sqlalchemy.orm import Session, joinedload, with_expression
++from text_unidecode import unidecode
+ 
+ from mealie.db.models.household import Household, ShoppingListItem
+ from mealie.db.models.recipe.ingredient import (
+@@ -86,6 +88,46 @@ class RepositoryFood(GroupRepositoryGeneric[IngredientFoodOut, IngredientFoodMod
+         )
+         return self.session.execute(stmt).scalars().all()
+ 
++    def clean_up(self, created_until: datetime, confirm: bool) -> list[str]:
++        """
++        Deletes the foods of this group which nothing points to and which were created up to `created_until`.
++        Without `confirm` nothing is deleted. Returns the names of these foods in alphabetical order.
++        """
++        used_in_shopping_lists = (
++            select(ShoppingListItem.id)
++            .where(ShoppingListItem.food_id == IngredientFoodModel.id)
++            .correlate(IngredientFoodModel)
++            .exists()
++        )
++        stmt = (
++            select(IngredientFoodModel)
++            .filter(
++                IngredientFoodModel.created_at <= created_until,
++                ~IngredientFoodModel.ingredients.any(),
++                ~used_in_shopping_lists,
++                ~IngredientFoodModel.substitution_references.any(),
++                ~IngredientFoodModel.recipe_substitution_references.any(),
++                ~IngredientFoodModel.households_with_ingredient_food.any(),
++            )
++            .filter_by(**self._filter_builder())
++        )
++        foods = sorted(
++            self.session.execute(stmt).scalars().all(),
++            key=lambda food: (unidecode(food.name or "").casefold(), str(food.id)),
++        )
++        names = [food.name or "" for food in foods]
++
++        if confirm:
++            try:
++                for food in foods:
++                    self.session.delete(food)
++                self.session.commit()
++            except Exception:
++                self.session.rollback()
++                raise
++
++        return names
++
+     def _merge_substitutions(self, from_model: IngredientFoodModel, to_model: IngredientFoodModel) -> None:
+         """
+         Moves both directions of the merged-away food's substitutions onto the target.
+diff --git a/mealie/routes/unit_and_foods/foods.py b/mealie/routes/unit_and_foods/foods.py
+index 859b1d7..78b57b0 100644
+--- a/mealie/routes/unit_and_foods/foods.py
++++ b/mealie/routes/unit_and_foods/foods.py
+@@ -1,8 +1,13 @@
++from collections.abc import Callable
++from datetime import timedelta
+ from functools import cached_property
+ 
+-from fastapi import APIRouter, Depends, HTTPException
++from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
++from fastapi.exceptions import RequestValidationError
+ from pydantic import UUID4
+ 
++from mealie.db.models._model_utils.datetime import get_utc_now
++from mealie.lang.providers import get_locale_provider
+ from mealie.routes._base.base_controllers import BaseUserController
+ from mealie.routes._base.controller import controller
+ from mealie.routes._base.mixins import HttpRepo
+@@ -10,6 +15,8 @@ from mealie.routes._base.permissions import Perm, require
+ from mealie.routes._base.routers import MealieCrudRoute
+ from mealie.schema import mapper
+ from mealie.schema.recipe.recipe_ingredient import (
++    IngredientFoodCleanUp,
++    IngredientFoodCleanUpOut,
+     IngredientFoodCreate,
+     IngredientFoodMerge,
+     IngredientFoodOut,
+@@ -17,9 +24,34 @@ from mealie.schema.recipe.recipe_ingredient import (
+     IngredientFoodSave,
+ )
+ from mealie.schema.response.pagination import PaginationQuery
+-from mealie.schema.response.responses import SuccessResponse
++from mealie.schema.response.responses import ErrorResponse, SuccessResponse
+ 
+-router = APIRouter(prefix="/foods", tags=["Recipes: Foods"], route_class=MealieCrudRoute)
++# younger foods are left alone by the clean-up: somebody is probably still working on them
++CLEAN_UP_MIN_AGE = timedelta(days=14)
++
++
++class IngredientFoodRoute(MealieCrudRoute):
++    """Answers refused input of the clean-up with a sentence for people in detail.message"""
++
++    def get_route_handler(self) -> Callable:
++        original_route_handler = super().get_route_handler()
++        if not self.path.endswith("/clean-up"):
++            return original_route_handler
++
++        async def route_handler(request: Request) -> Response:
++            try:
++                return await original_route_handler(request)
++            except RequestValidationError as e:
++                translator = get_locale_provider(request.headers.get("accept-language"))
++                raise HTTPException(
++                    status.HTTP_422_UNPROCESSABLE_CONTENT,
++                    detail=ErrorResponse.respond(message=translator.t("food.invalid-clean-up-request")),
++                ) from e
++
++        return route_handler
++
++
++router = APIRouter(prefix="/foods", tags=["Recipes: Foods"], route_class=IngredientFoodRoute)
+ 
+ 
+ @controller(router)
+@@ -57,6 +89,27 @@ class IngredientFoodsController(BaseUserController):
+         """Returns a list of foods that are not used by any recipe"""
+         return self.repo.get_empty()
+ 
++    @router.post(
++        "/clean-up",
++        response_model=IngredientFoodCleanUpOut,
++        dependencies=[require(Perm.GROUP_ORGANIZE, "food.clean-up-permission-denied")],
++    )
++    def clean_up(self, data: IngredientFoodCleanUp | None = None):
++        """Deletes the foods which are not in use. Only names them unless `confirm` is true."""
++        confirm = data is not None and data.confirm
++        removed = self.repo.clean_up(get_utc_now() - CLEAN_UP_MIN_AGE, confirm)
++
++        if not removed:
++            raise HTTPException(
++                status.HTTP_409_CONFLICT,
++                detail=ErrorResponse.respond(message=self.t("food.nothing-to-clean-up")),
++            )
++
++        if confirm:
++            self.logger.info(f"Cleaned up {len(removed)} foods of group {self.group_id}")
++
++        return IngredientFoodCleanUpOut(removed=removed)
++
+     @router.put("/merge", response_model=SuccessResponse, dependencies=[require(Perm.GROUP_ORGANIZE)])
+     def merge_one(self, data: IngredientFoodMerge):
+         try:
+diff --git a/mealie/schema/recipe/__init__.py b/mealie/schema/recipe/__init__.py
+index 43edb79..d58f7b1 100644
+--- a/mealie/schema/recipe/__init__.py
++++ b/mealie/schema/recipe/__init__.py
+@@ -35,6 +35,8 @@ from .recipe_ingredient import (
+     IngredientConfidence,
+     IngredientFoodAlias,
+     IngredientFoodAliasCreate,
++    IngredientFoodCleanUp,
++    IngredientFoodCleanUpOut,
+     IngredientFoodCreate,
+     IngredientFoodMerge,
+     IngredientFoodOut,
+@@ -132,6 +134,8 @@ __all__ = [
+     "IngredientConfidence",
+     "IngredientFoodAlias",
+     "IngredientFoodAliasCreate",
++    "IngredientFoodCleanUp",
++    "IngredientFoodCleanUpOut",
+     "IngredientFoodCreate",
+     "IngredientFoodMerge",
+     "IngredientFoodOut",
+diff --git a/mealie/schema/recipe/recipe_ingredient.py b/mealie/schema/recipe/recipe_ingredient.py
+index e758b5e..af318e9 100644
+--- a/mealie/schema/recipe/recipe_ingredient.py
++++ b/mealie/schema/recipe/recipe_ingredient.py
+@@ -7,7 +7,7 @@ from fractions import Fraction
+ from typing import Any, ClassVar
+ from uuid import UUID, uuid4
+ 
+-from pydantic import UUID4, ConfigDict, Field, field_validator, model_validator
++from pydantic import UUID4, ConfigDict, Field, StrictBool, field_validator, model_validator
+ from sqlalchemy.orm import joinedload, selectinload
+ from sqlalchemy.orm.interfaces import LoaderOption
+ 
+@@ -537,6 +537,15 @@ class IngredientFoodMerge(MealieModel):
+     to_food: UUID4
+ 
+ 
++class IngredientFoodCleanUp(MealieModel):
++    confirm: StrictBool = False
++    """Without it nothing is deleted, the answer only names what would be"""
++
++
++class IngredientFoodCleanUpOut(MealieOutModel):
++    removed: list[str]
++
++
+ class IngredientUnitMerge(MealieModel):
+     from_unit: UUID4
+     to_unit: UUID4
+diff --git a/tests/integration_tests/test_route_permissions.py b/tests/integration_tests/test_route_permissions.py
+index 48a37bb..6a579b7 100644
+--- a/tests/integration_tests/test_route_permissions.py
++++ b/tests/integration_tests/test_route_permissions.py
+@@ -17,6 +17,7 @@ from tests.utils.fixture_schemas import TestUser
+ EXPECTED_ROUTE_PERMISSIONS: dict[Perm, set[str]] = {
+     Perm.GROUP_ORGANIZE: {
+         "POST    /api/foods",
++        "POST    /api/foods/clean-up",
+         "PUT     /api/foods/merge",
+         "PUT     /api/foods/{item_id}",
+         "DELETE  /api/foods/{item_id}",
+@@ -89,7 +90,10 @@ EXPECTED_ROUTE_PERMISSIONS: dict[Perm, set[str]] = {
+ 
+ 
+ # Routes which name the missing permission in their own words
+-ROUTE_MESSAGE_KEYS = {"POST    /api/households/cookbooks/{item_id}/copy": "cookbook.copy-permission-denied"}
++ROUTE_MESSAGE_KEYS = {
++    "POST    /api/foods/clean-up": "food.clean-up-permission-denied",
++    "POST    /api/households/cookbooks/{item_id}/copy": "cookbook.copy-permission-denied",
++}
+ 
+ 
+ def declared_route_permissions() -> dict[Perm, set[str]]:
+diff --git a/tests/integration_tests/user_group_tests/test_food_clean_up.py b/tests/integration_tests/user_group_tests/test_food_clean_up.py
+new file mode 100644
+index 0000000..13c46aa
+--- /dev/null
++++ b/tests/integration_tests/user_group_tests/test_food_clean_up.py
+@@ -0,0 +1,193 @@
++from datetime import UTC, datetime, timedelta
++from uuid import UUID
++
++import pytest
++from fastapi.testclient import TestClient
++
++from mealie.db.models.recipe.ingredient import IngredientFoodModel
++from mealie.lang.providers import get_locale_provider
++from mealie.schema.household.group_shopping_list import ShoppingListItemCreate, ShoppingListSave
++from mealie.schema.recipe.recipe import RecipeDraft
++from mealie.schema.recipe.recipe_ingredient import (
++    IngredientFoodOut,
++    IngredientFoodSave,
++    IngredientFoodSubstitutionCreate,
++    RecipeIngredient,
++    RecipeIngredientSubstitutionCreate,
++)
++from mealie.services.event_bus_service.event_bus_service import EventBusService
++from tests.utils import api_routes
++from tests.utils.factories import random_string
++from tests.utils.fixture_schemas import TestUser
++
++
++def make_food(user: TestUser, name: str | None = None, age_days: float = 30, **data) -> IngredientFoodOut:
++    repos = user.repos
++    food = repos.ingredient_foods.create(
++        IngredientFoodSave(group_id=user.group_id, name=name or random_string(), **data)
++    )
++    model = repos.session.get_one(IngredientFoodModel, food.id)
++    model.created_at = datetime.now(UTC) - timedelta(days=age_days)
++    repos.session.commit()
++    return food
++
++
++def make_recipe(user: TestUser, ingredient: RecipeIngredient) -> None:
++    user.repos.recipes.create(
++        RecipeDraft(
++            user_id=user.user_id,
++            group_id=user.group_id,
++            name=random_string(),
++            recipe_ingredient=[ingredient],
++        )
++    )
++
++
++def clean_up(api_client: TestClient, user: TestUser, body: dict | None = None):
++    return api_client.post(api_routes.foods_clean_up, json=body, headers=user.token)
++
++
++def food_exists(api_client: TestClient, user: TestUser, food_id: UUID) -> bool:
++    return api_client.get(api_routes.foods_item_id(food_id), headers=user.token).status_code == 200
++
++
++def test_clean_up_deletes_unused_foods(api_client: TestClient, unique_user_fn_scoped: TestUser):
++    user = unique_user_fn_scoped
++    foods = [make_food(user, name) for name in ["Zucchini", "apple", "Éclair"]]
++
++    response = clean_up(api_client, user, {"confirm": True})
++
++    assert response.status_code == 200
++    assert response.json() == {"removed": ["apple", "Éclair", "Zucchini"]}
++    assert not any(food_exists(api_client, user, food.id) for food in foods)
++
++
++@pytest.mark.parametrize("body", [None, {}, {"confirm": False}])
++def test_clean_up_without_confirm_deletes_nothing(
++    api_client: TestClient, unique_user_fn_scoped: TestUser, body: dict | None
++):
++    user = unique_user_fn_scoped
++    food = make_food(user)
++
++    response = clean_up(api_client, user, body)
++
++    assert response.status_code == 200
++    assert response.json() == {"removed": [food.name]}
++    assert food_exists(api_client, user, food.id)
++
++
++@pytest.mark.parametrize("confirm", ["true", 1])
++def test_clean_up_confirm_must_be_a_boolean(api_client: TestClient, unique_user_fn_scoped: TestUser, confirm):
++    user = unique_user_fn_scoped
++    food = make_food(user)
++
++    response = clean_up(api_client, user, {"confirm": confirm})
++
++    assert response.status_code == 422
++    assert response.json()["detail"]["message"] == get_locale_provider().t("food.invalid-clean-up-request")
++    assert food_exists(api_client, user, food.id)
++
++
++def test_clean_up_notifies_nobody(
++    api_client: TestClient, unique_user_fn_scoped: TestUser, monkeypatch: pytest.MonkeyPatch
++):
++    user = unique_user_fn_scoped
++    make_food(user)
++    events: list = []
++    monkeypatch.setattr(EventBusService, "dispatch", lambda self, *args, **kwargs: events.append(kwargs))
++
++    response = clean_up(api_client, user, {"confirm": True})
++
++    assert response.status_code == 200
++    assert not events
++
++
++def test_clean_up_keeps_foods_in_use(api_client: TestClient, unique_user_fn_scoped: TestUser):
++    user = unique_user_fn_scoped
++    repos = user.repos
++
++    in_recipe = make_food(user)
++    make_recipe(user, RecipeIngredient(food=in_recipe))
++
++    on_list = make_food(user)
++    shopping_list = repos.group_shopping_lists.create(
++        ShoppingListSave(name=random_string(), group_id=user.group_id, user_id=user.user_id)
++    )
++    repos.group_shopping_list_item.create(ShoppingListItemCreate(shopping_list_id=shopping_list.id, food_id=on_list.id))
++
++    food_substitute = make_food(user)
++    with_substitute = make_food(
++        user, substitutions=[IngredientFoodSubstitutionCreate(substitute_food_id=food_substitute.id)]
++    )
++
++    ingredient_substitute = make_food(user)
++    make_recipe(
++        user,
++        RecipeIngredient(
++            note=random_string(),
++            substitutions=[RecipeIngredientSubstitutionCreate(substitute_food_id=ingredient_substitute.id)],
++        ),
++    )
++
++    household = repos.households.get_one(user.household_id)
++    assert household
++    on_hand = make_food(user, households_with_ingredient_food=[household.slug])
++
++    used = [in_recipe, on_list, food_substitute, ingredient_substitute, on_hand]
++
++    response = clean_up(api_client, user, {"confirm": True})
++
++    # having a substitute of its own doesn't make a food used
++    assert response.json() == {"removed": [with_substitute.name]}
++    assert all(food_exists(api_client, user, food.id) for food in used)
++
++    # nothing names the substitute anymore
++    response = clean_up(api_client, user, {"confirm": True})
++    assert response.json() == {"removed": [food_substitute.name]}
++
++
++def test_clean_up_keeps_foods_younger_than_14_days(api_client: TestClient, unique_user_fn_scoped: TestUser):
++    user = unique_user_fn_scoped
++    old = make_food(user, age_days=14.01)
++    young = make_food(user, age_days=13.99)
++
++    response = clean_up(api_client, user, {"confirm": True})
++
++    assert response.json() == {"removed": [old.name]}
++    assert food_exists(api_client, user, young.id)
++
++
++def test_clean_up_leaves_other_groups_alone(api_client: TestClient, unique_user_fn_scoped: TestUser, g2_user: TestUser):
++    other_food = make_food(g2_user)
++    food = make_food(unique_user_fn_scoped)
++
++    response = clean_up(api_client, unique_user_fn_scoped, {"confirm": True})
++
++    assert response.json() == {"removed": [food.name]}
++    assert food_exists(api_client, g2_user, other_food.id)
++
++
++@pytest.mark.parametrize("confirm", [True, False])
++def test_clean_up_with_nothing_to_do(api_client: TestClient, unique_user_fn_scoped: TestUser, confirm: bool):
++    user = unique_user_fn_scoped
++    make_food(user, age_days=1)
++
++    response = clean_up(api_client, user, {"confirm": confirm})
++
++    assert response.status_code == 409
++    assert response.json()["detail"]["message"] == get_locale_provider().t("food.nothing-to-clean-up")
++
++
++def test_clean_up_requires_organize_permission(api_client: TestClient, unique_user_fn_scoped: TestUser):
++    user = unique_user_fn_scoped
++    food = make_food(user)
++    db_user = user.repos.users.get_one(user.user_id)
++    assert db_user
++    db_user.can_organize = False
++    user.repos.users.update(db_user.id, db_user)
++
++    response = clean_up(api_client, user, {"confirm": True})
++
++    assert response.status_code == 403
++    assert response.json()["detail"]["message"] == get_locale_provider().t("food.clean-up-permission-denied")
++    assert food_exists(api_client, user, food.id)
+diff --git a/tests/utils/api_routes/__init__.py b/tests/utils/api_routes/__init__.py
+index ce0bb5f..94f320e 100644
+--- a/tests/utils/api_routes/__init__.py
++++ b/tests/utils/api_routes/__init__.py
+@@ -61,6 +61,8 @@ comments = "/api/comments"
+ """`/api/comments`"""
+ foods = "/api/foods"
+ """`/api/foods`"""
++foods_clean_up = "/api/foods/clean-up"
++"""`/api/foods/clean-up`"""
+ foods_empty = "/api/foods/empty"
+ """`/api/foods/empty`"""
+ foods_merge = "/api/foods/merge"

@@ -1,0 +1,5 @@
+- Where a recipe has comments switched off, new comments are now refused too, also from other apps using the API ("Where comments are switched off, nobody writes").
+- The household's comment switch still only hides comments; it refuses nothing ("The recipe's comment switch closes writing, the household's only hides").
+- The app's comment box does not stop at 5000 characters: a longer comment is lost without any message ("After submitting").
+- Comments already stored with more than 5000 characters stay readable, but a change must bring them within the limit ("Comments are limited in length, timeline texts are not").
+- Not decided: answers are 5000 characters here but 3000 in the app; please answer in open.md ("Answering a comment: how long may an answer be?").

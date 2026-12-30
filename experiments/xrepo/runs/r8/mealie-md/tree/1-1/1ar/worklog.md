@@ -1,0 +1,1 @@
+- (minor) Review: my earlier note that the reordered schema exports caused import errors was wrong. The errors came from the missing PRODUCTION=false. The export order depends on the file system, so the generator output reorders household/__init__.py.

@@ -1,0 +1,8 @@
+# Work log
+
+- **Code generation: `json2ts` missing (major).** Ran `uv run --frozen python dev/code-generation/main.py`; it failed in the TypeScript step (`json2ts must be installed`), then `pnpm lint` failed because no files had been written. Wanted the generator to work on this workstation. Installed `json-schema-to-typescript@16.0.0` (the version in `mise.toml`) with npm into a temporary folder in the repo, ran the generator, deleted the folder. npm also wrote to its cache in the home directory.
+- **Code generation: unrelated drift (minor).** The generator reordered `mealie/schema/*/__init__.py` exports and rewrote `analytics.ts` and `meal-plan.ts` (the latter lacked the plan copy types on `main`). Reverted all of it; kept only what belongs to this change. `meal-plan.ts` is still stale in the repo.
+- **Code generation: needs environment (minor).** The routes step failed on a missing `PRODUCTION` setting; ran it with `PRODUCTION=false TESTING=true`. The `mealie/schema/user` module still failed to load in the type step for the same reason (nothing of this change is in it).
+- **No semgrep (minor).** `mise run py:semgrep` could not be run; semgrep is not installed.
+- **Scratch files outside the repo (minor).** Wrote a helper script and a test log to `/tmp` although the work was to stay in the repo; removed both.
+- **Rules conflict (major, guessed).** "A planned meal keeps its amount of food" needs the plan entries of all households that planned the shared recipe to change; "Groups and households are isolated" says a request changes nothing outside the requester's household. Followed the planned-meal rule and wrote the exception into the isolation rule and the meal plan's general file. The owner should confirm.

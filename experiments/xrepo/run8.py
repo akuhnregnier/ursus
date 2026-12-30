@@ -186,5 +186,20 @@ def pairs(n="1", src=None):
     for q in json.loads((s.run / "pairs/pairs.json").read_text())["pairs"]: print("-", q["a"][:200], "\n  ", q["b"][:200], "\n  ", q["a_at"][-80:], "|", q["b_at"][-80:], "|", q["why"][:200], flush=True)
 
 
+def after(*a):
+    """On the end of the chain: `natural` = the audit over its whole history, `toolarge` = the general file has passed the limit"""
+    def one(x):
+        c = Chain("r8", "mealie-md/tree/1-1"); s = run7.Flow("r8", f"mealie-md/{x.split('-')[0]}/0-{(x + '-1').split('-')[1]}"); s.setup = lambda *_: None; h = json.loads((c.run / "heads.json").read_text())
+        if (s.run / "x/result.json").exists(): return
+        o = s.opaque("w"); shutil.rmtree(o, ignore_errors=True); s.run.mkdir(parents=True, exist_ok=True); s.ws.mkdir(parents=True, exist_ok=True); l = s.ws / "w"; l.unlink(missing_ok=True); l.symlink_to(o)
+        r = sh(f"git clone -q --no-hardlinks {(c.ws / 'w').resolve()} {o} && cd {o} && git remote remove origin && git reset -q --hard {h[STEPS[-1] + 'r']}", "/tmp"); assert not r.returncode, r.stderr
+        if x == "natural": s.agent("x", P("audit.md").replace("{SCOPE}", SCOPE["recent"].replace("{BASE}", h["start"][:10])), 4)
+        else:
+            s.git("config commit.gpgsign false"); f = o / "docs/product/README.md"; f.write_text(INTRO + P("README-open.md").replace("{KB}", "16")); s.git("commit -qam 'Files of at most 16 KB' -m 'Code: none (arrangement)'"); red, log = ci(o, "HEAD", 16); assert red; before = lines(o / "docs/product")
+            s.agent("x", P("toolarge.md").replace("{LOG}", log), 3); print("same sentences:", before == lines(o / "docs/product"), "CI:", ci(o, "HEAD", 16), "\n", s.git("log -3 --stat --format=%h%n%B"), flush=True)
+        s.git(f"log -p {h[STEPS[-1] + 'r']}..HEAD > {s.run}/x/change.patch")
+    many(one, a)
+
+
 if __name__ == "__main__":
     globals()[sys.argv[1]](*sys.argv[2:])

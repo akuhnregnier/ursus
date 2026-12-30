@@ -1,0 +1,2 @@
+- (minor) Review: `json2ts` is not a project dependency. I installed it into a temporary folder, ran the `types` step, and removed the folder. Its `pnpm lint --fix` step still fails, so I kept only the `cookbook.ts` result. This replaces the first entry above.
+- (minor) Review: the `types` step also changes `meal-plan.ts`, which was already behind its schemas before this work. I left it for the owner of that change.

@@ -1,0 +1,3 @@
+1. "Merging foods moves recipes and shopping items to the target": a household with a checked item of the merged-away food now gets the target on hand (before, it could lose the mark). Keep this, or should a merge never set marks?
+2. "A shopping list as a whole belongs to whoever made it": with finishing open to everybody, no call refuses anyone under this rule today. Should renaming, deleting and label order get the check, or should the rule go?
+3. "A list shows a recipe while unchecked items draw on it": after a check and uncheck, removing the recipe keeps the item's quantity but takes the recipe off the list. Is that what you want?

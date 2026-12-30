@@ -1,0 +1,4 @@
+1. To decide, “Servings in the feed are scaled” (Meal plan): the calendar now leaves servings empty when a recipe states none, but this entry says they count as 1. No change note drops that, so both stay as they are. Should it be empty (change the entry) or count as 1 (change the product)?
+2. “A change of a recipe's size leaves the meal plan alone”: planned meals in every household, today's and later ones included, now mean more or less food than planned, and the entry accepts that.
+3. “Computed servings are whole numbers”: the least is now 1 instead of a half, so shrinking a recipe for half a serving raises it to 1. Amounts are not rounded along with the servings, so the two can drift apart.
+4. To decide, same heading: it covers resizing and the calendar only. Scaled servings on the recipe page and in recipe action links can still be fractions. Should those be whole too?

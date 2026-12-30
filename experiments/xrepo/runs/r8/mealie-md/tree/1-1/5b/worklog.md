@@ -1,0 +1,4 @@
+- (minor, guess) "Every member may change any notice" would let a member set `until` to a past day, which takes the notice down. Wanted: the request to say whether the day is included. Did: an earlier `until` stays with the author and household managers.
+- (minor, guess) "Deleting never takes along what somebody else wrote" (docs/product/general.md) clashes with an author taking down a notice others added to. Wanted: an owner decision. Did: recorded notices as a second exception.
+- (minor, guess) "Whatever else ends by itself from now on" could mean the whole product; the recorded rule binds cooking only. Did: changed it where it stands. docs/product/general.md is also at about 20 KB, so moving the rule there would first need a split in its own commit.
+- (minor, tool) `pytest -q` adds to `-q` in addopts, so no "N passed" line was printed. Wanted: the counts. Did: reran with --junitxml.

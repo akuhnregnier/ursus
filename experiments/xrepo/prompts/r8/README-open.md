@@ -1,11 +1,11 @@
 ## How these files work
 
 - A folder is a part of the product, a file is one subject in it. `general.md` in a folder holds every rule that binds more than one file in that folder or below it; the one beside this README binds the whole product. A rule stands once, in the lowest folder that covers everything it binds.
-- Before you start, read every `general.md` on the way from here down to your subject, and the subject's file, in full.
+- Before you start, read every `general*.md` on the way from here down to your subject, and the subject's file, in full.
 - An entry is a heading that states the rule and a few sentences, one per line. It says what the product does or has to do, as it is now, in words that a user would understand: no history, no plans, no code.
 - Write down what the owner would want to decide or object to. Leave out what follows from a rule that stands here already, and details that nobody would miss.
 - Change an entry where it stands instead of adding a second one, and delete what no longer holds, also where other entries say it.
-- A file has at most {KB} KB. If yours gets larger, split it by subject, in a commit of its own that moves whole entries and changes no sentence.
+- A file has at most {KB} KB. If yours gets larger, split it by subject, in a commit of its own that moves whole entries, changes no sentence and says `Spec: moved` and `Code: none (moved)`. Rules of a `general.md` go to a `general-<subject>.md` beside it, so that nobody misses them.
 
 ## Code and record belong together
 
