@@ -2,6 +2,11 @@
 
 Validate, inspect and edit spec graphs (`graph.json` + `nodes/`); Plan: `~/wiki/ursus-plan.md`; CLI reference: `~/wiki/ursus-cli-reference.md`; docs in `docs/` (MkDocs, separate owner).
 
+## The markdown form (replaces the graph; both stand side by side for now)
+- The product is `template/`. Before you change it, read `spec/README.md`: it says what ursus has to do and how code and spec are kept together. The rest of this file is about the graph.
+- `spec/README.md` is a copy of `template/spec/README.md`; CI compares them.
+- `sh tests/check.sh` tests every rule of the check (needs `lychee` and `markdownlint-cli2`). A new rule gets a case that is red with the fault and one that is green without it.
+
 ## Hard rules
 - No MCP, no UI code, no consumer-specific code. Consumers use `ursus-core` by pinned git rev: never edit them from here. ursus owns the behaviour (its golden data is the truth).
 - Core stays pure and lean: reuse crates (`serde_json` with `preserve_order`, `jsonschema`, `sha2`); add dependencies only when needed.
