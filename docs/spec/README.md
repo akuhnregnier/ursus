@@ -22,8 +22,11 @@ A sentence that mixes levels is split. If two entries collide, a decision gives 
 ## How these files work
 
 - A folder in `product/` is a part of the product, a file is one subject in it; the files in `technical/` are arranged by subject too. `general.md` in a folder holds everything that binds more than one file in that folder or below it. A statement stands once, in the lowest folder that covers everything it binds.
-- Before you start, read in full every `general*.md` on the way from `product/` and from `technical/` down to your subject, and the files of your subject.
+- Before you start, read in full every `general*.md` on the way from `product/` and from `technical/` down to your subject, and the files of your subject. Follow the links that lead to something your change touches.
 - A goal is one sentence. Any other entry is a heading that states it and a few sentences, one per line, as it is now: no history, no plans, no code. In `product/` a user would understand every word.
+- **Appendix:** every file may end with `## Appendix`, for what would interrupt the reading further up: long tables, complete lists, formats, calculations, examples. Each part has a `###` heading, and the entry that needs it says the main thing itself and links to it. A part binds like the entry that links to it, and says nothing that belongs to no entry.
+- **Links:** link to another entry instead of repeating it, above all from a general rule to its exception and back: `[except for guests](../guests.md#guests-only-read)`. A sentence has to make sense without following its links.
+- **Glossary:** if the product uses words in a sense of its own, `glossary.md` beside this file explains them, the only one in the repository: under `## Terms` a `###` heading for each word, and in one or two sentences what it means, but no rules. Link a word to it where a file first uses it, and use no second word for the same thing.
 - Write down what the owner would want to decide or object to, and of the decisions only those of question 4. Leave out what follows from an entry that stands here already, and details that nobody would miss.
 - Change an entry where it stands instead of adding a second one, and delete what no longer holds, also where other entries say it.
 - A file has at most 20 KB. If yours gets larger, split it by subject, in a commit of its own that moves whole entries, changes no sentence and says `Spec: moved` and `Code: none (moved)`. What a `general.md` can't hold goes to a `general-<subject>.md` beside it, so that nobody misses it.
@@ -44,8 +47,8 @@ After the merge these files have to be true for the code, and the code has to ke
 
 1. **Spec to code.** For every sentence that the change adds here or changes, find the code that does it, and the test that would fail if it didn't. Does it stand on its level?
 2. **Code to spec.** For every behaviour that the code adds or changes (who may, limits, order, defaults, what is left out, messages, side effects), find the sentence that states it, unless it is a detail that nobody would miss.
-3. **Changed entries.** Compare the old and the new wording of everything that stood here before, and read what was deleted, tests included. Does the request ask for the difference? If not, the entry stands and the code has to follow it. Only a decision may change without being asked for.
+3. **Changed entries.** Compare the old and the new wording of everything that stood here before, and read what was deleted, tests included. A new meaning of a word in the glossary changes every entry that uses it. Does the request ask for the difference? If not, the entry stands and the code has to follow it. Only a decision may change without being asked for.
 4. **Entries from elsewhere.** List the headings of all files, read each entry that could apply to the new code, and check the code against it.
 5. **Left behind.** Search for sentences that the change makes wrong and doesn't touch, and for entries that stand twice or contradict each other.
 
-The owner reads what changed in `product/` and under `## Constraints`, no code. Tell them in at most 8 lines what stands there now that the request didn't ask for, the most consequential first, each with its heading, and in one more line which decisions changed.
+The owner reads what changed in `product/`, in `glossary.md` and under `## Constraints` with what it links to, no code. Tell them in at most 8 lines what stands there now that the request didn't ask for, the most consequential first, each with its heading, and in one more line which decisions changed.

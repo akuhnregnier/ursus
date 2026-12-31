@@ -35,7 +35,7 @@ Code that breaks a rule or constraint without saying so in its commit isn't writ
 
 ### The audit is quiet
 
-It reads what changed since the last one, or the last eight days if nobody says, not the whole product.
+The [audit](../glossary.md#audit) reads what changed since the last one, or the last eight days if nobody says, not the whole product.
 If it finds nothing, it leaves no trace.
 It corrects only sentences that a commit made outdated on purpose. Everything else it asks.
 It never changes code.

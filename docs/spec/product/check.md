@@ -13,6 +13,10 @@ As a reviewer I want everything mechanical to be settled before I look, so that 
 A link in the spec to a file or heading that doesn't exist is an error.
 Addresses on the web aren't visited.
 
+### Every part of an appendix is linked
+
+A part that no [entry](../glossary.md#entry) links to is an error, because nobody would find it.
+
 ### The markdown is well formed
 
 A heading stands only once in a file.
@@ -25,6 +29,9 @@ A project can set another size.
 ### Every entry stands under a level
 
 Files with goals and rules may have no other main headings, and neither may files with constraints and decisions.
+The exception is an appendix, which has to come last.
+The glossary has only its terms, and an appendix if it needs one.
+What looks like a heading in a block of code is none.
 A file that belongs to neither side is an error.
 Whether an entry stands under the right one is judged by the review.
 
@@ -50,7 +57,8 @@ As long as `open.md` exists, the check fails.
 ### A move changes no sentence
 
 A commit that says `Spec: moved` fails if a sentence, the heading of an entry or its level is different afterwards.
-Only the headings that open a file may change.
+Only the headings that open a file and the paths in links may change.
+That a link leads to an entry with another name, or that a sentence goes to an appendix, is a change.
 
 ### When the check can't tell, it fails
 

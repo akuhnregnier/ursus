@@ -4,7 +4,7 @@ ursus is a way to keep the spec of a product as markdown files beside its code. 
 
 ## Goals
 
-As an owner I want to decide about my product by reading and editing short texts, so that I don't have to read code.
+As an [owner](../glossary.md#owner) I want to decide about my product by reading and editing short texts, so that I don't have to read code.
 
 As an owner I want agents to keep what I agreed on earlier, so that a new change doesn't quietly undo an old one.
 
@@ -16,7 +16,7 @@ As a project I want to try this and leave it again without a trace in my code.
 
 ### The spec has four levels that aren't mixed
 
-Goals say who wants what and why, rules what the product does as somebody outside notices it, constraints what every way of building it has to respect, and decisions how it is built and why.
+Its four [levels](../glossary.md#level) are kept apart: goals say who wants what and why, rules what the product does as somebody outside notices it, constraints what every way of building it has to respect, and decisions how it is built and why.
 Goals and rules stand apart from constraints and decisions, in folders of their own.
 Everything else about the implementation stands only in the code.
 
@@ -33,6 +33,12 @@ Where a prompt needs the project's tests or checks, it leaves it to the agent to
 ### Nothing in the code points to the spec
 
 A project's code gets no comments, ids or tags for the sake of the spec.
+
+### A file can be read without interruption
+
+Tables, complete lists, formats and examples may stand in an appendix at the end, linked from the entry that needs them.
+Entries link to each other instead of repeating each other.
+An optional glossary, one per repository, explains the words that a product uses in a sense of its own.
 
 ### The spec says what holds now
 
