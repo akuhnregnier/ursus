@@ -11,9 +11,9 @@ There is no command line to install, no server and no user interface.
 
 An agent doesn't have to remember it, and nobody has to look for it in a review.
 
-### The check runs on Linux and macOS
+### The check runs on Linux
 
-It needs nothing that only one of them has.
+Other systems aren't supported.
 
 ## Decisions
 
