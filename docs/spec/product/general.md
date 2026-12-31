@@ -25,6 +25,11 @@ Everything else about the implementation stands only in the code.
 An agent may change a decision by itself if everything above it is kept, and says so.
 Everything else it changes only if it was asked to, or asks.
 
+### Every change is held against all goals
+
+Before it starts, an agent reads every goal of the product, not only those of its subject.
+If a request goes against one, the owner hears which.
+
 ### It works with any language and framework
 
 Neither the instructions nor the check expect a certain tool, command or folder in a project, apart from the folder of the spec.
