@@ -2,11 +2,11 @@
 # Checks the spec of a pull request with git and two ordinary markdown tools (lychee, markdownlint-cli2).
 #   check-spec.sh BASE      BASE is what the change is compared with, such as origin/main
 # Settings, as environment variables:
-#   SPEC  the folder of the spec                                        (docs/spec)
+#   SPEC  the folder of the spec                                        (spec)
 #   CODE  what counts as code, as git pathspecs separated by spaces     (everything but markdown: ". :!*.md"; for one folder "app :!*.md")
 #   KB    the largest size of a file                                    (20)
 set -uf
-SPEC=${SPEC:-docs/spec}; CODE=${CODE:-. :!*.md}; KB=${KB:-20}; here=$(cd "$(dirname "$0")" && pwd); bad=0
+SPEC=${SPEC:-spec}; CODE=${CODE:-. :!*.md}; KB=${KB:-20}; here=$(cd "$(dirname "$0")" && pwd); bad=0
 no() { echo "$1"; bad=1; }
 stop() { echo "The check can't run: $1"; exit 2; }
 

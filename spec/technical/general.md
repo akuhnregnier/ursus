@@ -21,6 +21,10 @@ It needs nothing that only one of them has.
 
 Reason: started at the top of the project they pick up its settings for other markdown, and a list of files to ignore there would hide the spec without a word.
 
+### The spec doesn't stand in `docs/`
+
+Reason: what stands there is published by documentation tools and taken for background, but the spec binds the code.
+
 ### The levels are fixed headings
 
 Reason: then a search for headings can check them, and a move between levels shows.

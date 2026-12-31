@@ -4,7 +4,7 @@
 
 ### Spec
 
-The markdown files in `docs/spec/` that say what a product does and has to do, and what the code alone doesn't show about how it is built.
+The markdown files in `spec/` that say what a product does and has to do, and what the code alone doesn't show about how it is built.
 
 ### Owner
 

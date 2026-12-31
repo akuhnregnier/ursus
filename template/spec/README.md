@@ -39,7 +39,7 @@ A sentence that mixes levels is split. If two entries collide, a decision gives 
 
 After every change both are true. Work may start on either side, and the other one follows before the merge.
 
-The files don't say what is new or gone, git does: `git diff main...HEAD` shows what this branch has changed so far (with the name of your main branch), `git diff HEAD` what isn't committed yet, and `git log -p` in which order and why. Look at both before you start, for `docs/spec/` and for the code. A deleted sentence counts like a new one: what it said goes from the code too.
+The files don't say what is new or gone, git does: `git diff main...HEAD` shows what this branch has changed so far (with the name of your main branch), `git diff HEAD` what isn't committed yet, and `git log -p` in which order and why. Look at both before you start, for this folder and for the code. A deleted sentence counts like a new one: what it said goes from the code too.
 
 - **The spec moved first:** its difference is the request. Build what it says, and adjust the sentences elsewhere that it makes wrong.
 - **The code moved first:** write down what changed, on its level. But code is no proof of what was meant: where it breaks a rule or constraint that stands here and no commit message says that it goes, change neither, and ask the owner.

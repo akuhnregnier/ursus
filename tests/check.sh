@@ -3,7 +3,7 @@
 set -u
 check=$(cd "$(dirname "$0")/../template/ci" && pwd)/check-spec.sh; T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
 export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@localhost GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@localhost GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null
-S=docs/spec; P=$S/product
+S=spec; P=$S/product
 commit() { git add -A; git commit -qm "$1" ${2:+-m "$2"}; }
 entry() { printf '\n### %s\n\n%s\n' "$2" "$3" >> "$P/$1.md"; }
 start() { # a project with a spec, on a branch `work`
@@ -18,18 +18,18 @@ try() { # try NAME green|red|stop "WHAT IT SAYS" COMMANDS: BASE and ENV may be s
       out=$(env $ENV sh "$check" "$BASE" 2>&1); is=$?; case $2 in green) want=0;; red) want=1;; *) want=2;; esac
       if [ $is = $want ] && printf '%s' "$out" | grep -qF -- "$3"; then echo "ok   $1"; else echo "FAIL $1: exit $is, expected $want and \"$3\""; printf '%s\n' "$out" | sed 's/^/     /'; fi ) > "$T/$1.log" 2>&1 &
 }
-ignore='echo "{\"ignores\": [\"docs/**\"]}" > .markdownlint-cli2.jsonc; echo "exclude_path = [\"docs\"]" > lychee.toml; echo docs > .lycheeignore; echo docs/ > .gitignore; git add -f docs;'
+ignore='echo "{\"ignores\": [\"spec/**\"]}" > .markdownlint-cli2.jsonc; echo "exclude_path = [\"spec\"]" > lychee.toml; echo spec > .lycheeignore; echo spec/ > .gitignore; git add -f spec;'
 code='echo 2 > src/app;'; spec='entry orders "Orders have a number" "It never changes.";'
 
 try both            green "" "$code $spec commit both"
 try one-after-other green "" "$code commit code; $spec commit spec"
 try code-only       red "The code changed" "$code commit code"
-try spec-only       red "docs/spec changed and" "$spec commit spec"
+try spec-only       red "spec changed and" "$spec commit spec"
 try code-excused    green "" "$code commit typo 'Spec: none (typo)'"
 try spec-excused    green "" "$spec commit words 'Code: none (wording)'"
 try no-reason       red "The code changed" "$code commit typo 'Spec: none ()'"
 try one-of-two      red "The code changed" "$code commit typo 'Spec: none (typo)'; echo 3 > src/app; commit more"
-try excused-code    red "docs/spec changed and" "$code commit typo 'Spec: none (typo)'; $spec commit spec"
+try excused-code    red "spec changed and" "$code commit typo 'Spec: none (typo)'; $spec commit spec"
 try taken-back      green "" "$code commit code; echo 1 > src/app; commit back"
 try no-code         green "" "echo bye > README.md; commit readme"
 try instructions    green "" "echo More. >> $S/README.md; commit instructions"
@@ -80,16 +80,16 @@ linked="entry orders Taxes 'By [rate](#rates-per-country), in [euros](general.md
 try move-links      green "" "$linked $move $fix commit split $moved"
 try move-link-elsewhere red "only moves" "$linked $move sed 's/(general.md#prices-are-in-euros/(#orders-can-be-cancelled/' $P/sales/shop.md > x; mv x $P/sales/shop.md; commit split $moved"
 try move-to-appendix red "only moves" "$linked $move $fix sed '/^Until they/d' $P/sales/shop.md > x; mv x $P/sales/shop.md; printf '\nUntil they are sent.\n' >> $P/sales/shop.md; commit split $moved"
-try move-no-excuse  red "docs/spec changed and" "$move commit split 'Spec: moved'"
+try move-no-excuse  red "spec changed and" "$move commit split 'Spec: moved'"
 try move-is-no-spec red "The code changed" "$move commit split $moved; $code commit code"
 
 try unknown-base    stop "is unknown" "$code commit code; BASE=1111111111111111111111111111111111111111"
 try empty-base      stop "is unknown" "$code commit code; BASE="
 try no-common       stop "is unknown" "git switch -q --orphan other; mkdir -p $S src; echo '# S' > $S/README.md; echo 1 > src/app; commit other"
 try shallow         stop "history is incomplete" "$code commit code; git clone -q --depth 1 file://\$PWD clone; cd clone; BASE=HEAD"
-try no-spec         stop "there is no docs/spec/README.md" "rm -r $S; commit gone"
+try no-spec         stop "there is no spec/README.md" "rm -r $S; commit gone"
 try misspelled      stop "no file counts as code" "$code commit code; ENV=CODE=scr"
-try elsewhere       red "spec changed and" "git mv $S spec; commit move 'Code: none (moved)'; git branch -f main; printf '\n### More\n' >> spec/product/orders.md; commit spec; ENV=SPEC=spec"
+try elsewhere       red "docs/spec changed and" "mkdir docs; git mv $S docs/spec; commit move 'Code: none (moved)'; git branch -f main; printf '\n### More\n' >> docs/spec/product/orders.md; commit spec; ENV=SPEC=docs/spec"
 for tool in lychee markdownlint-cli2; do mkdir "$T/no-$tool"; for p in sh git dirname node lychee markdownlint-cli2; do [ $p = $tool ] || ln -s "$(command -v $p)" "$T/no-$tool/$p"; done; done
 try lychee-missing       stop "lychee is not installed" "ENV=PATH=$T/no-lychee"
 try markdownlint-missing stop "markdownlint-cli2 is not installed" "ENV=PATH=$T/no-markdownlint-cli2"

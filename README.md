@@ -2,7 +2,7 @@
 
 **ursus is turning from a graph into plain markdown.** The new form is in [template/](template): the spec of a product as markdown files beside its code, with a page of instructions, a check for CI and three prompts. It keeps four levels apart: goals, rules, constraints and decisions. The graph below stays until the new form has proven itself.
 
-To try it in a project, copy `template/skills/` to where your agent looks for skills (for Claude Code `.claude/skills/`) and ask it to use `ursus-adopt`, naming the path of `template/`. It copies the rest and writes the first spec. Then start a new session and ask it to check that spec with `ursus-adopt`. By hand: copy `template/docs/` and `template/ci/`, set up the job that [github-workflow.yml](template/ci/github-workflow.yml) shows, and point to `docs/spec/README.md` in the project's instructions for agents. What the check does stands in [check.md](docs/spec/product/check.md), its settings at the top of [check-spec.sh](template/ci/check-spec.sh).
+To try it in a project, copy `template/skills/` to where your agent looks for skills (for Claude Code `.claude/skills/`) and ask it to use `ursus-adopt`, naming the path of `template/`. It copies the rest and writes the first spec. Then start a new session and ask it to check that spec with `ursus-adopt`. By hand: copy `template/spec/` and `template/ci/`, set up the job that [github-workflow.yml](template/ci/github-workflow.yml) shows, and point to `spec/README.md` in the project's instructions for agents. What the check does stands in [check.md](spec/product/check.md), its settings at the top of [check-spec.sh](template/ci/check-spec.sh).
 
 ## The graph
 

@@ -39,6 +39,11 @@ Where a prompt needs the project's tests or checks, it leaves it to the agent to
 
 A project's code gets no comments, ids or tags for the sake of the spec.
 
+### The spec has a folder of its own
+
+It is `spec/` at the top of the project, beside the code and apart from the documentation.
+A project that needs that name for something else takes another one.
+
 ### A file can be read without interruption
 
 Tables, complete lists, formats and examples may stand in an appendix at the end, linked from the entry that needs them.
