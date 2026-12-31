@@ -47,7 +47,7 @@ An optional glossary, one per repository, explains the words that a product uses
 
 ### The spec says what holds now
 
-It holds no history, plans or status.
+It holds no history, plans or status: what is new or gone is seen in git.
 Questions to the owner are the exception: they stand in `open.md` until they are answered, and never reach the main branch.
 
 ### The owner reads differences of markdown
