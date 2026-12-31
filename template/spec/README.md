@@ -42,7 +42,7 @@ After every change both are true. Work may start on either side, and the other o
 The files don't say what is new or gone, git does: `git diff main...HEAD` shows what this branch has changed so far (with the name of your main branch), `git diff HEAD` what isn't committed yet, and `git log -p` in which order and why. Look at both before you start, for this folder and for the code. A deleted sentence counts like a new one: what it said goes from the code too.
 
 - **The spec moved first:** its difference is the request. Build what it says, and adjust the sentences elsewhere that it makes wrong.
-- **The code moved first:** write down what changed, on its level. But code is no proof of what was meant: where it breaks a rule or constraint that stands here and no commit message says that it goes, change neither, and ask the owner.
+- **The code moved first:** write down what changed, as the right kind of entry. But code is no proof of what was meant: where it breaks a rule or constraint that stands here and no commit message says that it goes, change neither, and ask the owner.
 - **Both moved:** take every difference by itself. The side that moved since both last agreed leads; `git log` shows which. Where both moved and disagree, don't choose, and ask the owner.
 - Questions to the owner go into `open.md` beside this file: a heading that names the entry, what it says, what the code does, and what each answer would mean, in a few lines without code. Only what this change raises and only what blocks it. CI stays red while the file exists. The owner answers in it; then carry the answers out and delete it.
 - A commit that rightly touches only one side says so on a line of its message: `Spec: none (<reason>)` or `Code: none (<reason>)`. It speaks for that commit only.
@@ -51,7 +51,7 @@ The files don't say what is new or gone, git does: `git diff main...HEAD` shows 
 
 After the merge these files have to be true for the code, and the code has to keep all of them, also what the change doesn't touch. Whoever made the change goes through it once more, as if somebody else had made it, in this order:
 
-1. **Spec to code.** For every sentence that the change adds here or changes, find the code that does it, and the test that would fail if it didn't. Does it stand on its level?
+1. **Spec to code.** For every sentence that the change adds here or changes, find the code that does it, and the test that would fail if it didn't. Is the sentence the right kind of entry (goal, rule, constraint or decision), by the questions under "Four levels"?
 2. **Code to spec.** For every behaviour that the code adds or changes (who may, limits, order, defaults, what is left out, messages, side effects), find the sentence that states it, unless it is a detail that nobody would miss.
 3. **Changed entries.** Compare the old and the new wording of everything that stood here before, and read what was deleted, tests included. A new meaning of a word in the glossary changes every entry that uses it. Does the request ask for the difference? If not, the entry stands and the code has to follow it. Only a decision may change without being asked for.
 4. **Entries from elsewhere.** List the headings of all files, read each entry that could apply to the new code, and check the code against it. Do the same with the goals of the whole product. If the request goes against one, tell the owner which.
