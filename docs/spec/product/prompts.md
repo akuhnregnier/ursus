@@ -15,6 +15,15 @@ As an owner I want to hear when code and spec drift apart, so that I don't have 
 What looks like a mistake in the code becomes a question to the owner, at most ten at a time.
 No code is changed.
 
+### The first spec contradicts none of its questions
+
+A sentence that a question puts in doubt stands in no entry until the owner has answered.
+
+### Somebody who didn't write the first spec checks it
+
+A new session gives every rule and constraint a verdict from the code.
+Rare cases that no owner would decide about don't become exceptions in the spec.
+
 ### The first spec doesn't invent reasons
 
 A goal, a constraint or the reason for a decision that the project doesn't state anywhere is a guess, and the owner is asked to confirm it.
