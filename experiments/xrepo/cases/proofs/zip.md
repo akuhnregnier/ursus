@@ -1,0 +1,1 @@
+Creating a recipe from an export zip is hardly used and goes: whoever wants to take a recipe along pastes its JSON. Remove POST /api/recipes/create/zip and everything on the server that only served it. Pasting a Mealie export, downloading recipes as a zip and the migrations stay as they are. Server only: the page in the web app goes in a change of its own.

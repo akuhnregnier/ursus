@@ -1,0 +1,1 @@
+Taking a whole recipe off a shopping list again goes: people delete or check off the items instead, and the numbers confused them. Remove POST /api/households/shopping/lists/{id}/recipe/{recipe_id}/delete and everything on the server that only served it. Adding recipes, and the recipes that a list shows, stay as they are. Server only: the web app follows in a change of its own.

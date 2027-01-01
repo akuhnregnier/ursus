@@ -1,0 +1,457 @@
+diff --git a/mealie/core/exceptions.py b/mealie/core/exceptions.py
+index c03e7e2..75d9652 100644
+--- a/mealie/core/exceptions.py
++++ b/mealie/core/exceptions.py
+@@ -63,6 +63,16 @@ class MealPlanEntriesChanged(Exception):
+     pass
+ 
+ 
++class UserOwnsRecipes(Exception):
++    """
++    This exception is raised when a user can't be deleted because they still own recipes.
++    """
++
++    def __init__(self, recipe_count: int):
++        self.recipe_count = recipe_count
++        super().__init__(f"User still owns {recipe_count} recipe(s)")
++
++
+ class OpenAIServiceError(Exception):
+     """
+     This exception is raised when there is an error communicating with OpenAI services.
+diff --git a/mealie/lang/messages/en-US.json b/mealie/lang/messages/en-US.json
+index 6e278ee..bdf54bd 100644
+--- a/mealie/lang/messages/en-US.json
++++ b/mealie/lang/messages/en-US.json
+@@ -93,7 +93,8 @@
+         "rate-limit-error": "The AI provider is rate limiting requests. Please wait a moment and try again",
+         "integrity-error": "Database integrity error",
+         "username-conflict-error": "This username is already taken",
+-        "email-conflict-error": "This email is already in use"
++        "email-conflict-error": "This email is already in use",
++        "user-owns-recipes": "This user still owns {count} recipe. Hand it over or delete it before deleting the user. | This user still owns {count} recipes. Hand them over or delete them before deleting the user."
+     },
+     "notifications": {
+         "generic-created": "{name} was created",
+diff --git a/mealie/repos/repository_users.py b/mealie/repos/repository_users.py
+index 7634b3f..3cbe26e 100644
+--- a/mealie/repos/repository_users.py
++++ b/mealie/repos/repository_users.py
+@@ -2,10 +2,11 @@ import random
+ import shutil
+ 
+ from pydantic import UUID4
+-from sqlalchemy import select, update
++from sqlalchemy import func, select
+ 
+ from mealie.assets import users as users_assets
+ from mealie.core.config import get_app_settings
++from mealie.core.exceptions import UserOwnsRecipes
+ from mealie.db.models.recipe.recipe import RecipeModel
+ from mealie.db.models.users.user_to_recipe import UserToRecipe
+ from mealie.schema.user.user import PrivateUser, UserRatingOut
+@@ -60,39 +61,19 @@ class RepositoryUsers(GroupRepositoryGeneric[PrivateUser, User]):
+                 # do not update the default user in demo mode
+                 return user_to_delete
+ 
+-        self._reassign_recipes(self._query_one(value, match_key))
++        recipe_count = self._count_owned_recipes(self._query_one(value, match_key))
++        if recipe_count:
++            raise UserOwnsRecipes(recipe_count)
++
+         entry = super().delete(value, match_key)
+         # Delete the user's directory
+         shutil.rmtree(PrivateUser.get_directory(value))
+         return entry
+ 
+-    def _reassign_recipes(self, user: User) -> None:
+-        """
+-        Gives the recipes of the user to another user of the group that holds each recipe.
+-        A recipe gets its household from its owner, so the query prefers a user of the same household.
+-        """
+-        stmt = select(RecipeModel.group_id).filter(RecipeModel.user_id == user.id).distinct()
+-        for group_id in self.session.execute(stmt).scalars().all():
+-            owner_stmt = (
+-                select(User)
+-                .filter(User.group_id == group_id, User.id != user.id)
+-                .order_by(
+-                    (User.household_id == user.household_id).desc().nulls_last(),
+-                    User.admin.desc().nulls_last(),
+-                    User.can_manage_household.desc().nulls_last(),
+-                    User.created_at.asc().nulls_last(),
+-                )
+-                .limit(1)
+-            )
+-            new_owner = self.session.execute(owner_stmt).scalars().one_or_none()
+-            if new_owner is None:
+-                continue
+-
+-            self.session.execute(
+-                update(RecipeModel)
+-                .where(RecipeModel.user_id == user.id, RecipeModel.group_id == group_id)
+-                .values(user_id=new_owner.id)
+-            )
++    def _count_owned_recipes(self, user: User) -> int:
++        # Counts in every group: a user who was moved still owns the recipes of the former group
++        stmt = select(func.count()).select_from(RecipeModel).where(RecipeModel.user_id == user.id)
++        return self.session.execute(stmt).scalar_one()
+ 
+     def get_by_username(self, username: str) -> PrivateUser | None:
+         stmt = select(User).filter(User.username == username)
+diff --git a/mealie/routes/admin/admin_management_users.py b/mealie/routes/admin/admin_management_users.py
+index d6be42f..a06afc3 100644
+--- a/mealie/routes/admin/admin_management_users.py
++++ b/mealie/routes/admin/admin_management_users.py
+@@ -4,6 +4,7 @@ from fastapi import APIRouter, Depends, HTTPException, status
+ from pydantic import UUID4
+ 
+ from mealie.core import security
++from mealie.core.exceptions import UserOwnsRecipes
+ from mealie.routes._base import BaseAdminController, controller
+ from mealie.routes._base.mixins import HttpRepo
+ from mealie.routes._base.permissions import forbidden
+@@ -72,7 +73,16 @@ class AdminUserManagementRoutes(BaseAdminController):
+ 
+     @router.delete("/{item_id}", response_model=UserOut)
+     def delete_one(self, item_id: UUID4):
+-        return self.mixins.delete_one(item_id)
++        try:
++            user = self.repo.delete(item_id)
++        except UserOwnsRecipes as ex:
++            message = self.t("exceptions.user-owns-recipes", count=ex.recipe_count)
++            raise HTTPException(status.HTTP_409_CONFLICT, ErrorResponse.respond(message=message)) from ex
++        except Exception as ex:
++            self.mixins.handle_exception(ex)
++
++        self.logger.info(f"Deleting item with id {item_id}")
++        return user
+ 
+     @router.post("/password-reset-token", response_model=PasswordResetToken, status_code=201)
+     def generate_token(self, email: ForgotPassword):
+diff --git a/spec/product/accounts/administration/managing-users-and-households.md b/spec/product/accounts/administration/managing-users-and-households.md
+index fe505b7..d9dab2f 100644
+--- a/spec/product/accounts/administration/managing-users-and-households.md
++++ b/spec/product/accounts/administration/managing-users-and-households.md
+@@ -75,9 +75,12 @@ When administrators edit their own account and change whether they are an admini
+ 
+ Verified by: integration test
+ 
+-#### A deleted user's recipes pass to another member of the group
++#### A user who owns recipes is not deleted
+ 
+-When a user is deleted, each of their recipes passes to another user of the group that holds it: one of the same household first, then an administrator, then a household manager, then the oldest account.
++As long as a user owns recipes, in any group, deleting them answers 409 and nothing is deleted.
++detail.message says how many recipes have to be handed over or deleted first.
++No recipe passes to somebody else by itself: people were surprised by recipes that were suddenly theirs.
++[In demo mode the default user](#in-demo-mode-the-default-user-cannot-be-changed) gets the usual demo answer instead.
+ 
+ Verified by: integration test
+ 
+diff --git a/spec/product/accounts/users/accounts-and-profiles.md b/spec/product/accounts/users/accounts-and-profiles.md
+index accfb87..3484481 100644
+--- a/spec/product/accounts/users/accounts-and-profiles.md
++++ b/spec/product/accounts/users/accounts-and-profiles.md
+@@ -67,10 +67,10 @@ They list, create, change and delete accounts of every group, cannot change thei
+ 
+ Verified by: integration test
+ 
+-#### Deleting an account keeps its recipes
++#### Deleting an account removes its access and picture
+ 
+-When an account is deleted, its recipes pass to another user of the recipe's group, preferably of the same household, then an administrator, then a household manager, then the oldest account.
+-Its API tokens, reset tokens and picture are removed.
++When an account is deleted, its API tokens, reset tokens and picture are removed.
++[An account that owns recipes is not deleted](../administration/managing-users-and-households.md#a-user-who-owns-recipes-is-not-deleted).
+ 
+ Verified by: integration test
+ 
+diff --git a/tests/integration_tests/admin_tests/test_admin_group_actions.py b/tests/integration_tests/admin_tests/test_admin_group_actions.py
+index 2afee51..852e75a 100644
+--- a/tests/integration_tests/admin_tests/test_admin_group_actions.py
++++ b/tests/integration_tests/admin_tests/test_admin_group_actions.py
+@@ -192,7 +192,18 @@ def test_admin_delete_group_with_recipes(session: Session, api_client: TestClien
+     response = api_client.post(api_routes.recipes, json={"name": random_string()}, headers=user.token)
+     assert response.status_code == 201
+ 
+-    response = api_client.delete(api_routes.admin_users_item_id(user.user_id), headers=admin_user.token)
++    # a user who owns recipes can't be deleted, but can be moved, which leaves the recipe in the group
++    new_group = api_client.post(api_routes.admin_groups, json={"name": random_string()}, headers=admin_user.token)
++    assert new_group.status_code == 201
++    new_household = api_client.post(
++        api_routes.admin_households,
++        json={"name": "Family", "groupId": new_group.json()["id"]},
++        headers=admin_user.token,
++    )
++    assert new_household.status_code == 201
++    user_data = api_client.get(api_routes.admin_users_item_id(user.user_id), headers=admin_user.token).json()
++    user_data |= {"group": new_group.json()["name"], "household": "Family"}
++    response = api_client.put(api_routes.admin_users_item_id(user.user_id), json=user_data, headers=admin_user.token)
+     assert response.status_code == 200
+ 
+     response = api_client.delete(api_routes.admin_groups_item_id(user.group_id), headers=admin_user.token)
+diff --git a/tests/integration_tests/admin_tests/test_admin_user_actions.py b/tests/integration_tests/admin_tests/test_admin_user_actions.py
+index 3056004..4a84bca 100644
+--- a/tests/integration_tests/admin_tests/test_admin_user_actions.py
++++ b/tests/integration_tests/admin_tests/test_admin_user_actions.py
+@@ -1,10 +1,14 @@
+ from datetime import UTC, datetime
+ 
++import pytest
+ from fastapi.testclient import TestClient
+ 
+ from mealie.core.config import get_app_settings
+ from mealie.db.models.users.users import AuthMethod
++from mealie.lang.providers import get_locale_provider
++from mealie.repos import repository_users
+ from mealie.schema.meal_plan.new_meal import PlanEntryCreate
++from mealie.schema.user import PrivateUser
+ from tests import utils
+ from tests.utils import api_routes
+ from tests.utils.factories import random_email, random_string
+@@ -176,9 +180,7 @@ def test_delete_user_with_multiple_mealplans_and_shopping_lists(
+     assert response.status_code == 200
+ 
+ 
+-def test_delete_user_with_rated_and_favorited_recipe(
+-    api_client: TestClient, admin_token, unique_user_fn_scoped: TestUser
+-):
++def test_delete_user_with_rated_and_favorited_recipe(api_client: TestClient, admin_token):
+     """
+     Regression test for https://github.com/mealie-recipes/mealie/issues/8121
+ 
+@@ -188,18 +190,22 @@ def test_delete_user_with_rated_and_favorited_recipe(
+     to both collections, so on user delete SQLAlchemy tried to delete the shared
+     secondary row twice and the second delete raised `StaleDataError`.
+     """
+-    response = api_client.post(api_routes.recipes, json={"name": random_string()}, headers=unique_user_fn_scoped.token)
++    group = _create_group(api_client, admin_token, [])
++    _, owner_token = _create_household_user(api_client, admin_token, group, "Family")
++    user_id, user_token = _create_household_user(api_client, admin_token, group, "Family")
++
++    response = api_client.post(api_routes.recipes, json={"name": random_string()}, headers=owner_token)
+     assert response.status_code == 201
+     slug = response.json()
+ 
+     response = api_client.post(
+-        api_routes.users_id_ratings_slug(unique_user_fn_scoped.user_id, slug),
++        api_routes.users_id_ratings_slug(user_id, slug),
+         json={"rating": 5, "isFavorite": True},
+-        headers=unique_user_fn_scoped.token,
++        headers=user_token,
+     )
+     assert response.status_code == 200
+ 
+-    response = api_client.delete(api_routes.admin_users_item_id(unique_user_fn_scoped.user_id), headers=admin_token)
++    response = api_client.delete(api_routes.admin_users_item_id(user_id), headers=admin_token)
+     assert response.status_code == 200
+ 
+ 
+@@ -228,121 +234,118 @@ def _create_group(api_client: TestClient, admin_token, households: list[str]) ->
+     return group
+ 
+ 
+-def test_delete_user_hands_recipes_to_household_member(api_client: TestClient, admin_token):
+-    """https://github.com/mealie-recipes/mealie/issues/3171"""
+-    group = _create_group(api_client, admin_token, ["Other"])
+-    _create_household_user(api_client, admin_token, group, "Other", admin=True)
+-    household_user_id, household_user_token = _create_household_user(api_client, admin_token, group, "Family")
+-    deleted_user_id, deleted_user_token = _create_household_user(api_client, admin_token, group, "Family")
+-
+-    response = api_client.post(api_routes.recipes, json={"name": random_string()}, headers=deleted_user_token)
++def _create_recipe(api_client: TestClient, token: dict) -> dict:
++    response = api_client.post(api_routes.recipes, json={"name": random_string()}, headers=token)
+     assert response.status_code == 201
+-    slug = response.json()
++    return api_client.get(api_routes.recipes_slug(response.json()), headers=token).json()
+ 
+-    response = api_client.post(api_routes.recipes, json={"name": random_string()}, headers=household_user_token)
+-    assert response.status_code == 201
+-    other_recipe = api_client.get(api_routes.recipes_slug(response.json()), headers=household_user_token).json()
+-    response = api_client.post(
+-        api_routes.comments,
+-        json={"recipeId": other_recipe["id"], "text": random_string()},
+-        headers=deleted_user_token,
+-    )
+-    assert response.status_code == 201
+-
+-    response = api_client.delete(api_routes.admin_users_item_id(deleted_user_id), headers=admin_token)
+-    assert response.status_code == 200
+-
+-    response = api_client.get(api_routes.recipes_slug(slug), headers=household_user_token)
+-    assert response.status_code == 200
+-    assert response.json()["userId"] == household_user_id
+ 
+-    response = api_client.get(api_routes.recipes_slug_comments(other_recipe["slug"]), headers=household_user_token)
+-    assert response.json() == []
++def _owns_recipes_message(count: int) -> str:
++    return get_locale_provider("en-US").t("exceptions.user-owns-recipes", count=count)
+ 
+ 
+-def test_delete_user_prefers_admin(api_client: TestClient, admin_token):
+-    """https://github.com/mealie-recipes/mealie/issues/3171"""
++def test_delete_user_who_owns_recipes_is_refused(api_client: TestClient, admin_token):
+     group = _create_group(api_client, admin_token, [])
+-    _create_household_user(api_client, admin_token, group, "Family")
+-    admin_id, admin_user_token = _create_household_user(api_client, admin_token, group, "Family", admin=True)
+-    deleted_user_id, deleted_user_token = _create_household_user(api_client, admin_token, group, "Family")
+-
+-    response = api_client.post(api_routes.recipes, json={"name": random_string()}, headers=deleted_user_token)
+-    assert response.status_code == 201
+-    slug = response.json()
+-
+-    response = api_client.post(api_routes.recipes, json={"name": random_string()}, headers=admin_user_token)
+-    assert response.status_code == 201
+-    other_recipe = api_client.get(api_routes.recipes_slug(response.json()), headers=admin_user_token).json()
++    other_id, other_token = _create_household_user(api_client, admin_token, group, "Family")
++    user_id, user_token = _create_household_user(api_client, admin_token, group, "Family")
++    first = _create_recipe(api_client, user_token)
++    second = _create_recipe(api_client, user_token)
++    other_recipe = _create_recipe(api_client, other_token)
+     response = api_client.post(
+-        api_routes.recipes_timeline_events,
+-        json={
+-            "recipeId": other_recipe["id"],
+-            "userId": deleted_user_id,
+-            "subject": random_string(),
+-            "eventType": "info",
+-        },
+-        headers=deleted_user_token,
++        api_routes.comments, json={"recipeId": other_recipe["id"], "text": random_string()}, headers=user_token
+     )
+     assert response.status_code == 201
+ 
+-    response = api_client.delete(api_routes.admin_users_item_id(deleted_user_id), headers=admin_token)
++    response = api_client.delete(api_routes.admin_users_item_id(user_id), headers=admin_token)
++    assert response.status_code == 409
++    message = response.json()["detail"]["message"]
++    assert message == _owns_recipes_message(2)
++    assert "2 recipes" in message
++
++    # nothing is deleted or handed over
++    assert api_client.get(api_routes.users_self, headers=user_token).status_code == 200
++    assert PrivateUser.get_directory(user_id).exists()
++    for recipe in [first, second]:
++        response = api_client.get(api_routes.recipes_slug(recipe["slug"]), headers=other_token)
++        assert response.json()["userId"] == user_id
++    response = api_client.get(api_routes.recipes_slug_comments(other_recipe["slug"]), headers=other_token)
++    assert len(response.json()) == 1
++
++    # one recipe is deleted, the other one handed over
++    response = api_client.delete(api_routes.recipes_slug(first["slug"]), headers=user_token)
+     assert response.status_code == 200
+ 
+-    response = api_client.get(api_routes.recipes_slug(slug), headers=admin_user_token)
+-    assert response.status_code == 200
+-    assert response.json()["userId"] == admin_id
+-
+-    response = api_client.get(
+-        api_routes.recipes_timeline_events,
+-        params={"queryFilter": f'recipe_id="{other_recipe["id"]}"', "perPage": -1},
+-        headers=admin_user_token,
+-    )
+-    assert [event["eventType"] for event in response.json()["items"]] == ["system"]
+-
+-
+-def test_delete_last_household_user_hands_recipes_to_group_member(api_client: TestClient, admin_token):
+-    """https://github.com/mealie-recipes/mealie/issues/3171"""
+-    group = _create_group(api_client, admin_token, ["Other"])
+-    other_household_user_id, other_household_user_token = _create_household_user(
+-        api_client, admin_token, group, "Other"
+-    )
+-    deleted_user_id, deleted_user_token = _create_household_user(api_client, admin_token, group, "Family")
+-
+-    response = api_client.post(api_routes.recipes, json={"name": random_string()}, headers=deleted_user_token)
+-    assert response.status_code == 201
+-    slug = response.json()
++    response = api_client.delete(api_routes.admin_users_item_id(user_id), headers=admin_token)
++    assert response.status_code == 409
++    message = response.json()["detail"]["message"]
++    assert message == _owns_recipes_message(1)
++    assert "1 recipe." in message
+ 
+-    response = api_client.delete(api_routes.admin_users_item_id(deleted_user_id), headers=admin_token)
++    response = api_client.patch(api_routes.recipes_slug(second["slug"]), json={"userId": other_id}, headers=user_token)
+     assert response.status_code == 200
+ 
+-    response = api_client.get(api_routes.recipes_slug(slug), headers=other_household_user_token)
++    response = api_client.delete(api_routes.admin_users_item_id(user_id), headers=admin_token)
+     assert response.status_code == 200
+-    assert response.json()["userId"] == other_household_user_id
++    response = api_client.get(api_routes.admin_users_item_id(user_id), headers=admin_token)
++    assert response.status_code == 404
+ 
+ 
+-def test_delete_moved_user_hands_recipes_to_member_of_recipe_group(api_client: TestClient, admin_token):
+-    """https://github.com/mealie-recipes/mealie/issues/3171"""
++def test_delete_moved_user_who_owns_recipes_in_former_group_is_refused(api_client: TestClient, admin_token):
+     old_group = _create_group(api_client, admin_token, [])
+-    old_group_user_id, old_group_user_token = _create_household_user(api_client, admin_token, old_group, "Family")
+-    deleted_user_id, deleted_user_token = _create_household_user(api_client, admin_token, old_group, "Family")
++    user_id, user_token = _create_household_user(api_client, admin_token, old_group, "Family")
++    _create_recipe(api_client, user_token)
+     new_group = _create_group(api_client, admin_token, [])
+-    _create_household_user(api_client, admin_token, new_group, "Family")
+ 
+-    response = api_client.post(api_routes.recipes, json={"name": random_string()}, headers=deleted_user_token)
+-    assert response.status_code == 201
+-    slug = response.json()
+-
+-    response = api_client.get(api_routes.admin_users_item_id(deleted_user_id), headers=admin_token)
+-    assert response.status_code == 200
++    response = api_client.get(api_routes.admin_users_item_id(user_id), headers=admin_token)
+     user = response.json() | {"group": new_group, "household": "Family"}
+-    response = api_client.put(api_routes.admin_users_item_id(deleted_user_id), json=user, headers=admin_token)
++    response = api_client.put(api_routes.admin_users_item_id(user_id), json=user, headers=admin_token)
+     assert response.status_code == 200
+     assert response.json()["group"] == new_group
+ 
+-    response = api_client.delete(api_routes.admin_users_item_id(deleted_user_id), headers=admin_token)
++    response = api_client.delete(api_routes.admin_users_item_id(user_id), headers=admin_token)
++    assert response.status_code == 409
++    assert response.json()["detail"]["message"] == _owns_recipes_message(1)
++
++
++def test_delete_default_user_with_recipes_in_demo_mode(
++    api_client: TestClient, admin_token, monkeypatch: pytest.MonkeyPatch
++):
++    group = _create_group(api_client, admin_token, [])
++    user_id, user_token = _create_household_user(api_client, admin_token, group, "Family")
++    _create_recipe(api_client, user_token)
++    monkeypatch.setattr(repository_users.settings, "IS_DEMO", True)
++    monkeypatch.setattr(PrivateUser, "is_default_user", property(lambda user: str(user.id) == user_id))
++
++    response = api_client.delete(api_routes.admin_users_item_id(user_id), headers=admin_token)
+     assert response.status_code == 200
++    assert api_client.get(api_routes.users_self, headers=user_token).status_code == 200
++
++
++def test_delete_user_removes_their_comments_and_timeline_events(api_client: TestClient, admin_token):
++    group = _create_group(api_client, admin_token, [])
++    _, owner_token = _create_household_user(api_client, admin_token, group, "Family")
++    user_id, user_token = _create_household_user(api_client, admin_token, group, "Family")
++    recipe = _create_recipe(api_client, owner_token)
+ 
+-    response = api_client.get(api_routes.recipes_slug(slug), headers=old_group_user_token)
++    response = api_client.post(
++        api_routes.comments, json={"recipeId": recipe["id"], "text": random_string()}, headers=user_token
++    )
++    assert response.status_code == 201
++    response = api_client.post(
++        api_routes.recipes_timeline_events,
++        json={"recipeId": recipe["id"], "userId": user_id, "subject": random_string(), "eventType": "info"},
++        headers=user_token,
++    )
++    assert response.status_code == 201
++
++    response = api_client.delete(api_routes.admin_users_item_id(user_id), headers=admin_token)
+     assert response.status_code == 200
+-    assert response.json()["userId"] == old_group_user_id
++
++    response = api_client.get(api_routes.recipes_slug_comments(recipe["slug"]), headers=owner_token)
++    assert response.json() == []
++    response = api_client.get(
++        api_routes.recipes_timeline_events,
++        params={"queryFilter": f'recipe_id="{recipe["id"]}"', "perPage": -1},
++        headers=owner_token,
++    )
++    assert [event["eventType"] for event in response.json()["items"]] == ["system"]

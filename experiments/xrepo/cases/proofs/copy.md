@@ -1,0 +1,1 @@
+When a stretch of the meal plan is copied, everybody uses the mode append. The other two go: POST /api/households/mealplans/copy no longer knows `mode`, the copies always follow what is there already, and the answer no longer has `skippedDays`. A `mode` that an older app still sends is ignored. Server only: the web app follows in a change of its own.
