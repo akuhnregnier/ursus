@@ -1,21 +1,47 @@
 # ursus
 
-ursus is tooling and documentation for **spec graphs**: a directed, typed graph of small specification nodes, stored as one JSON file per node, from which a system can be built and checked, mostly by AI agents.
+ursus keeps the spec of a product as plain markdown files beside its code.
 
-The format is the one defined by [oco-adam/specgraph](https://github.com/oco-adam/specgraph) (`specgraphVersion` `1.0.0`). ursus formalises it: its own JSON Schemas, a stand-alone integrity checker, and tooling to validate, vet and work with a graph. No MCP server is involved; agents use the command line and plain files.
+- **You** read and edit short texts about what the product does. You don't have to read code.
+- **Agents** read the spec before they change something, and change code and spec together.
+- **CI** checks what a machine can check: that links lead somewhere, that files stay small, and that code and spec don't change without each other.
 
-!!! note "Where the facts in these pages come from"
-    Every rule here is taken from the schemas and the checker/propagation code that ursus implements (`node.schema.json`, `graph.schema.json`, `check.rs`, `constraints.rs`) and from the golden test data recorded against upstream specgraph at commit `b93833d`. Where documentation of the format says more than the code enforces, the page says so.
+There is no command line to install, no server, and nothing in your code that points to the spec.
 
-## Start here
+## What a spec looks like
 
-| If you want to... | Read |
-|---|---|
-| understand why a graph and not a document | [Ethos](ethos.md) |
-| learn the vocabulary and the file layout | [Concepts](concepts.md) |
-| know which fields each node type needs | [Node types](node-types.md) |
-| know what each link means | [Edge types](edge-types.md) |
-| know which constraints apply to a node | [Constraints and propagation](constraints.md) |
-| decode a failing check | [Validation and error codes](validation.md) |
-| see complete small graphs | [Examples](examples/index.md) |
-| drive an agent from the graph | [Workflow with agents](workflow.md) |
+```text
+spec/
+  README.md      how the files work, for agents and people
+  glossary.md    optional: words with a meaning of their own
+  open.md        only while there are questions for you
+  product/       what the product does, and for whom
+  technical/     what every way of building it has to respect, and why it is built as it is
+```
+
+Every statement stands on one of four levels:
+
+| Level | Says | Example |
+|---|---|---|
+| Goal | who wants what, and what for | As a cook I want to see what is missing at home, so that I buy nothing twice. |
+| Rule | what the product does | A list shows its items within a second. |
+| Constraint | what every way of building it has to respect | It runs on one small server without internet. |
+| Decision | how it is built, and why | Prices are stored as whole cents. Reason: sums of fractions were off by one. |
+
+You decide about goals, rules and constraints. Whoever builds decides about decisions.
+
+An entry is a heading and a few sentences:
+
+```markdown
+### Guests only read
+
+A guest sees recipes and the meal plan of the household, and changes nothing.
+```
+
+The spec says what holds now. What is new or gone shows in git, and that is what you read in a pull request.
+
+## Where to go on
+
+- [Get started](start.md): bring ursus into a project.
+- [Everyday work](work.md): change something, read a change, and keep both sides true.
+- [The page of instructions](https://github.com/akuhnregnier/ursus/blob/main/template/spec/README.md): what agents are told, in full.
