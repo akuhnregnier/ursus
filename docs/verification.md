@@ -40,7 +40,7 @@ Names of tests, files and commands change while the rule stays, and the spec wou
 ## Who looks after it
 
 - **CI** checks that the line is there, that it uses one of the six kinds, and that a manual check gives its reason.
-- **The agent** chooses the kind, writes what is missing, and looks in its review whether the test would fail if the rule were broken.
-- **You** hear about every new manual check, with what to look at and where.
+- **The agent** chooses the kind for a new rule, unless you named one. It writes what is missing, and looks in its review whether the test would fail if the rule were broken.
+- **You** are asked before an existing rule gets a weaker kind or a manual check. You are told about a change to an equally strong or stronger kind, and about every manual check of a new rule, with what to look at and where.
 
 If the test that a line names is missing, the code has a gap, and the line stays as it is.

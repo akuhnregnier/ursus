@@ -12,7 +12,7 @@ If only one side moved, `ursus-sync` brings them together.
 
 ## Read a change
 
-Read what changed in `spec/product/`, in `spec/glossary.md` and under `## Constraints` in `spec/technical/`, with what it links to, as you read any other difference in a pull request. The agent adds at most eight lines on what stands there now that you didn't ask for, one line on changed decisions, and one on what you have to check by hand.
+Read what changed in `spec/product/`, in `spec/glossary.md` and under `## Constraints` in `spec/technical/`, with what it links to, as you read any other difference in a pull request. The agent adds at most eight lines on what stands there now that you didn't ask for, one line on changed decisions, and one on changed kinds of verification and what you have to check by hand.
 
 Questions for you stand in `spec/open.md`. The check fails until they are answered and the file is gone, so make it a required check if nothing may be merged before that.
 

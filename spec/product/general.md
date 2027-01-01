@@ -53,9 +53,10 @@ Verified by: manual check (only reading shows it): the instructions and prompts 
 
 So does a constraint, but neither names a test, a file or a command.
 The kinds are unit test, integration test, end-to-end test, measurement, static check and, as the last resort, manual check.
-The builder chooses the kind, and tells the owner what has to be checked by hand.
+For a new entry the builder chooses the kind, unless the owner named one, and tells the owner what has to be checked by hand.
+Later the builder may change it by itself only to one that notices at least the same faults, and says so. Anything weaker, or a manual check instead, needs the owner's consent.
 
-Verified by: integration test, manual check (only agents show it): whether the kind would notice the fault, and whether the owner hears about manual checks
+Verified by: integration test, manual check (only agents show it): whether the kind would notice the fault, whether the owner hears about manual checks, and whether they ask before they weaken a kind
 
 ### The spec has a folder of its own
 

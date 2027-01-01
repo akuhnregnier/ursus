@@ -53,7 +53,8 @@ Its last line, in a paragraph of its own, names the kind of verification that it
 - A manual check is the last resort. It says why, and what to look at: `Verified by: manual check (taste): the page looks calm on a phone`. It stands last, and long steps go into the appendix.
 - Name no test, file or command: they change while the rule stays.
 - The line says what the entry takes. If that test is missing, the code has a gap, and the line stays.
-- Whoever builds chooses the kind and may change it, but tells the owner about every new manual check.
+- For a new entry, whoever builds chooses the kind, unless the owner named one, and tells the owner about every manual check.
+- For an entry that stands here already, whoever builds may only change to a kind that would notice at least the same faults, and tells the owner. Before anything weaker, a kind left out, or a change to a manual check, ask the owner.
 
 ## Code and spec belong together
 
@@ -73,8 +74,8 @@ After the merge these files have to be true for the code, and the code has to ke
 
 1. **Spec to code.** For every sentence that the change adds here or changes, find the code that does it, and the test, measurement or check of the kind that the entry names, which would fail if it didn't. Write it if it is missing. Is the sentence the right kind of entry (goal, rule, constraint or decision), by the questions under "Four levels"?
 2. **Code to spec.** For every behaviour that the code adds or changes (who may, limits, order, defaults, what is left out, messages, side effects), find the sentence that states it, unless it is a detail that nobody would miss.
-3. **Changed entries.** Compare the old and the new wording of everything that stood here before, and read what was deleted, tests included. A new meaning of a word in the glossary changes every entry that uses it. Does the request ask for the difference? If not, the entry stands and the code has to follow it. Only a decision and the kind of verification may change without being asked for.
+3. **Changed entries.** Compare the old and the new wording of everything that stood here before, and read what was deleted, tests included. A new meaning of a word in the glossary changes every entry that uses it. Does the request ask for the difference? If not, the entry stands and the code has to follow it. Only a decision may change without being asked for, and the kind of verification only to one that is at least as strong.
 4. **Entries from elsewhere.** List the headings of all files, read each entry that could apply to the new code, and check the code against it. Do the same with the goals of the whole product. If the request goes against one, tell the owner which.
 5. **Left behind.** Search for sentences that the change makes wrong and doesn't touch, and for entries that stand twice or contradict each other.
 
-The owner reads what changed in `product/`, in `glossary.md` and under `## Constraints` with what it links to, no code. Tell them in at most 8 lines what stands there now that the request didn't ask for, the most consequential first, each with its heading, in one more line which decisions changed, and in another what they have to check by hand now, and where.
+The owner reads what changed in `product/`, in `glossary.md` and under `## Constraints` with what it links to, no code. Tell them in at most 8 lines what stands there now that the request didn't ask for, the most consequential first, each with its heading, in one more line which decisions changed, and in another which kinds of verification changed, and what they have to check by hand now, and where.
