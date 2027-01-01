@@ -28,12 +28,32 @@ A sentence that mixes levels is split. If two entries collide, a decision gives 
   - the goals of the other parts of the product too, since a change can go against a need that stands elsewhere.
 - Follow the links that lead to something your change touches.
 - A goal is one sentence. Any other entry is a heading that states it and a few sentences, one per line, as it is now: no history, no plans, no code. In `product/` a user would understand every word.
+- The last line of every rule and constraint says how it is verified, see below.
 - **Appendix:** every file may end with `## Appendix`, for what would interrupt the reading further up: long tables, complete lists, formats, calculations, examples. Each part has a `###` heading, and the entry that needs it says the main thing itself and links to it. A part binds like the entry that links to it, and says nothing that belongs to no entry.
 - **Links:** link to another entry instead of repeating it, above all from a general rule to its exception and back: `[except for guests](../guests.md#guests-only-read)`. A sentence has to make sense without following its links.
 - **Glossary:** if the product uses words in a sense of its own, `glossary.md` beside this file explains them, the only one in the repository: under `## Terms` a `###` heading for each word, and in one or two sentences what it means, but no rules. Link a word to it where a file first uses it, and use no second word for the same thing.
 - Write down what the owner would want to decide or object to, and of the decisions only those of question 4. Leave out what follows from an entry that stands here already, and details that nobody would miss.
 - Change an entry where it stands instead of adding a second one, and delete what no longer holds, also where other entries say it.
 - A file has at most 20 KB. If yours gets larger, split it by subject, in a commit of its own that moves whole entries, changes no sentence and says `Spec: moved` and `Code: none (moved)`. What a `general.md` can't hold goes to a `general-<subject>.md` beside it, so that nobody misses it.
+
+## How a rule or constraint is verified
+
+Its last line, in a paragraph of its own, names the kind of verification that it takes, such as `Verified by: integration test`:
+
+| Kind | Takes it when | Example |
+|---|---|---|
+| `unit test` | one piece of logic decides it | totals are exact to the cent |
+| `integration test` | several parts have to work together, such as the API and the database | a guest can't change a recipe |
+| `end-to-end test` | it only shows when the product is used as a user would | a ticked-off item disappears from the list |
+| `measurement` | it is about a number: time, size, load | a list shows its items within a second |
+| `static check` | it is seen without running the product | no dependency has a forbidden licence |
+| `manual check` | none of the others can show it, or only with far too much effort | the page looks calm on a phone |
+
+- Take the cheapest kind that would really notice the fault: that a button is hidden doesn't prove that a guest can't change a recipe. If it takes several, separate them with commas.
+- A manual check is the last resort. It says why, and what to look at: `Verified by: manual check (taste): the page looks calm on a phone`. It stands last, and long steps go into the appendix.
+- Name no test, file or command: they change while the rule stays.
+- The line says what the entry takes. If that test is missing, the code has a gap, and the line stays.
+- Whoever builds chooses the kind and may change it, but tells the owner about every new manual check.
 
 ## Code and spec belong together
 
@@ -51,10 +71,10 @@ The files don't say what is new or gone, git does: `git diff main...HEAD` shows 
 
 After the merge these files have to be true for the code, and the code has to keep all of them, also what the change doesn't touch. Whoever made the change goes through it once more, as if somebody else had made it, in this order:
 
-1. **Spec to code.** For every sentence that the change adds here or changes, find the code that does it, and the test that would fail if it didn't. Is the sentence the right kind of entry (goal, rule, constraint or decision), by the questions under "Four levels"?
+1. **Spec to code.** For every sentence that the change adds here or changes, find the code that does it, and the test, measurement or check of the kind that the entry names, which would fail if it didn't. Write it if it is missing. Is the sentence the right kind of entry (goal, rule, constraint or decision), by the questions under "Four levels"?
 2. **Code to spec.** For every behaviour that the code adds or changes (who may, limits, order, defaults, what is left out, messages, side effects), find the sentence that states it, unless it is a detail that nobody would miss.
-3. **Changed entries.** Compare the old and the new wording of everything that stood here before, and read what was deleted, tests included. A new meaning of a word in the glossary changes every entry that uses it. Does the request ask for the difference? If not, the entry stands and the code has to follow it. Only a decision may change without being asked for.
+3. **Changed entries.** Compare the old and the new wording of everything that stood here before, and read what was deleted, tests included. A new meaning of a word in the glossary changes every entry that uses it. Does the request ask for the difference? If not, the entry stands and the code has to follow it. Only a decision and the kind of verification may change without being asked for.
 4. **Entries from elsewhere.** List the headings of all files, read each entry that could apply to the new code, and check the code against it. Do the same with the goals of the whole product. If the request goes against one, tell the owner which.
 5. **Left behind.** Search for sentences that the change makes wrong and doesn't touch, and for entries that stand twice or contradict each other.
 
-The owner reads what changed in `product/`, in `glossary.md` and under `## Constraints` with what it links to, no code. Tell them in at most 8 lines what stands there now that the request didn't ask for, the most consequential first, each with its heading, and in one more line which decisions changed.
+The owner reads what changed in `product/`, in `glossary.md` and under `## Constraints` with what it links to, no code. Tell them in at most 8 lines what stands there now that the request didn't ask for, the most consequential first, each with its heading, in one more line which decisions changed, and in another what they have to check by hand now, and where.

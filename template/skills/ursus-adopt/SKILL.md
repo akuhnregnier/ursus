@@ -19,9 +19,10 @@ If the project already uses `spec/` for something else, such as its tests, take 
 4. **Then the other levels,** as the README tells them apart. Goals: one or two for each part. Constraints: what every way of building it has to respect, such as where it has to run. Decisions: only those that would be expensive to change or that somebody would undo for lack of the reason; most of what the code does is none.
 5. **Don't invent reasons.** Goals, constraints and the reasons of decisions rarely stand in the code. Take them from documents, comments and commit messages. Where you can only guess, write down your best guess and list all of these in one question in `spec/open.md`, so that the owner can confirm them at once.
 6. **Move what binds several files up** into the `general.md` that covers them. Where a part departs from it, the general entry has to say so.
-7. **Keep it readable.** Long tables, complete lists, formats and examples go into the appendix of their file, and the entry says the main thing and links there. If the product uses words in a sense of its own, or several words for the same thing, start `spec/glossary.md`. Link entries that belong together.
-8. **Write down only what holds today.** Where you know a case in which the code does something else, narrow the sentence until it is true or leave it out, even if it is plain what was meant. The spec promises nothing that the code doesn't keep.
-9. **Don't turn faults into rules either.** Code is no proof of what was meant. Where something looks like a mistake (two places that differ for no reason, a check that is missing in one of them, a test or document that says otherwise), keep it out of the entries and put it into `spec/open.md` as a question of its own, at most ten, the most consequential first. Say for each answer which sentence will then stand in the spec. Name the others in your report.
+7. **Say how each rule and constraint is verified,** as the README describes: the kind that it takes, also where the project has no such test yet. Count those for your report.
+8. **Keep it readable.** Long tables, complete lists, formats and examples go into the appendix of their file, and the entry says the main thing and links there. If the product uses words in a sense of its own, or several words for the same thing, start `spec/glossary.md`. Link entries that belong together.
+9. **Write down only what holds today.** Where you know a case in which the code does something else, narrow the sentence until it is true or leave it out, even if it is plain what was meant. The spec promises nothing that the code doesn't keep.
+10. **Don't turn faults into rules either.** Code is no proof of what was meant. Where something looks like a mistake (two places that differ for no reason, a check that is missing in one of them, a test or document that says otherwise), keep it out of the entries and put it into `spec/open.md` as a question of its own, at most ten, the most consequential first. Say for each answer which sentence will then stand in the spec. Name the others in your report.
 
 ## Check it
 
@@ -33,7 +34,7 @@ Last, take the questions in `open.md` one by one, also after you added one here,
 
 Then run `ci/check-spec.sh`: only the open questions may be left.
 
-Change no code. Commit the spec by itself and say `Code: none (first spec)`, and what you set up around it in another commit with `Spec: none (setup)`. Tell the owner in at most eight lines what is described, what isn't yet, how many of the twenty sentences were wrong, and what you weren't sure of. Then tell them that the check in a new session comes next.
+Change no code. Commit the spec by itself and say `Code: none (first spec)`, and what you set up around it in another commit with `Spec: none (setup)`. Tell the owner in at most eight lines what is described, what isn't yet, how many of the twenty sentences were wrong, how many rules lack the verification that they name, and what you weren't sure of. Then tell them that the check in a new session comes next.
 
 ## Check it again in a new session
 

@@ -36,6 +36,8 @@ An entry is a heading and a few sentences:
 ### Guests only read
 
 A guest sees recipes and the meal plan of the household, and changes nothing.
+
+Verified by: integration test
 ```
 
 The spec says what holds now. What is new or gone shows in git, and that is what you read in a pull request.
@@ -44,4 +46,5 @@ The spec says what holds now. What is new or gone shows in git, and that is what
 
 - [Get started](start.md): bring ursus into a project.
 - [Everyday work](work.md): change something, read a change, and keep both sides true.
+- [Verification](verification.md): how a rule says what kind of test it takes.
 - [The page of instructions](https://github.com/akuhnregnier/ursus/blob/main/template/spec/README.md): what agents are told, in full.

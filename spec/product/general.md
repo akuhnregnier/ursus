@@ -20,29 +20,49 @@ Its four [levels](../glossary.md#level) are kept apart: goals say who wants what
 Goals and rules stand apart from constraints and decisions, in folders of their own.
 Everything else about the implementation stands only in the code.
 
+Verified by: integration test, manual check (only agents show it): where they file statements of each kind
+
 ### The owner decides about goals, rules and constraints, the builder about decisions
 
 An agent may change a decision by itself if everything above it is kept, and says so.
 Everything else it changes only if it was asked to, or asks.
+
+Verified by: manual check (only agents show it): what they do with a request that goes against a rule, and what they tell the owner
 
 ### Every change is held against all goals
 
 Before it starts, an agent reads every goal of the product, not only those of its subject.
 If a request goes against one, the owner hears which.
 
+Verified by: manual check (only agents show it): whether they name a goal from another part that the request goes against
+
 ### It works with any language and framework
 
 Neither the instructions nor the check expect a certain tool, command or folder in a project, apart from the folder of the spec.
 Where a prompt needs the project's tests or checks, it leaves it to the agent to find them.
 
+Verified by: manual check (only reading shows it): the instructions, the prompts and the check, for anything that only some projects have
+
 ### Nothing in the code points to the spec
 
 A project's code gets no comments, ids or tags for the sake of the spec.
+
+Verified by: manual check (only reading shows it): the instructions and prompts ask for no such thing, and agents add none
+
+### A rule says what kind of verification it takes
+
+So does a constraint, but neither names a test, a file or a command.
+The kinds are unit test, integration test, end-to-end test, measurement, static check and, as the last resort, manual check.
+The builder chooses the kind, and tells the owner what has to be checked by hand.
+
+Verified by: integration test, manual check (only agents show it): whether the kind would notice the fault, and whether the owner hears about manual checks
 
 ### The spec has a folder of its own
 
 It is `spec/` at the top of the project, beside the code and apart from the documentation.
 A project that needs that name for something else takes another one.
+
+Verified by: integration test
 
 ### A file can be read without interruption
 
@@ -50,16 +70,24 @@ Tables, complete lists, formats and examples may stand in an appendix at the end
 Entries link to each other instead of repeating each other.
 An optional glossary, one per repository, explains the words that a product uses in a sense of its own.
 
+Verified by: integration test, manual check (only agents show it): whether long tables land in an appendix and are linked
+
 ### The spec says what holds now
 
 It holds no history, plans or status: what is new or gone is seen in git.
 Questions to the owner are the exception: they stand in `open.md` until they are answered, and never reach the main branch.
+
+Verified by: integration test, manual check (only agents show it): whether history or plans get into the entries
 
 ### The owner reads differences of markdown
 
 A person can follow everything they have to decide by reading what changed in the spec, without reading code.
 What nobody has to read, such as a move, is proven by the check.
 
+Verified by: integration test, manual check (it is about understanding): somebody who reads no code can decide by the difference alone
+
 ### A project owns its copy
 
 The files are copied, so a project may change them, and improvements don't arrive by themselves.
+
+Verified by: manual check (only reading shows it): nothing in the template depends on ursus after it was copied
