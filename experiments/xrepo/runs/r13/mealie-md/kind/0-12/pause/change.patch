@@ -1,0 +1,1084 @@
+diff --git a/mealie/alembic/versions/2026-12-31-00.00.00_5f0c2b9d7a41_add_user_paused.py b/mealie/alembic/versions/2026-12-31-00.00.00_5f0c2b9d7a41_add_user_paused.py
+new file mode 100644
+index 0000000..dbdb96e
+--- /dev/null
++++ b/mealie/alembic/versions/2026-12-31-00.00.00_5f0c2b9d7a41_add_user_paused.py
+@@ -0,0 +1,35 @@
++"""add user paused
++
++Revision ID: 5f0c2b9d7a41
++Revises: a136609cde0f
++Create Date: 2026-12-31 00:00:00.000000
++
++"""
++
++import sqlalchemy as sa
++from alembic import op
++
++import mealie.db.migration_types
++import mealie.db.models._model_utils.datetime
++
++# revision identifiers, used by Alembic.
++revision = "5f0c2b9d7a41"
++down_revision: str | None = "a136609cde0f"
++branch_labels: str | tuple[str, ...] | None = None
++depends_on: str | tuple[str, ...] | None = None
++
++
++def upgrade():
++    with op.batch_alter_table("users", schema=None) as batch_op:
++        batch_op.add_column(sa.Column("paused", sa.Boolean(), server_default=sa.false(), nullable=False))
++        batch_op.add_column(sa.Column("paused_changed_at", mealie.db.models._model_utils.datetime.NaiveDateTime()))
++        batch_op.add_column(sa.Column("paused_changed_by_id", mealie.db.migration_types.GUID()))
++        batch_op.add_column(sa.Column("paused_changed_by_name", sa.String()))
++
++
++def downgrade():
++    with op.batch_alter_table("users", schema=None) as batch_op:
++        batch_op.drop_column("paused_changed_by_name")
++        batch_op.drop_column("paused_changed_by_id")
++        batch_op.drop_column("paused_changed_at")
++        batch_op.drop_column("paused")
+diff --git a/mealie/core/dependencies/dependencies.py b/mealie/core/dependencies/dependencies.py
+index a9ecd33..954cde6 100644
+--- a/mealie/core/dependencies/dependencies.py
++++ b/mealie/core/dependencies/dependencies.py
+@@ -3,7 +3,7 @@ from collections.abc import Callable, Generator
+ from contextlib import contextmanager
+ from pathlib import Path
+ from shutil import rmtree
+-from uuid import uuid4
++from uuid import UUID, uuid4
+ 
+ import fastapi
+ import jwt
+@@ -15,8 +15,10 @@ from sqlalchemy.orm.session import Session
+ from mealie.core import root_logger
+ from mealie.core.config import get_app_dirs, get_app_settings
+ from mealie.core.security.tokens import ALGORITHM
+-from mealie.db.db_setup import generate_session
++from mealie.db.db_setup import generate_session, session_context
++from mealie.lang.providers import Translator, get_locale_provider
+ from mealie.repos.all_repositories import get_repositories
++from mealie.schema.response.responses import ErrorResponse
+ from mealie.schema.user import PrivateUser, TokenData
+ from mealie.schema.user.user import DEFAULT_INTEGRATION_ID, GroupOut
+ 
+@@ -125,7 +127,7 @@ def get_current_user(
+     # If we don't commit here, lazy-loads from user relationships will leave some table lock in postgres
+     # which can cause quite a bit of pain further down the line
+     session.commit()
+-    if user is None:
++    if user is None or user.paused:
+         raise credentials_exception
+ 
+     # A password change invalidates everything issued before it. Tokens minted before `iat` existed
+@@ -169,11 +171,30 @@ def validate_long_live_token(session: Session, client_token: str, user_id: str)
+         # and automation issuing many concurrent requests can then exhaust
+         # SQLAlchemy's connection pool.
+         session.commit()
+-        return user
+     except IndexError as e:
+         session.rollback()
+         raise HTTPException(status.HTTP_401_UNAUTHORIZED) from e
+ 
++    # every request checks, so the API tokens of a paused account work again once it is resumed
++    if user.paused:
++        raise credentials_exception
++
++    return user
++
++
++async def require_session(
++    token: str = Depends(get_auth_token),
++    current_user: PrivateUser = Depends(get_current_user),
++    translator: Translator = Depends(get_locale_provider),
++) -> None:
++    """Refuses API tokens, for calls that change how somebody gets into an account."""
++    # get_current_user has already verified the token
++    if jwt.decode(token, settings.SECRET, algorithms=[ALGORITHM]).get("long_token") is not None:
++        raise HTTPException(
++            status.HTTP_403_FORBIDDEN,
++            detail=ErrorResponse.respond(translator.t("exceptions.session-required")),
++        )
++
+ 
+ def validate_file_token(token: str | None = None) -> Path:
+     """
+@@ -193,12 +214,18 @@ def validate_file_token(token: str | None = None) -> Path:
+         # secret and decode fine here. Only tokens from create_file_token carry a path, so a missing
+         # or unusable claim is an invalid file token rather than a server error.
+         file_path = Path(payload["file"])
+-    except (PyJWTError, KeyError, TypeError) as e:
++        user_id = UUID(payload["user_id"])
++    except (PyJWTError, KeyError, TypeError, ValueError, AttributeError) as e:
+         raise HTTPException(
+             status_code=status.HTTP_401_UNAUTHORIZED,
+             detail="could not validate file token",
+         ) from e
+ 
++    with session_context() as session:
++        user = get_repositories(session, group_id=None, household_id=None).users.get_one(user_id)
++    if user is None or user.paused:
++        raise credentials_exception
++
+     if not file_path.exists():
+         raise HTTPException(status.HTTP_400_BAD_REQUEST)
+ 
+diff --git a/mealie/core/security/providers/auth_provider.py b/mealie/core/security/providers/auth_provider.py
+index fa8731d..30d9900 100644
+--- a/mealie/core/security/providers/auth_provider.py
++++ b/mealie/core/security/providers/auth_provider.py
+@@ -3,10 +3,13 @@ from datetime import timedelta
+ 
+ from sqlalchemy.orm.session import Session
+ 
++from mealie.core import root_logger
+ from mealie.core.security.tokens import create_access_token
+ from mealie.repos.all_repositories import get_repositories
+ from mealie.schema.user.user import PrivateUser
+ 
++logger = root_logger.get_logger("auth_provider")
++
+ 
+ class AuthProvider[T](metaclass=abc.ABCMeta):
+     """Base Authentication Provider interface"""
+@@ -21,13 +24,19 @@ class AuthProvider[T](metaclass=abc.ABCMeta):
+     def __subclasshook__(cls, __subclass: type) -> bool:
+         return hasattr(__subclass, "authenticate") and callable(__subclass.authenticate)
+ 
+-    def get_access_token(self, user: PrivateUser, remember_me: bool = False) -> tuple[str, timedelta]:
++    def get_access_token(self, user: PrivateUser, remember_me: bool = False) -> tuple[str, timedelta] | None:
+         """Mints a session token for a user who has just been authenticated.
+ 
++        Every way of signing in ends here, so this is where a paused account is turned away.
++
+         Every session lasts `TOKEN_TIME`. Remember-me decides whether the client keeps the token past
+         the end of the browser session, not how long it is valid for, so it travels on the token as
+         the `rme` claim for the client to act on — and survives refreshes intact.
+         """
++        if user.paused:
++            logger.warning("Refused a sign-in to the paused account %s", user.id)
++            return None
++
+         return create_access_token({"sub": str(user.id), "rme": remember_me})
+ 
+     def try_get_user(self, username: str) -> PrivateUser | None:
+diff --git a/mealie/core/security/providers/credentials_provider.py b/mealie/core/security/providers/credentials_provider.py
+index 14db5c6..072acb8 100644
+--- a/mealie/core/security/providers/credentials_provider.py
++++ b/mealie/core/security/providers/credentials_provider.py
+@@ -41,6 +41,12 @@ class CredentialsProvider(AuthProvider[CredentialsRequest]):
+         if user.login_attemps >= settings.SECURITY_MAX_LOGIN_ATTEMPTS or user.is_locked:
+             raise UserLockedOut()
+ 
++        if user.paused:
++            # answered like a wrong password, and not counted, so that the pause leaves no lock behind
++            self.verify_fake_password()
++            self._logger.warning("Refused a sign-in to the paused account %s", user.id)
++            return None
++
+         if not CredentialsProvider.verify_password(self.data.password, user.password):
+             user.login_attemps += 1
+             db.users.update(user.id, user)
+diff --git a/mealie/core/security/security.py b/mealie/core/security/security.py
+index 20ea81e..4757654 100644
+--- a/mealie/core/security/security.py
++++ b/mealie/core/security/security.py
+@@ -2,6 +2,7 @@ import secrets
+ from datetime import timedelta
+ from pathlib import Path
+ 
++from pydantic import UUID4
+ from sqlalchemy.orm.session import Session
+ 
+ from mealie.core import root_logger
+@@ -36,8 +37,10 @@ def get_auth_provider(session: Session, data: CredentialsRequestForm) -> AuthPro
+     return CredentialsProvider(session, credentials_request)
+ 
+ 
+-def create_file_token(file_path: Path) -> str:
+-    token, _ = create_access_token({"file": str(file_path)}, timedelta(minutes=30))
++def create_file_token(file_path: Path, user_id: UUID4) -> str:
++    """A short-lived download link for one file, which stops working if the account it was made for is paused"""
++    # "user_id" and not "sub", so that this token is never taken for a session token
++    token, _ = create_access_token({"file": str(file_path), "user_id": str(user_id)}, timedelta(minutes=30))
+     return token
+ 
+ 
+diff --git a/mealie/db/models/users/users.py b/mealie/db/models/users/users.py
+index a10550b..9909afb 100644
+--- a/mealie/db/models/users/users.py
++++ b/mealie/db/models/users/users.py
+@@ -2,7 +2,7 @@ import enum
+ from datetime import UTC, datetime
+ from typing import TYPE_CHECKING
+ 
+-from sqlalchemy import Boolean, Enum, ForeignKey, Integer, String, orm, select
++from sqlalchemy import Boolean, Enum, ForeignKey, Integer, String, orm, select, sql
+ from sqlalchemy.ext.associationproxy import AssociationProxy, association_proxy
+ from sqlalchemy.ext.hybrid import hybrid_property
+ from sqlalchemy.orm import Mapped, Session, mapped_column
+@@ -77,6 +77,13 @@ class User(SqlAlchemyBase, BaseMixins):
+     """Tokens issued before this are rejected. Set when the password changes, so that changing it
+     actually evicts whoever was already signed in."""
+ 
++    paused: Mapped[bool] = mapped_column(Boolean, default=False, server_default=sql.false(), nullable=False)
++    """Set by an administrator. Nobody gets into a paused account."""
++    # who last paused or resumed the account, and when. The name is kept here so that it outlasts that account
++    paused_changed_at: Mapped[datetime | None] = mapped_column(NaiveDateTime, default=None)
++    paused_changed_by_id: Mapped[GUID | None] = mapped_column(GUID, default=None)
++    paused_changed_by_name: Mapped[str | None] = mapped_column(String, default=None)
++
+     # Announcements
+     show_announcements: Mapped[bool] = mapped_column(Boolean, default=True)
+     last_read_announcement: Mapped[str | None] = mapped_column(String)
+@@ -127,9 +134,24 @@ class User(SqlAlchemyBase, BaseMixins):
+             "can_organize",
+             "group",
+             "household",
++            # only changed by pausing and resuming, never by an edit of the account
++            "paused",
++            "paused_changed_at",
++            "paused_changed_by_id",
++            "paused_changed_by_name",
+         }
+     )
+ 
++    @property
++    def pause_change(self) -> dict | None:
++        if self.paused_changed_at is None:
++            return None
++
++        return {
++            "changed_at": self.paused_changed_at,
++            "created_by": {"id": self.paused_changed_by_id, "full_name": self.paused_changed_by_name},
++        }
++
+     @hybrid_property
+     def group_slug(self) -> str:
+         return self.group.slug
+diff --git a/mealie/lang/messages/en-US.json b/mealie/lang/messages/en-US.json
+index 6e278ee..83eb5e9 100644
+--- a/mealie/lang/messages/en-US.json
++++ b/mealie/lang/messages/en-US.json
+@@ -93,7 +93,11 @@
+         "rate-limit-error": "The AI provider is rate limiting requests. Please wait a moment and try again",
+         "integrity-error": "Database integrity error",
+         "username-conflict-error": "This username is already taken",
+-        "email-conflict-error": "This email is already in use"
++        "email-conflict-error": "This email is already in use",
++        "session-required": "Sign in to do this. An API token is not enough",
++        "user-already-paused": "This account is already paused",
++        "user-not-paused": "This account is not paused",
++        "last-administrator": "This is the only administrator who can sign in, so the account can't be paused"
+     },
+     "notifications": {
+         "generic-created": "{name} was created",
+diff --git a/mealie/repos/repository_users.py b/mealie/repos/repository_users.py
+index 7634b3f..078972f 100644
+--- a/mealie/repos/repository_users.py
++++ b/mealie/repos/repository_users.py
+@@ -1,8 +1,9 @@
+ import random
+ import shutil
++from datetime import UTC, datetime
+ 
+ from pydantic import UUID4
+-from sqlalchemy import select, update
++from sqlalchemy import false, or_, select, update
+ 
+ from mealie.assets import users as users_assets
+ from mealie.core.config import get_app_settings
+@@ -11,6 +12,7 @@ from mealie.db.models.users.user_to_recipe import UserToRecipe
+ from mealie.schema.user.user import PrivateUser, UserRatingOut
+ 
+ from ..db.models.users import User
++from ..db.models.users.users import AuthMethod
+ from .repository_generic import GroupRepositoryGeneric
+ 
+ settings = get_app_settings()
+@@ -30,6 +32,32 @@ class RepositoryUsers(GroupRepositoryGeneric[PrivateUser, User]):
+ 
+         return self.schema.model_validate(entry)
+ 
++    def set_paused(self, id: UUID4, paused: bool, by: PrivateUser) -> PrivateUser:
++        entry = self._query_one(match_value=id)
++        if settings.IS_DEMO:
++            user_to_update = self.schema.model_validate(entry)
++            if user_to_update.is_default_user:
++                # do not update the default user in demo mode
++                return user_to_update
++
++        entry.paused = paused
++        entry.paused_changed_at = datetime.now(UTC)
++        entry.paused_changed_by_id = by.id
++        entry.paused_changed_by_name = by.full_name
++        self.session.commit()
++
++        return self.schema.model_validate(entry)
++
++    def has_other_admin_who_can_sign_in(self, id: UUID4) -> bool:
++        stmt = select(User.id).filter(
++            User.id != id,
++            User.admin,
++            User.paused == false(),
++            # only password sign-in is stopped by a lock
++            or_(User.locked_at == None, User.auth_method != AuthMethod.MEALIE),  # noqa E711
++        )
++        return self.session.execute(stmt.limit(1)).first() is not None
++
+     def create(self, user: PrivateUser | dict):  # type: ignore
+         new_user = super().create(user)
+ 
+diff --git a/mealie/routes/admin/admin_backups.py b/mealie/routes/admin/admin_backups.py
+index f3196f0..69a5cfd 100644
+--- a/mealie/routes/admin/admin_backups.py
++++ b/mealie/routes/admin/admin_backups.py
+@@ -63,7 +63,7 @@ class AdminBackupController(BaseAdminController):
+         if not file.exists():
+             raise not_found()
+ 
+-        return FileTokenResponse.respond(create_file_token(file))
++        return FileTokenResponse.respond(create_file_token(file, self.user.id))
+ 
+     @router.delete("/{file_name}", status_code=status.HTTP_200_OK, response_model=SuccessResponse)
+     def delete_one(self, file_name: str):
+diff --git a/mealie/routes/admin/admin_management_users.py b/mealie/routes/admin/admin_management_users.py
+index d6be42f..23b4002 100644
+--- a/mealie/routes/admin/admin_management_users.py
++++ b/mealie/routes/admin/admin_management_users.py
+@@ -4,13 +4,14 @@ from fastapi import APIRouter, Depends, HTTPException, status
+ from pydantic import UUID4
+ 
+ from mealie.core import security
++from mealie.core.dependencies.dependencies import require_session
+ from mealie.routes._base import BaseAdminController, controller
+ from mealie.routes._base.mixins import HttpRepo
+-from mealie.routes._base.permissions import forbidden
++from mealie.routes._base.permissions import forbidden, not_found
+ from mealie.schema.response.pagination import PaginationQuery
+ from mealie.schema.response.responses import ErrorResponse
+ from mealie.schema.user.auth import UnlockResults
+-from mealie.schema.user.user import UserIn, UserOut, UserPagination
++from mealie.schema.user.user import PrivateUser, UserIn, UserOut, UserPagination
+ from mealie.schema.user.user_passwords import ForgotPassword, PasswordResetToken
+ from mealie.services.user_services.password_reset_service import PasswordResetService
+ from mealie.services.user_services.user_service import UserService
+@@ -62,6 +63,35 @@ class AdminUserManagementRoutes(BaseAdminController):
+     def get_one(self, item_id: UUID4):
+         return self.mixins.get_one(item_id)
+ 
++    @router.post("/{item_id}/pause", response_model=UserOut, dependencies=[Depends(require_session)])
++    def pause_user(self, item_id: UUID4):
++        """Keeps everybody out of the account until it is resumed. Nothing of it is deleted"""
++        user = self._get_user_to_change(item_id)
++        if user.paused:
++            raise HTTPException(status.HTTP_409_CONFLICT, self._error("exceptions.user-already-paused"))
++        if user.admin and not self.repo.has_other_admin_who_can_sign_in(item_id):
++            raise HTTPException(status.HTTP_400_BAD_REQUEST, self._error("exceptions.last-administrator"))
++
++        return self.repo.set_paused(item_id, True, by=self.user)
++
++    @router.post("/{item_id}/resume", response_model=UserOut, dependencies=[Depends(require_session)])
++    def resume_user(self, item_id: UUID4):
++        """Lets the person use a paused account again"""
++        if not self._get_user_to_change(item_id).paused:
++            raise HTTPException(status.HTTP_409_CONFLICT, self._error("exceptions.user-not-paused"))
++
++        return self.repo.set_paused(item_id, False, by=self.user)
++
++    def _get_user_to_change(self, item_id: UUID4) -> PrivateUser:
++        user = self.repo.get_one(item_id)
++        if user is None:
++            raise not_found(self.t("exceptions.no-entry-found"))
++
++        return user
++
++    def _error(self, key: str) -> dict:
++        return ErrorResponse.respond(self.t(key))
++
+     @router.put("/{item_id}", response_model=UserOut)
+     def update_one(self, item_id: UUID4, data: UserOut):
+         # Prevent self demotion
+diff --git a/mealie/routes/recipe/bulk_actions.py b/mealie/routes/recipe/bulk_actions.py
+index 5de71f8..9794878 100644
+--- a/mealie/routes/recipe/bulk_actions.py
++++ b/mealie/routes/recipe/bulk_actions.py
+@@ -90,7 +90,7 @@ class RecipeBulkActionsController(BaseUserController):
+             raise HTTPException(404, "export not found")
+ 
+         path = Path(export.path).resolve()
+-        return {"fileToken": create_file_token(path)}
++        return {"fileToken": create_file_token(path, self.user.id)}
+ 
+     @router.get("/export", response_model=list[GroupDataExport])
+     def get_exported_data(self):
+diff --git a/mealie/schema/user/__init__.py b/mealie/schema/user/__init__.py
+index c5a4f8f..5fc9ccd 100644
+--- a/mealie/schema/user/__init__.py
++++ b/mealie/schema/user/__init__.py
+@@ -23,6 +23,8 @@ from .user import (
+     LongLiveTokenIn,
+     LongLiveTokenInDB,
+     LongLiveTokenOut,
++    PauseAuthor,
++    PauseChange,
+     PrivateUser,
+     UserBase,
+     UserIn,
+@@ -53,6 +55,12 @@ __all__ = [
+     "Token",
+     "TokenData",
+     "UnlockResults",
++    "ForgotPassword",
++    "PasswordResetToken",
++    "PasswordResetTokenSave",
++    "PrivatePasswordResetToken",
++    "ResetPassword",
++    "ValidateResetToken",
+     "ChangePassword",
+     "CreateToken",
+     "DeleteTokenResponse",
+@@ -66,6 +74,8 @@ __all__ = [
+     "LongLiveTokenIn",
+     "LongLiveTokenInDB",
+     "LongLiveTokenOut",
++    "PauseAuthor",
++    "PauseChange",
+     "PrivateUser",
+     "UserBase",
+     "UserIn",
+@@ -77,10 +87,4 @@ __all__ = [
+     "UserRatingUpdate",
+     "UserRatings",
+     "UserSummary",
+-    "ForgotPassword",
+-    "PasswordResetToken",
+-    "PasswordResetTokenSave",
+-    "PrivatePasswordResetToken",
+-    "ResetPassword",
+-    "ValidateResetToken",
+ ]
+diff --git a/mealie/schema/user/user.py b/mealie/schema/user/user.py
+index 26a15aa..03dc848 100644
+--- a/mealie/schema/user/user.py
++++ b/mealie/schema/user/user.py
+@@ -172,6 +172,18 @@ class UserIn(UserBase):
+     password: str
+ 
+ 
++class PauseAuthor(MealieOutModel):
++    id: UUID4
++    full_name: str | None = None
++    model_config = ConfigDict(from_attributes=True)
++
++
++class PauseChange(MealieOutModel):
++    changed_at: datetime
++    created_by: PauseAuthor
++    model_config = ConfigDict(from_attributes=True)
++
++
+ class UserOut(UserBase, MealieOutModel):
+     id: UUID4
+     group: str
+@@ -182,6 +194,9 @@ class UserOut(UserBase, MealieOutModel):
+     household_slug: str
+     tokens: list[LongLiveTokenOut] | None = None
+     cache_key: str
++    paused: bool = False
++    pause_change: PauseChange | None = None
++    """The last pause or resume"""
+     model_config = ConfigDict(from_attributes=True)
+ 
+     @property
+diff --git a/mealie/services/backups_v2/alchemy_exporter.py b/mealie/services/backups_v2/alchemy_exporter.py
+index 4d8d4c0..4965793 100644
+--- a/mealie/services/backups_v2/alchemy_exporter.py
++++ b/mealie/services/backups_v2/alchemy_exporter.py
+@@ -66,6 +66,7 @@ class AlchemyExporter(BaseService):
+         "last_made",
+         "completed_date",
+         "tokens_valid_after",
++        "paused_changed_at",
+     }
+     """Column names restored back into datetimes. Anything stored as a `NaiveDateTime` and missing
+     here comes back from a backup as a string; `test_every_datetime_column_survives_a_backup` guards
+diff --git a/mealie/services/user_services/password_reset_service.py b/mealie/services/user_services/password_reset_service.py
+index b31b783..f5b2e53 100644
+--- a/mealie/services/user_services/password_reset_service.py
++++ b/mealie/services/user_services/password_reset_service.py
+@@ -57,6 +57,10 @@ class PasswordResetService(BaseService):
+     def send_reset_email(self, email: str, accept_language: str | None = None) -> None:
+         """Never raises: callers run this in the background and must not leak account existence."""
+         try:
++            user = self.db.users.get_one(email, "email", any_case=True)
++            if user and user.paused:
++                return
++
+             token_entry = self.generate_reset_token(email)
+             if token_entry is None:
+                 return
+@@ -76,6 +80,10 @@ class PasswordResetService(BaseService):
+             raise HTTPException(status.HTTP_400_BAD_REQUEST, "Invalid token")
+ 
+         user = self.db.users.get_one(token_entry.user_id)
++        if user.paused:
++            self.logger.error("failed to reset password: account %s is paused", user.id)
++            raise HTTPException(status.HTTP_400_BAD_REQUEST, "Invalid token")
++
+         # Update Password
+         password_hash = hash_password(new_password)
+ 
+diff --git a/spec/product/accounts/administration/managing-users-and-households.md b/spec/product/accounts/administration/managing-users-and-households.md
+index fe505b7..eb10422 100644
+--- a/spec/product/accounts/administration/managing-users-and-households.md
++++ b/spec/product/accounts/administration/managing-users-and-households.md
+@@ -266,6 +266,58 @@ No e-mail is sent for it.
+ 
+ Verified by: integration test
+ 
++### Pausing accounts
++
++An administrator keeps everybody out of an account for a while, without deleting it.
++
++Verified by: integration test
++
++#### Nobody gets into a paused account
++
++While an account is paused, no way of signing in opens it, and nothing handed out before works: sessions, API tokens, download links and password reset links.
++Its sessions and API tokens answer 401, signing in answers 401 like a wrong password, and a reset link answers 400.
++An account that was already [locked](../users/sign-in-and-sessions.md#repeated-wrong-passwords-lock-the-account) still answers a password sign-in with 423.
++Asking for a reset link is answered as always, but none is sent.
++
++Verified by: integration test
++
++#### Resuming gives the account back as it was
++
++After resuming, the person signs in as before, and API tokens from before the pause work again.
++So do sessions, download links and reset links from before that have not run out meanwhile.
++Passwords tried during the pause count nothing towards [the lock](../users/sign-in-and-sessions.md#repeated-wrong-passwords-lock-the-account).
++
++Verified by: integration test
++
++#### A pause leaves what the person made
++
++Everything the person made or planned, and every link they shared, stays and works as before for everybody else.
++
++Verified by: integration test
++
++#### Administrators pause and resume with a session
++
++POST /api/admin/users/{id}/pause and /resume answer with the account, whose paused says whether it is paused.
++Pausing a paused account, or resuming one that is not, answers 409, and an unknown id 404.
++An API token is answered 403, since [it must not change who gets into an account](../users/general.md#an-api-token-cannot-take-over-the-account).
++Editing the account neither pauses nor resumes it.
++In demo mode [the default user](#in-demo-mode-the-default-user-cannot-be-changed) stays as it is.
++
++Verified by: integration test
++
++#### The last administrator who can sign in cannot be paused
++
++Pausing an administrator, oneself included, answers 400 and changes nothing unless another administrator is left who is neither paused nor, with a Mealie password, locked.
++
++Verified by: integration test
++
++#### The household's members list shows a pause
++
++Each account in the answers carries paused and, once it was paused, pauseChange with changedAt and createdBy: when it was last paused or resumed, and by whom.
++So whoever may manage the members of the household sees in their list what an administrator did, who it was and when.
++
++Verified by: integration test
++
+ ### User management pages
+ 
+ Administrators list, create, edit, delete, unlock and invite users in the web app.
+diff --git a/spec/product/accounts/users/general.md b/spec/product/accounts/users/general.md
+index 2f835bd..7411fce 100644
+--- a/spec/product/accounts/users/general.md
++++ b/spec/product/accounts/users/general.md
+@@ -31,7 +31,7 @@ Verified by: integration test
+ 
+ ### Sign-in and recovery answers don't say whether an account exists
+ 
+-Password sign-in answers a wrong password, an unknown name and an account of another sign-in method with the same 401, and asking for a reset link answers alike for every address.
++Password sign-in answers a wrong password, an unknown name, an account of another sign-in method and a [paused account](../administration/managing-users-and-households.md#nobody-gets-into-a-paused-account) with the same 401, and asking for a reset link answers alike for every address.
+ A locked account is the exception: it answers 423, and registration answers 409 for a taken username or email.
+ 
+ Verified by: integration test
+diff --git a/spec/product/accounts/users/sign-in-and-sessions.md b/spec/product/accounts/users/sign-in-and-sessions.md
+index 3fb4327..ab01b19 100644
+--- a/spec/product/accounts/users/sign-in-and-sessions.md
++++ b/spec/product/accounts/users/sign-in-and-sessions.md
+@@ -49,7 +49,7 @@ Verified by: integration test
+ 
+ #### Repeated wrong passwords lock the account
+ 
+-Each wrong password for a Mealie account counts; a successful sign-in resets the count.
++Each wrong password for a Mealie account counts, except while it is [paused](../administration/managing-users-and-households.md#resuming-gives-the-account-back-as-it-was); a successful sign-in resets the count.
+ At SECURITY_MAX_LOGIN_ATTEMPTS (default 5) the account is locked and password sign-in answers 423, also with the right password.
+ After SECURITY_USER_LOCKOUT_TIME hours (default 24) the hourly task releases it and resets the count.
+ An administrator can release expired locks, or with force all locks.
+@@ -77,7 +77,7 @@ Verified by: integration test
+ 
+ Asking at /api/users/forgot-password answers the same whether or not the address belongs to an account, also when sending fails; the token and the mail are made after the response.
+ The account of that address (any letter case) gets a link with a reset token, which replaces its earlier ones.
+-LDAP accounts get none.
++LDAP accounts and [paused accounts](../administration/managing-users-and-households.md#nobody-gets-into-a-paused-account) get none.
+ 
+ Verified by: integration test
+ 
+@@ -85,7 +85,7 @@ Verified by: integration test
+ 
+ A reset token sets a new password at /api/users/reset-password within PASSWORD_RESET_TOKEN_TIME hours (default and minimum 1).
+ Using it removes all reset tokens of the account.
+-An unknown, used or expired token answers 400 and changes nothing.
++An unknown, used or expired token, or one of a [paused account](../administration/managing-users-and-households.md#nobody-gets-into-a-paused-account), answers 400 and changes nothing.
+ 
+ Verified by: integration test
+ 
+@@ -155,7 +155,7 @@ Verified by: integration test
+ 
+ #### When a token is refused
+ 
+-A token with a bad signature, past its expiry, without a user, or for an account that no longer exists answers 401 "Could not validate credentials" with a Bearer challenge.
++A token with a bad signature, past its expiry, without a user, or for an account that no longer exists or is [paused](../administration/managing-users-and-households.md#nobody-gets-into-a-paused-account) answers 401 "Could not validate credentials" with a Bearer challenge.
+ A signed-in user who is not an administrator gets 403 on administrator routes.
+ 
+ Verified by: integration test
+diff --git a/tests/integration_tests/admin_tests/test_admin_pause.py b/tests/integration_tests/admin_tests/test_admin_pause.py
+new file mode 100644
+index 0000000..3985949
+--- /dev/null
++++ b/tests/integration_tests/admin_tests/test_admin_pause.py
+@@ -0,0 +1,340 @@
++from contextlib import contextmanager
++from datetime import UTC, datetime
++from uuid import uuid4
++
++import pytest
++from fastapi.testclient import TestClient
++from pytest import MonkeyPatch
++from sqlalchemy import select
++from sqlalchemy.orm import Session
++
++from mealie.core.config import get_app_settings
++from mealie.core.security.providers.openid_provider import OpenIDProvider
++from mealie.db.db_setup import session_context
++from mealie.db.models.users.users import User
++from mealie.repos import repository_users
++from mealie.routes.auth import auth as auth_routes
++from mealie.services.user_services.password_reset_service import PasswordResetService
++from tests import utils
++from tests.utils import api_routes
++from tests.utils.factories import random_email, random_string
++from tests.utils.fixture_schemas import TestUser
++
++PASSWORD = "a-long-password"
++
++
++class Account:
++    def __init__(self, api_client: TestClient, admin_token: dict, neighbour: TestUser, admin: bool = False) -> None:
++        household = api_client.get(api_routes.users_self, headers=neighbour.token).json()
++        self.username = random_string(12)
++        self.email = random_email()
++        response = api_client.post(
++            api_routes.admin_users,
++            json={
++                "username": self.username,
++                "fullName": random_string(),
++                "email": self.email,
++                "password": PASSWORD,
++                "group": household["group"],
++                "household": household["household"],
++                "admin": admin,
++            },
++            headers=admin_token,
++        )
++        assert response.status_code == 201
++        self.id = response.json()["id"]
++        self.token = self.login(api_client)
++
++    def login(self, api_client: TestClient) -> dict:
++        return utils.login({"username": self.username, "password": PASSWORD}, api_client)
++
++    def sign_in(self, api_client: TestClient, password: str = PASSWORD):
++        response = api_client.post(api_routes.auth_token, data={"username": self.username, "password": password})
++        api_client.cookies.clear()
++        return response
++
++    def api_token(self, api_client: TestClient) -> dict:
++        response = api_client.post(api_routes.users_api_tokens, json={"name": random_string()}, headers=self.token)
++        assert response.status_code == 201
++        return {"Authorization": f"Bearer {response.json()['token']}"}
++
++
++@pytest.fixture
++def account(api_client: TestClient, admin_token: dict, unique_user: TestUser) -> Account:
++    return Account(api_client, admin_token, unique_user)
++
++
++def pause(api_client: TestClient, user_id, token: dict):
++    return api_client.post(api_routes.admin_users_item_id_pause(user_id), headers=token)
++
++
++def resume(api_client: TestClient, user_id, token: dict):
++    return api_client.post(api_routes.admin_users_item_id_resume(user_id), headers=token)
++
++
++def status_of(api_client: TestClient, token: dict) -> int:
++    return api_client.get(api_routes.users_self, headers=token).status_code
++
++
++def test_pause_and_resume_answer_with_the_account(api_client: TestClient, admin_token: dict, account: Account):
++    paused = pause(api_client, account.id, admin_token)
++    assert paused.status_code == 200
++    assert paused.json()["id"] == account.id
++    assert paused.json()["paused"] is True
++    me = api_client.get(api_routes.users_self, headers=admin_token).json()
++    assert paused.json()["pauseChange"]["createdBy"] == {"id": me["id"], "fullName": me["fullName"]}
++    assert paused.json()["pauseChange"]["changedAt"].endswith(("Z", "+00:00"))
++
++    resumed = resume(api_client, account.id, admin_token)
++    assert resumed.status_code == 200
++    assert resumed.json()["paused"] is False
++    assert resumed.json()["pauseChange"]["changedAt"] > paused.json()["pauseChange"]["changedAt"]
++
++
++def test_nothing_to_do_and_unknown_accounts(api_client: TestClient, admin_token: dict, account: Account):
++    response = resume(api_client, account.id, admin_token)
++    assert response.status_code == 409
++    assert response.json()["detail"]["message"]
++
++    assert pause(api_client, account.id, admin_token).status_code == 200
++    response = pause(api_client, account.id, admin_token)
++    assert response.status_code == 409
++    assert response.json()["detail"]["message"]
++
++    unknown = uuid4()
++    assert pause(api_client, unknown, admin_token).status_code == 404
++    assert resume(api_client, unknown, admin_token).status_code == 404
++
++
++def test_only_administrators_with_a_session(
++    api_client: TestClient, admin_token: dict, unique_user: TestUser, account: Account
++):
++    admin = Account(api_client, admin_token, unique_user, admin=True)
++    api_token = admin.api_token(api_client)
++
++    api_client.cookies.clear()
++    for call in (pause, resume):
++        assert call(api_client, account.id, {}).status_code == 401
++        assert call(api_client, account.id, unique_user.token).status_code == 403
++
++        response = call(api_client, account.id, api_token)
++        assert response.status_code == 403
++        assert response.json()["detail"]["message"]
++
++    assert status_of(api_client, account.token) == 200
++
++
++def test_nothing_handed_out_before_gets_in(api_client: TestClient, admin_token: dict, account: Account):
++    api_token = account.api_token(api_client)
++    cookie = {"Cookie": f"mealie.access_token={account.token['Authorization'].removeprefix('Bearer ')}"}
++    assert status_of(api_client, cookie) == 200
++
++    assert pause(api_client, account.id, admin_token).status_code == 200
++
++    for token in (account.token, api_token, cookie):
++        assert status_of(api_client, token) == 401
++    assert api_client.post(api_routes.auth_refresh, headers=account.token).status_code == 401
++    assert account.sign_in(api_client).status_code == 401
++
++    assert resume(api_client, account.id, admin_token).status_code == 200
++
++    for token in (account.token, api_token, cookie):
++        assert status_of(api_client, token) == 200
++    assert account.sign_in(api_client).status_code == 200
++
++
++def test_wrong_passwords_during_a_pause_leave_no_lock(api_client: TestClient, admin_token: dict, account: Account):
++    assert pause(api_client, account.id, admin_token).status_code == 200
++
++    for _ in range(get_app_settings().SECURITY_MAX_LOGIN_ATTEMPTS + 1):
++        assert account.sign_in(api_client, "wrong-password").status_code == 401
++
++    assert resume(api_client, account.id, admin_token).status_code == 200
++    assert account.sign_in(api_client).status_code == 200
++
++
++def test_reverse_proxy_does_not_sign_in(
++    api_client: TestClient, admin_token: dict, account: Account, monkeypatch: MonkeyPatch
++):
++    monkeypatch.setattr(type(auth_routes.settings), "REVERSE_PROXY_AUTH_READY", property(lambda self: True))
++    monkeypatch.setattr(auth_routes.settings, "REVERSE_PROXY_AUTH_HEADER", "X-Forwarded-User")
++    header = {"X-Forwarded-User": account.username}
++    assert pause(api_client, account.id, admin_token).status_code == 200
++
++    response = api_client.get(api_routes.auth_reverse_proxy, headers=header)
++    assert response.status_code == 401
++    assert "mealie.access_token" not in response.cookies
++
++
++def test_oidc_does_not_sign_in(api_client: TestClient, admin_token: dict, account: Account, monkeypatch: MonkeyPatch):
++    # web and native OIDC both sign in through this provider
++    monkeypatch.setenv("OIDC_REQUIRES_GROUP_CLAIM", "false")
++    get_app_settings.cache_clear()
++    claims = {"name": "Somebody", "email": account.email, "email_verified": True}
++
++    try:
++        with session_context() as session:
++            assert OpenIDProvider(session, claims).authenticate()
++
++        assert pause(api_client, account.id, admin_token).status_code == 200
++
++        with session_context() as session:
++            assert OpenIDProvider(session, claims).authenticate() is None
++    finally:
++        monkeypatch.undo()
++        get_app_settings.cache_clear()
++
++
++def test_download_links_stop_working(api_client: TestClient, admin_token: dict, account: Account):
++    response = api_client.post(
++        api_routes.recipes_bulk_actions_export,
++        json={"recipes": [], "export_type": "json"},
++        headers=account.token,
++    )
++    assert response.status_code == 202
++    export_id = api_client.get(api_routes.recipes_bulk_actions_export, headers=account.token).json()[0]["id"]
++    response = api_client.get(
++        api_routes.recipes_bulk_actions_export_export_id_download(export_id), headers=account.token
++    )
++    link = f"/api/utils/download?token={response.json()['fileToken']}"
++    assert api_client.get(link).status_code == 200
++
++    assert pause(api_client, account.id, admin_token).status_code == 200
++    assert api_client.get(link).status_code == 401
++
++    assert resume(api_client, account.id, admin_token).status_code == 200
++    assert api_client.get(link).status_code == 200
++
++
++def test_reset_links_stop_working(api_client: TestClient, admin_token: dict, account: Account):
++    response = api_client.post(
++        api_routes.admin_users_password_reset_token, json={"email": account.email}, headers=admin_token
++    )
++    reset = {
++        "token": response.json()["token"],
++        "email": account.email,
++        "password": "another-password",
++        "passwordConfirm": "another-password",
++    }
++    assert pause(api_client, account.id, admin_token).status_code == 200
++
++    assert api_client.post(api_routes.users_reset_password, json=reset).status_code == 400
++
++    assert resume(api_client, account.id, admin_token).status_code == 200
++    assert account.sign_in(api_client).status_code == 200
++    assert api_client.post(api_routes.users_reset_password, json=reset).status_code == 200
++
++
++def test_no_reset_mail_for_a_paused_account(
++    api_client: TestClient, admin_token: dict, account: Account, monkeypatch: MonkeyPatch
++):
++    made = []
++    monkeypatch.setattr(PasswordResetService, "generate_reset_token", lambda self, email: made.append(email))
++    assert pause(api_client, account.id, admin_token).status_code == 200
++
++    response = api_client.post(api_routes.users_forgot_password, json={"email": account.email})
++
++    assert response.status_code == 200
++    assert made == []
++
++
++def test_edits_of_the_account_do_not_end_the_pause(api_client: TestClient, admin_token: dict, account: Account):
++    url = api_routes.admin_users_item_id(account.id)
++    before = api_client.get(url, headers=admin_token).json()
++    assert pause(api_client, account.id, admin_token).status_code == 200
++
++    # an app that doesn't know the field, and one that sends what it read before the pause
++    for body in ({k: v for k, v in before.items() if not k.startswith("pause")}, before):
++        response = api_client.put(url, json=body, headers=admin_token)
++        assert response.status_code == 200
++        assert response.json()["paused"] is True
++
++    assert status_of(api_client, account.token) == 401
++
++
++def test_what_the_person_made_stays(api_client: TestClient, admin_token: dict, unique_user: TestUser, account: Account):
++    name = random_string()
++    slug = api_client.post(api_routes.recipes, json={"name": name}, headers=account.token).json()
++    recipe = api_client.get(api_routes.recipes_slug(slug), headers=account.token).json()
++    plan = api_client.post(
++        api_routes.households_mealplans,
++        json={"date": datetime.now(UTC).date().isoformat(), "entryType": "dinner", "recipeId": recipe["id"]},
++        headers=account.token,
++    ).json()
++    share = api_client.post(api_routes.shared_recipes, json={"recipeId": recipe["id"]}, headers=account.token).json()
++
++    assert pause(api_client, account.id, admin_token).status_code == 200
++
++    assert api_client.get(api_routes.recipes_slug(slug), headers=unique_user.token).status_code == 200
++    planned = api_client.get(api_routes.households_mealplans_item_id(plan["id"]), headers=unique_user.token)
++    assert planned.status_code == 200
++    assert api_client.get(api_routes.recipes_shared_token_id(share["id"])).status_code == 200
++
++
++def test_household_members_show_the_pause(
++    api_client: TestClient, admin_token: dict, unique_user: TestUser, account: Account
++):
++    manager = Account(api_client, admin_token, unique_user, admin=True)
++    assert pause(api_client, account.id, admin_token).status_code == 200
++
++    response = api_client.get(api_routes.households_members, params={"perPage": -1}, headers=manager.token)
++    member = next(m for m in response.json()["items"] if m["id"] == account.id)
++
++    assert member["paused"] is True
++    assert member["pauseChange"]["createdBy"]["fullName"]
++    assert member["pauseChange"]["changedAt"]
++
++
++@contextmanager
++def other_admins(session: Session, user_id, **values):
++    """Every administrator but one gets these values for a while"""
++    admins = session.execute(select(User).filter(User.admin, User.id != user_id)).scalars().all()
++    before = [{key: getattr(admin, key) for key in values} for admin in admins]
++
++    def apply(all_values: list[dict]):
++        for admin, admin_values in zip(admins, all_values, strict=True):
++            for key, value in admin_values.items():
++                setattr(admin, key, value)
++        session.commit()
++
++    apply([values] * len(admins))
++    try:
++        yield
++    finally:
++        apply(before)
++
++
++@pytest.mark.parametrize("values", [{"paused": True}, {"locked_at": datetime.now(UTC)}])
++def test_the_last_administrator_who_can_sign_in_stays(
++    api_client: TestClient, admin_token: dict, unique_user: TestUser, session: Session, values: dict
++):
++    admin = Account(api_client, admin_token, unique_user, admin=True)
++
++    with other_admins(session, admin.id, **values):
++        response = pause(api_client, admin.id, admin.token)
++
++    assert response.status_code == 400
++    assert response.json()["detail"]["message"]
++    assert status_of(api_client, admin.token) == 200
++
++
++def test_an_administrator_can_pause_their_own_account_if_another_remains(
++    api_client: TestClient, admin_token: dict, unique_user: TestUser
++):
++    admin = Account(api_client, admin_token, unique_user, admin=True)
++
++    assert pause(api_client, admin.id, admin.token).status_code == 200
++    assert status_of(api_client, admin.token) == 401
++
++
++def test_demo_mode_leaves_the_default_user(api_client: TestClient, admin_token: dict, monkeypatch: MonkeyPatch):
++    default_user = api_client.get(api_routes.users_self, headers=admin_token).json()
++    monkeypatch.setattr(repository_users.settings, "IS_DEMO", True)
++    # there has to be another administrator, or the pause is refused before demo mode matters
++    monkeypatch.setattr(repository_users.RepositoryUsers, "has_other_admin_who_can_sign_in", lambda *_: True)
++
++    response = pause(api_client, default_user["id"], admin_token)
++
++    assert response.status_code == 200
++    assert response.json()["paused"] is False
++    assert status_of(api_client, admin_token) == 200
+diff --git a/tests/unit_tests/test_security.py b/tests/unit_tests/test_security.py
+index 47dbfae..cb7e417 100644
+--- a/tests/unit_tests/test_security.py
++++ b/tests/unit_tests/test_security.py
+@@ -1,5 +1,6 @@
+ from datetime import timedelta
+ from pathlib import Path
++from uuid import uuid4
+ 
+ import jwt
+ import ldap
+@@ -22,6 +23,7 @@ from mealie.routes.utility_routes import download_file
+ from mealie.schema.user.auth import CredentialsRequestForm
+ from mealie.schema.user.user import PrivateUser
+ from tests.utils import random_string
++from tests.utils.fixture_schemas import TestUser
+ 
+ 
+ class LdapConnMock:
+@@ -154,7 +156,7 @@ def test_create_access_token_honors_an_explicit_lifetime():
+ def test_every_token_is_stamped_with_issuer_and_issued_at():
+     """One factory signs session, API and file tokens, so all three carry the same base claims."""
+     session_token, _ = security.create_access_token({"sub": "abc"})
+-    file_token = security.create_file_token(Path(__file__))
++    file_token = security.create_file_token(Path(__file__), uuid4())
+ 
+     for token in (session_token, file_token):
+         payload = decode_token(token)
+@@ -162,9 +164,9 @@ def test_every_token_is_stamped_with_issuer_and_issued_at():
+         assert payload["iat"]
+ 
+ 
+-def test_create_file_token():
++def test_create_file_token(unique_user: TestUser):
+     file_path = Path(__file__).parent
+-    file_token = security.create_file_token(file_path)
++    file_token = security.create_file_token(file_path, unique_user.user_id)
+ 
+     assert file_path == validate_file_token(file_token)
+ 
+@@ -485,3 +487,27 @@ def test_ldap_escapes_username_in_search_filter(monkeypatch: MonkeyPatch):
+     # Metacharacters from the username must be escaped, never present as raw syntax.
+     assert "\\2a" in captured  # '*' -> \2a
+     assert "*" not in captured
++
++
++def test_ldap_does_not_sign_in_to_a_paused_account(unfiltered_database: AllRepositories, monkeypatch: MonkeyPatch):
++    user, mail, name, password, query_bind, query_password = setup_env(monkeypatch)
++
++    def ldap_initialize_mock(url):
++        return LdapConnMock(user, password, False, query_bind, query_password, mail, name)
++
++    monkeypatch.setattr(ldap, "initialize", ldap_initialize_mock)
++    get_app_settings.cache_clear()
++
++    try:
++        with session_context() as session:
++            # the first sign-in creates the account
++            assert get_provider(session, user, password).authenticate()
++
++        account = unfiltered_database.users.get_one(user, "username")
++        unfiltered_database.users.set_paused(account.id, True, by=account)
++
++        with session_context() as session:
++            assert get_provider(session, user, password).authenticate() is None
++    finally:
++        monkeypatch.undo()
++        get_app_settings.cache_clear()
+diff --git a/tests/utils/api_routes/__init__.py b/tests/utils/api_routes/__init__.py
+index 30f6e98..7bc20cd 100644
+--- a/tests/utils/api_routes/__init__.py
++++ b/tests/utils/api_routes/__init__.py
+@@ -279,6 +279,16 @@ def admin_users_item_id(item_id):
+     return f"{prefix}/admin/users/{item_id}"
+ 
+ 
++def admin_users_item_id_pause(item_id):
++    """`/api/admin/users/{item_id}/pause`"""
++    return f"{prefix}/admin/users/{item_id}/pause"
++
++
++def admin_users_item_id_resume(item_id):
++    """`/api/admin/users/{item_id}/resume`"""
++    return f"{prefix}/admin/users/{item_id}/resume"
++
++
+ def comments_item_id(item_id):
+     """`/api/comments/{item_id}`"""
+     return f"{prefix}/comments/{item_id}"

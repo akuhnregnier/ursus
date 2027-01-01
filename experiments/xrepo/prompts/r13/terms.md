@@ -1,0 +1,1 @@
+- The glossary gives for the words of the spec the words that code and tests use. Look a name in a test up there before you search: an assertion about `eventType` proves something about the timeline.

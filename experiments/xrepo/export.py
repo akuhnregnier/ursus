@@ -6,7 +6,7 @@ from pathlib import Path
 
 X, rnd = Path(__file__).resolve().parent, sys.argv[1]
 W = Path(os.environ["XWORK"]); src, dst = W / "runs" / rnd, X / "runs" / rnd
-SKIP = shutil.ignore_patterns("stream.jsonl*", "setup-*.log", "stderr.log", "__pycache__", *(("record",) if rnd == "r6" else ()), *(("out.xml", "out.log") if rnd in ("r3", "r3b", "r3c", "r3d", "r3e", "r3f", "r3g", "r4", "r5", "r5big") or rnd.startswith(("r7", "r8", "r9", "r10", "r11", "r12")) else ()))  # r3: what the tests printed is in tests.json
+SKIP = shutil.ignore_patterns("stream.jsonl*", "setup-*.log", "stderr.log", "__pycache__", *(("record",) if rnd == "r6" else ()), *(("out.xml", "out.log") if rnd in ("r3", "r3b", "r3c", "r3d", "r3e", "r3f", "r3g", "r4", "r5", "r5big") or rnd.startswith(("r7", "r8", "r9", "r10", "r11", "r12", "r13")) else ()))  # r3: what the tests printed is in tests.json
 SUB = [(re.compile(p), r) for p, r in [
     (r"eyJ[\w-]{20,}\.eyJ[\w-]{20,}[\w.-]*", "<token of a local test login>"),
     (re.escape(str(W)), "$XWORK"), (r"(?im)^\s*Co-Authored-By: .*\n?", ""), (r"(?im)^\s*Claude-Session: .*\n?", ""),
