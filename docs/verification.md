@@ -37,7 +37,7 @@ Goals and decisions have no such line. Goals are met through rules, and a decisi
 
 Names of tests, files and commands change while the rule stays, and the spec would have to follow each time. A name also shows only that a test exists, not that it proves the rule.
 
-In our trials with agents, names protected only the tests that stood on the list: none of 24 listed proofs was lost, but 5 of 12 that somebody had forgotten to list.
+In our trials with agents, names protected only the tests that stood on the list: none of 24 listed proofs was lost, but 5 of 12 that we had left off the lists to see what happens.
 
 ## When a test goes
 
