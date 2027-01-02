@@ -82,6 +82,13 @@ try verified-manual-why red "orders.md: ### Taxes" "$code entry orders Taxes Inc
 try verified-manual-what red "orders.md: ### Taxes" "$code entry orders Taxes Included. 'manual check (taste)'; commit both"
 try verified-nested     green "" "$code printf '\n### Taxes\n\n#### In shops\n\nIncluded.\n\nVerified by: unit test\n' >> $P/orders.md; commit both"
 try verified-nested-not red "orders.md: #### In shops" "$code printf '\n### Taxes\n\n#### In shops\n\nIncluded.\n' >> $P/orders.md; commit both"
+
+try seam               green "" "$code printf '# Seams\n\n## Constraints\n\n### A cancelled order is gone\n\nBetween: orders -> invoices, all\n\nAt once.\n\nVerified by: unit test\n\n## Decisions\n\n### One queue\n\nReason: order.\n' > $S/technical/seams.md; commit both"
+try seam-nested        green "" "$code printf '# Seams\n\n## Constraints\n\n### Orders\n\n#### A cancelled order is gone\n\nBetween: orders -> invoices\nAt once.\n\nVerified by: unit test\n' > $S/technical/seams.md; commit both"
+try seam-between-not   red "start with a line such as \`Between: lists -> reminders, statistics\`: ### A cancelled" "$code printf '# Seams\n\n## Constraints\n\n### A cancelled order is gone\n\nAt once.\n\nVerified by: unit test\n' > $S/technical/seams.md; commit both"
+try seam-between-late  red "statistics\`: ### A cancelled" "$code printf '# Seams\n\n## Constraints\n\n### A cancelled order is gone\n\nAt once.\n\nBetween: orders -> invoices\n\nVerified by: unit test\n' > $S/technical/seams.md; commit both"
+try seam-one-side      red "statistics\`: ### A cancelled" "$code printf '# Seams\n\n## Constraints\n\n### A cancelled order is gone\n\nBetween: orders ->\n\nVerified by: unit test\n' > $S/technical/seams.md; commit both"
+try seam-in-code       red "statistics\`: ### A cancelled" "$code printf '# Seams\n\n## Constraints\n\n### A cancelled order is gone\n\n\`\`\`text\nBetween: orders -> invoices\n\`\`\`\n\nVerified by: unit test\n' > $S/technical/seams.md; commit both"
 try web-link            green "" "$code entry orders Taxes 'See [the law](https://ursus.invalid/law).'; commit both"
 
 move="mkdir $P/sales; { printf '# Orders in the shop\n\n'; sed -n '3,\$p' $P/orders.md; } > $P/sales/shop.md; rm $P/orders.md;"

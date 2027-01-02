@@ -40,6 +40,11 @@ unverified=$(find "$SPEC/product" "$SPEC/technical" -name '*.md' -exec awk '
     END {finish(0)}' {} + 2>/dev/null)
 [ -z "$unverified" ] || no "These don't end with a line such as \`Verified by: unit test\` (or integration test, end-to-end test, measurement, static check, or \`manual check (<why>): <what to look at>\`): $unverified"
 
+# Every seam says first between which parts it stands
+nobetween=$(find "$SPEC/technical/seams.md" -exec awk '/^ *(```|~~~)/ {code = !code} !code && /^#+ / {if (/^## /) binds = /^## +Constraints *$/; head = binds && /^###/ ? $0 : ""; next}
+    head != "" && NF {if (code || !/^Between: [^ ].* -> [^ ]/) print head; head = ""}' {} + 2>/dev/null)
+[ -z "$nobetween" ] || no "These seams don't start with a line such as \`Between: lists -> reminders, statistics\`: $nobetween"
+
 # Something links to every part of an appendix, else nobody finds it. Headings and links are compared by their plain letters and digits
 plain() { tr 'A-Z' 'a-z' | LC_ALL=C tr -cd 'a-z0-9\n'; }
 linked=$(find "$SPEC" -name '*.md' -exec grep -oh ']([^)]*#[^)]*)' {} + | sed 's/.*#//' | plain)

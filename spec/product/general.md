@@ -58,6 +58,21 @@ Later the builder may change it by itself only to one that notices at least the 
 
 Verified by: integration test, manual check (only agents show it): whether the kind would notice the fault, whether the owner hears about manual checks, and whether they ask before they weaken a kind
 
+### A change leaves no other rule without its proof
+
+Before an agent deletes or rewrites a test, it finds out which rules and constraints of the whole product the test proves, and those that still stand are proven by another test afterwards.
+The review switches off the behaviour behind a check that was moved or rewritten, and sees a test fail.
+
+Verified by: manual check (only agents show it): a test that is also the only proof of a rule elsewhere, and a change that makes it obsolete
+
+### Where parts meet can be written down
+
+A project may say in `technical/seams.md` what one part, or another system, may rely on in another, one promise in each [seam](../glossary.md#seam).
+Whoever changes a part reads only the seams in which it stands.
+Nobody has to write any.
+
+Verified by: integration test, manual check (only agents show it): whether they find the seams of their part and keep them
+
 ### The spec has a folder of its own
 
 It is `spec/` at the top of the project, beside the code and apart from the documentation.

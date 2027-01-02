@@ -54,6 +54,13 @@ Whether the test exists and proves the rule is judged by the review.
 
 Verified by: integration test
 
+### Every seam says between which parts it stands
+
+The first line of a [seam](../glossary.md#seam) names the part that keeps the promise and those that rely on it.
+Whether these parts exist, and whether the promise is kept, is judged by the review.
+
+Verified by: integration test
+
 ### Code and spec change together
 
 A branch that changes the code but not the spec fails, and so does one that changes the spec but not the code.

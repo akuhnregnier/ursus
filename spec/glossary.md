@@ -21,3 +21,7 @@ The smallest piece of a spec that is changed or deleted as one: a goal, or a hea
 ### Audit
 
 A regular look for places where code and spec drifted apart without anybody saying so.
+
+### Seam
+
+A place where two parts of a product meet, or the product and another system, and what one side may rely on in the other.

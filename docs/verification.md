@@ -37,6 +37,14 @@ Goals and decisions have no such line. Goals are met through rules, and a decisi
 
 Names of tests, files and commands change while the rule stays, and the spec would have to follow each time. A name also shows only that a test exists, not that it proves the rule.
 
+In our trials with agents, names protected only the tests that stood on the list: none of 24 listed proofs was lost, but 5 of 12 that somebody had forgotten to list.
+
+## When a test goes
+
+One test often proves several rules, some of them in quite another part of the product. So before an agent deletes or rewrites a test, it writes down what each assertion proves, searches the spec for those rules, and makes sure that another test still proves them.
+
+A rewritten check can also look right and never fail. The review therefore switches off the behaviour behind each check that was moved or rewritten, in a throwaway copy, and sees a test fail.
+
 ## Who looks after it
 
 - **CI** checks that the line is there, that it uses one of the six kinds, and that a manual check gives its reason.
