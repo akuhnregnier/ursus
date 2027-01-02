@@ -11,6 +11,7 @@ The files in `spec/`, or in the folder that the project's instructions for agent
 
 - A disagreement is a sentence that the code contradicts, or a new behaviour that a user would notice and that no sentence states. That a sentence says less than the code is none. Neither is a rule for what is added from now on, as long as nothing was added.
 - Constraints and decisions count too, and so does what stands in an appendix or the glossary: a commit may have left one, or taken one that the README wants written down.
+- A rule that lost its verification counts too: a commit deleted, skipped or hollowed out the test that showed it.
 - Look at each one again from the other side before you report it: read the code to the end, also what calls it, and the entries nearby. Report only what you could show to somebody who doubts it. An empty report is a good result.
 - `git log -S` or `git blame` show which side moved last, and what its commit message says about it.
 

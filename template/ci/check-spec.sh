@@ -31,6 +31,20 @@ levels() { find "$SPEC/$1" -name '*.md' -exec awk -v a="$2" -v b="$3" 'FNR == 1 
 wrong="$(levels product Goals Rules)$(levels technical Constraints Decisions)$(levels glossary.md Terms Terms)"; [ -z "$wrong" ] || no "The only \`##\` headings are Goals and Rules in product/, Constraints and Decisions in technical/, Terms in glossary.md, and Appendix as the last one; entries stand below them: $wrong"
 stray=$(find "$SPEC" -name '*.md' ! -path "$SPEC/product/*" ! -path "$SPEC/technical/*" ! -path "$SPEC/README.md" ! -path "$SPEC/glossary.md" ! -path "$SPEC/open.md"); [ -z "$stray" ] || no "Neither in product/ nor in technical/: $stray"
 
+# The last line of every rule and constraint says how it is verified. A heading that only holds others needs none
+unverified=$(find "$SPEC/product" "$SPEC/technical" -name '*.md' -exec awk '
+    function finish(next_depth) { if (head != "" && !ok && (text || next_depth <= depth)) print file ": " head; head = ""; text = ok = 0 }
+    FNR == 1 {finish(0); file = FILENAME; code = binds = 0} /^ *(```|~~~)/ {code = !code}
+    !code && /^#+ / {d = index($0, " ") - 1; finish(d); if (d == 2) binds = /^## +(Rules|Constraints) *$/; else if (binds && d > 2) {head = $0; depth = d}; next}
+    binds && NF {text = 1; ok = !code && /^Verified by: ((unit test|integration test|end-to-end test|measurement|static check)(, (unit test|integration test|end-to-end test|measurement|static check))*(, manual check \([^)]*[^ )][^)]*\): .+)?|manual check \([^)]*[^ )][^)]*\): .+) *$/}
+    END {finish(0)}' {} + 2>/dev/null)
+[ -z "$unverified" ] || no "These don't end with a line such as \`Verified by: unit test\` (or integration test, end-to-end test, measurement, static check, or \`manual check (<why>): <what to look at>\`): $unverified"
+
+# Every seam says first between which parts it stands
+nobetween=$(find "$SPEC/technical/seams.md" -exec awk '/^ *(```|~~~)/ {code = !code} !code && /^#+ / {if (/^## /) binds = /^## +Constraints *$/; head = binds && /^###/ ? $0 : ""; next}
+    head != "" && NF {if (code || !/^Between: [^ ].* -> [^ ]/) print head; head = ""}' {} + 2>/dev/null)
+[ -z "$nobetween" ] || no "These seams don't start with a line such as \`Between: lists -> reminders, statistics\`: $nobetween"
+
 # Something links to every part of an appendix, else nobody finds it. Headings and links are compared by their plain letters and digits
 plain() { tr 'A-Z' 'a-z' | LC_ALL=C tr -cd 'a-z0-9\n'; }
 linked=$(find "$SPEC" -name '*.md' -exec grep -oh ']([^)]*#[^)]*)' {} + | sed 's/.*#//' | plain)

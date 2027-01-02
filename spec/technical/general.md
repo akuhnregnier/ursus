@@ -7,13 +7,19 @@
 What a prompt or a common markdown tool can do gets no program of ours.
 There is no command line to install, no server and no user interface.
 
+Verified by: manual check (only reading shows it): the template holds no program but the check
+
 ### What a machine can check is checked in CI
 
 An agent doesn't have to remember it, and nobody has to look for it in a review.
 
+Verified by: manual check (only reading shows it): whether the instructions ask agents for something that a machine could check
+
 ### The check runs on Linux
 
 Other systems aren't supported.
+
+Verified by: integration test
 
 ## Decisions
 
